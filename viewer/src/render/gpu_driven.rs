@@ -1585,6 +1585,19 @@ pub fn gpu_fallback_relaunch(
     }
 }
 
+/// Whether every specialization the GPU-driven pass draws through has finished compiling.
+///
+/// THE CAPTURE GATE. A pipeline still in the cache's compile queue draws nothing and reports
+/// nothing: the pass queues its phase items, the frame presents, and the geometry is simply
+/// absent. A settle counted in FRAMES cannot see this, because frames keep ticking while the
+/// compile runs -- which is how a capture lands on a sky-only frame that looks like a plausible
+/// render. Written by `queue_gpu_driven` (render world) and read by `auto_screenshot` (main
+/// world), so it is an atomic rather than a resource.
+///
+/// False until the first frame that has them all. Reset on a map swap, where the specialized
+/// cache is dropped and every pipeline is compiled again.
+pub static DRAW_PIPELINES_READY: AtomicBool = AtomicBool::new(false);
+
 /// Marker for the camera whose frustum drives the GPU cull. Extracted so the render
 /// world can pick THE player view out of Bevy's multiple ExtractedViews â€” otherwise
 /// `views.iter().next()` grabs a prepass/default view nondeterministically and the cull
@@ -4365,6 +4378,8 @@ fn reset_gpu_map_if_epoch_changed(
     // (PipelineCache itself has no removal API in Bevy 0.17 — a few leaked pipelines per swap is
     // acceptable for a viewer.)
     commands.insert_resource(SpecializedRenderPipelines::<EftDrawPipeline>::default());
+    // Those pipelines must all compile again, so the capture gate goes back to "not ready".
+    DRAW_PIPELINES_READY.store(false, Ordering::Relaxed);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7876,15 +7891,20 @@ fn queue_gpu_driven(
                 );
             }
         }
+        // Publish compile state for the capture gate (see DRAW_PIPELINES_READY). A specialization
+        // the cache has not finished compiling draws NOTHING, silently -- the pass still queues its
+        // phase items and the frame still presents, just without that geometry in it.
+        let ready = |id| pipeline_cache.get_render_pipeline(id).is_some();
+        let all_ready = ready(opaque_pipeline)
+            && ready(blend_pipeline)
+            && ready(decal_depth_pipeline)
+            && ready(decal_color_pipeline);
+        DRAW_PIPELINES_READY.store(all_ready, Ordering::Relaxed);
         if std::env::var("EFT_CULL_DEBUG").map(|v| v.trim() == "1").unwrap_or(false) {
             // Print ONCE, when every specialization has finished compiling. The first frames run
             // before the pipelines exist, so an early sample says nothing about the captured frame.
             static SETTLED: AtomicBool = AtomicBool::new(false);
-            let ready = |id| pipeline_cache.get_render_pipeline(id).is_some();
-            let all = ready(opaque_pipeline)
-                && ready(blend_pipeline)
-                && ready(decal_depth_pipeline)
-                && ready(decal_color_pipeline);
+            let all = all_ready;
             if all && !SETTLED.swap(true, Ordering::Relaxed) {
                 eprintln!(
                     "[cull-debug] queue: {} marker(s), {} blend run(s); pipelines ready:                      opaque={} blend={} decal_depth={} decal_color={}",

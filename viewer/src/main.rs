@@ -2591,6 +2591,7 @@ fn auto_screenshot(
     pending: Res<PendingMapLoad>,
     gpu_load: Option<Res<render::GpuLoadSignal>>,
     pack: Option<Res<LoadedPack>>,
+    render_path: Res<RenderPath>,
 ) {
     if *done {
         return;
@@ -2609,9 +2610,19 @@ fn auto_screenshot(
         // Load-aware mode (default): pack present, file load done, and the GPU build finished
         // (GpuLoadSignal stays in_progress across the whole texcache+geometry build). Absent under
         // the M0/std path -> fall back to "pack present + not loading".
+        // The GPU-driven pass draws through four specializations, and one still compiling draws
+        // NOTHING -- no error, no missing resource, just absent geometry in a frame that presents
+        // normally. GpuLoadSignal does not cover that (it tracks the texcache/geometry stream), and
+        // neither does the settle, which counts frames while frames keep ticking through the
+        // compile. Captured early, the result is a sky-only image that looks like a real render:
+        // the worst failure mode there is for a tile. Only gates the GPU-driven path, which is the
+        // only one with the atomic; m0/std leave it false, so it is ignored there.
+        let pipelines_ok = *render_path != RenderPath::GpuDriven
+            || render::gpu_driven::DRAW_PIPELINES_READY.load(std::sync::atomic::Ordering::Relaxed);
         let loaded = pack.is_some()
             && pending.loading().is_none()
-            && gpu_load.as_ref().map(|s| !s.in_progress()).unwrap_or(true);
+            && gpu_load.as_ref().map(|s| !s.in_progress()).unwrap_or(true)
+            && pipelines_ok;
         if !loaded {
             *settle = 0;
             return;
