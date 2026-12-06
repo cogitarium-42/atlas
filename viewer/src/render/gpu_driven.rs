@@ -496,50 +496,119 @@ struct LightGridUniform {
 }
 const _: () = assert!(std::mem::size_of::<LightGridUniform>() == 80);
 
-/// The ortho capture's sun: `(direction toward the sun in PACK space, irradiance W/m^2)`, or all
-/// zeros when not capturing (the shader then keeps the pack's baked lighting).
+/// A named lighting rig for the ortho capture, chosen with `EFT_ORTHO_LIGHT`.
 ///
-/// The contract is periscope `render_chunk.py::_sun`: one SUN, `energy = 2.0`, `use_shadow = False`,
-/// oriented by `Vector((0.35, -0.45, -1.0)).to_track_quat("-Z", "Y")`. A Blender SUN emits along its
-/// local -Z, so light TRAVELS along that vector and the direction toward the sun is its negation.
-/// Blender space is pack `(x, y, z) -> (x, -z, y)` (`YUP_TO_ZUP` in tools/blender/import_eftpack.py),
-/// so pack = (-0.35, 1.0, -0.45) before normalising. `EFT_ORTHO_SUN="x,y,z,energy"` overrides it for
-/// tuning; the components are pack space.
-fn capture_sun() -> [f32; 4] {
-    if crate::ortho_capture().is_none() {
-        return [0.0; 4];
-    }
-    let (dir, energy) = std::env::var("EFT_ORTHO_SUN")
-        .ok()
-        .and_then(|s| {
-            let v: Vec<f32> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
-            (v.len() == 4).then(|| (Vec3::new(v[0], v[1], v[2]), v[3]))
-        })
-        .unwrap_or((Vec3::new(-0.35, 1.0, -0.45), 2.0));
-    let d = dir.normalize_or_zero();
-    if d == Vec3::ZERO || energy <= 0.0 {
-        error!("EFT_ORTHO_SUN: direction is degenerate or energy <= 0; capture sun disabled");
-        return [0.0; 4];
-    }
-    [d.x, d.y, d.z, energy]
+/// `contract` is the one the accepted tiles were rendered with, so it is both the default and the
+/// way back: any other preset is a deliberate departure from the baseline, and switching back is
+/// one environment variable. The others only change HOW MUCH light there is, never where it comes
+/// from, so a brighter tile stays the same picture.
+struct LightPreset {
+    /// Direction TOWARD the sun, pack space. Normalised on use.
+    sun: Vec3,
+    /// Sun irradiance, W/m^2. Scales the directional term, which is what gives surfaces their
+    /// form: a higher value brightens lit faces and WIDENS the gap to faces turned away.
+    energy: f32,
+    /// Uniform environment radiance. Adds the same amount to every surface whatever its
+    /// orientation, so it lifts interiors and undersides -- and, pushed far, flattens the image
+    /// into something milky and formless.
+    env: Vec3,
 }
 
-/// The ortho capture's ambient: uniform environment RADIANCE, the contract's world background
-/// colour (0.025, 0.03, 0.035) times its strength 0.35 (`_configure_render`). A Lambertian surface
-/// under a uniform environment returns `albedo * radiance`, so this is used without a 1/pi.
-/// `EFT_ORTHO_ENV="r,g,b"` overrides, as already-multiplied radiance.
-fn capture_env() -> [f32; 4] {
-    if crate::ortho_capture().is_none() {
-        return [0.0; 4];
+/// The contract direction, derived not chosen: a Blender SUN emits along its local -Z, and
+/// `_sun` in periscope `render_chunk.py` aims that at `(0.35, -0.45, -1.0)` via
+/// `to_track_quat("-Z", "Y")`, so light TRAVELS along that vector. Blender space is pack
+/// `(x, y, z) -> (x, -z, y)` (`YUP_TO_ZUP`), making the direction toward the sun pack
+/// `(-0.35, 1.0, -0.45)`.
+const CONTRACT_SUN: Vec3 = Vec3::new(-0.35, 1.0, -0.45);
+/// World background (0.025, 0.03, 0.035) at strength 0.35, from `_configure_render`.
+const CONTRACT_ENV: Vec3 = Vec3::new(0.00875, 0.0105, 0.01225);
+
+fn light_preset(name: &str) -> Option<LightPreset> {
+    match name {
+        // EXACTLY the Blender rig the accepted tiles were made with. The baseline; the default.
+        "contract" => Some(LightPreset { sun: CONTRACT_SUN, energy: 2.0, env: CONTRACT_ENV }),
+        // Same light, more of it, and the ambient lifted enough that interiors do not read as
+        // holes. For when the contract exposure is too dark to navigate by.
+        "bright" => Some(LightPreset { sun: CONTRACT_SUN, energy: 3.2, env: CONTRACT_ENV * 6.0 }),
+        // Ambient-dominated: almost no directional shading, so nothing is hidden in its own
+        // shadow. Most legible as a floor plan, least legible as a three-dimensional place.
+        // Ambient-dominated at roughly the contract's own exposure, so it reads as the same image
+        // with the modelling taken out rather than as a darker one: a floor facing the sun gets
+        // 0.8/pi*0.869 + 0.35 = 0.57, against the contract's 2.0/pi*0.869 + 0.01 = 0.56.
+        "flat" => Some(LightPreset { sun: CONTRACT_SUN, energy: 0.8, env: Vec3::splat(0.35) }),
+        // No capture rig at all -- the pack's own baked SH lighting, i.e. what Atlas shows when
+        // you fly the map. Dark on Factory, which is why it is not the default.
+        "pack" => None,
+        _ => None,
     }
-    let c = std::env::var("EFT_ORTHO_ENV")
-        .ok()
-        .and_then(|s| {
-            let v: Vec<f32> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
-            (v.len() == 3).then(|| Vec3::new(v[0], v[1], v[2]))
-        })
-        .unwrap_or_else(|| 0.35 * Vec3::new(0.025, 0.03, 0.035));
-    [c.x, c.y, c.z, 0.0]
+}
+
+/// The capture's resolved light rig, or `None` when not capturing or the `pack` preset is chosen.
+///
+/// `EFT_ORTHO_LIGHT` picks the preset (default `contract`). `EFT_ORTHO_SUN="x,y,z,energy"` and
+/// `EFT_ORTHO_ENV="r,g,b"` override the chosen preset's sun and ambient for one-off tuning, so a
+/// value worth keeping can be measured before it becomes a preset.
+fn capture_rig() -> Option<LightPreset> {
+    crate::ortho_capture()?;
+    let name = std::env::var("EFT_ORTHO_LIGHT")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .unwrap_or_else(|_| "contract".to_string());
+    let known = ["contract", "bright", "flat", "pack"];
+    if !known.contains(&name.as_str()) {
+        error!("EFT_ORTHO_LIGHT='{name}': unknown preset (want one of {known:?}); using 'contract'");
+    }
+    let mut p = light_preset(&name).or_else(|| {
+        if name == "pack" {
+            None
+        } else {
+            light_preset("contract")
+        }
+    })?;
+    if let Some(v) = std::env::var("EFT_ORTHO_SUN").ok().and_then(|s| {
+        let v: Vec<f32> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        (v.len() == 4).then(|| (Vec3::new(v[0], v[1], v[2]), v[3]))
+    }) {
+        p.sun = v.0;
+        p.energy = v.1;
+    }
+    if let Some(c) = std::env::var("EFT_ORTHO_ENV").ok().and_then(|s| {
+        let v: Vec<f32> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        (v.len() == 3).then(|| Vec3::new(v[0], v[1], v[2]))
+    }) {
+        p.env = c;
+    }
+    if p.sun.normalize_or_zero() == Vec3::ZERO || p.energy <= 0.0 {
+        error!("ortho light rig: direction is degenerate or energy <= 0; falling back to the pack's own lighting");
+        return None;
+    }
+    info!(
+        "ortho light rig '{name}': sun {:?} energy {:.3}, ambient {:?}",
+        p.sun.normalize(),
+        p.energy,
+        p.env
+    );
+    Some(p)
+}
+
+/// `cap_sun` for the uniform: `(unit direction toward the sun, irradiance)`, zeros when the
+/// capture uses the pack's own lighting (the shader then takes its normal baked-SH branch).
+fn capture_sun() -> [f32; 4] {
+    match capture_rig() {
+        Some(p) => {
+            let d = p.sun.normalize();
+            [d.x, d.y, d.z, p.energy]
+        }
+        None => [0.0; 4],
+    }
+}
+
+/// `cap_env` for the uniform: uniform environment radiance. A Lambertian surface under a uniform
+/// environment returns `albedo * radiance`, so this is used without a 1/pi.
+fn capture_env() -> [f32; 4] {
+    match capture_rig() {
+        Some(p) => [p.env.x, p.env.y, p.env.z, 0.0],
+        None => [0.0; 4],
+    }
 }
 
 /// CPU-staged realtime light set + CSR world grid, uploaded once in `prepare_gpu_buffers`.
