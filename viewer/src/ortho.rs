@@ -1,0 +1,602 @@
+//! Orthographic raster-tile capture: the deterministic top-down frame, the offscreen render
+//! target, and the batch driver that renders every chunk and layer from one pack load.
+//!
+//! See `docs/ortho-capture.md`. The accepted Periscope tiles are the contract, so every quantity
+//! here is taken from `tool/raster_maps/blender/render_chunk.py` and the scripts around it rather
+//! than chosen, and malformed input is refused rather than approximated: a capture that quietly
+//! framed the wrong square would be compared against those tiles as if it were valid.
+
+use bevy::camera::{OrthographicProjection, Projection, RenderTarget};
+use bevy::prelude::*;
+use bevy::render::render_resource::{TextureFormat, TextureUsages};
+use bevy::tasks::{block_on, futures_lite::future, IoTaskPool, Task};
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::time::Instant;
+
+/// A deterministic top-down orthographic chunk frame, mirroring the Blender raster renderer's
+/// camera (`_camera` in periscope `tool/raster_maps/blender/render_chunk.py`) so an Atlas capture
+/// and a Blender render of the same chunk cover an identical world square.
+///
+/// COORDINATES: the fields hold GAME XZ, the space a map definition's `frame` is written in and
+/// `render_chunk.py` takes on its command line. Pack space -- which IS Atlas world space -- negates
+/// X: periscope `detect_floors.py::pack_to_game_xz` is `(-pack_x, pack_z)`. The conversion happens
+/// once, in `camera()`, so no caller has to carry the sign.
+#[derive(Clone, Copy, Debug)]
+pub struct OrthoCapture {
+    /// Square centre in game XZ.
+    pub center: Vec2,
+    /// Square side in metres (Blender's `ortho_scale`).
+    pub span: f32,
+    /// Game-XZ unit vector drawn rightward in the raster (a map definition's `frame.rightWorld`).
+    pub right: Vec2,
+    /// Game-XZ unit vector drawn downward in the raster (`frame.downWorld`).
+    pub down: Vec2,
+    /// `--minimum-height`: hide geometry below this world Y. The cut plan's
+    /// `minimumHeightMetres`, which `render_floor_chunk.py` passes for every level above the
+    /// ground floor and omits on the ground floor itself. None = down to the pack's floor.
+    pub min_y: Option<f32>,
+    /// `--cut-height`: hide geometry above this world Y (`cutHeightMetres`). None = up to the
+    /// pack's ceiling, which is the uncut base pass.
+    pub cut_y: Option<f32>,
+}
+
+impl OrthoCapture {
+    /// Validate a frame. The one gate every source goes through (`EFT_ORTHO` and the batch file
+    /// alike) so the two can never drift in what they accept.
+    pub fn new(
+        center: Vec2,
+        span: f32,
+        right: Vec2,
+        down: Vec2,
+        min_y: Option<f32>,
+        cut_y: Option<f32>,
+    ) -> Result<Self, String> {
+        if !(span > 0.0) || !span.is_finite() {
+            return Err(format!("span must be a positive number of metres (got {span})"));
+        }
+        if !center.is_finite() {
+            return Err(format!("centre must be finite (got {center:?})"));
+        }
+        // The same orthonormal top-left image frame `render_chunk.py` enforces (determinant -1). A
+        // skewed, non-unit or right-handed pair would shear, rescale or mirror the capture.
+        let det = right.x * down.y - right.y * down.x;
+        if (right.length() - 1.0).abs() > 1.0e-4
+            || (down.length() - 1.0).abs() > 1.0e-4
+            || right.dot(down).abs() > 1.0e-4
+            || (det + 1.0).abs() > 1.0e-4
+        {
+            return Err(format!(
+                "right/down must be orthogonal unit vectors forming a top-left frame \
+                 (determinant -1, got {det})"
+            ));
+        }
+        for (name, v) in [("minY", min_y), ("cutY", cut_y)] {
+            if let Some(v) = v {
+                if !v.is_finite() {
+                    return Err(format!("{name} must be finite (got {v})"));
+                }
+            }
+        }
+        if let (Some(lo), Some(hi)) = (min_y, cut_y) {
+            if lo > hi {
+                return Err(format!("minY {lo} is above cutY {hi}: the slab is empty"));
+            }
+        }
+        Ok(Self { center, span, right, down, min_y, cut_y })
+    }
+
+    /// The frame in Atlas world (= pack) space: centre, and the raster's right/down directions.
+    pub fn pack_frame(&self) -> (Vec2, Vec2, Vec2) {
+        let to_pack = |v: Vec2| Vec2::new(-v.x, v.y);
+        (to_pack(self.center), to_pack(self.right), to_pack(self.down))
+    }
+
+    /// Camera pose + projection for a pack's vertical bounds, matching `_camera`: the eye sits 25 m
+    /// above the taller of the pack top and the cut, and the clip range covers exactly the visible
+    /// slab, so an ortho depth buffer spends no precision on empty air above the cut.
+    ///
+    /// The near plane AT the cut is what makes the cut a per-pixel truth rather than a per-object
+    /// one, and it is why no fragment discard is needed: Blender clips the same way (`clip_start =
+    /// camera_height - visible_top - 0.05`).
+    pub fn camera(&self, min_y: f32, max_y: f32) -> (Transform, Projection) {
+        let visible_bottom = self.min_y.unwrap_or(min_y);
+        let visible_top = self.cut_y.unwrap_or(max_y);
+        let eye_y = max_y.max(visible_top) + 25.0;
+        let near = (eye_y - visible_top - 0.05).max(0.01);
+        let far = (eye_y - visible_bottom + 0.05).max(near + 1.0);
+        let (center, right, down) = self.pack_frame();
+        // Camera basis: +X along the raster's right, +Y along the raster's UP (= -down), so -Z (the
+        // Bevy view direction) comes out as world -Y and the capture looks straight down. Negating
+        // one axis in the game->pack conversion flips handedness, so the determinant checked on the
+        // input (-1, a top-left image frame) is +1 here; [x, y, x cross y] is a rotation either way.
+        let x = Vec3::new(right.x, 0.0, right.y);
+        let y = Vec3::new(-down.x, 0.0, -down.y);
+        let tf = Transform::from_translation(Vec3::new(center.x, eye_y, center.y))
+            .with_rotation(Quat::from_mat3(&Mat3::from_cols(x, y, x.cross(y))));
+        let proj = Projection::Orthographic(OrthographicProjection {
+            // Fixed (not WindowSize/FixedVertical): the square must cover `span` metres whatever
+            // the viewport is, or the capture would silently rescale against the baseline.
+            scaling_mode: bevy::camera::ScalingMode::Fixed { width: self.span, height: self.span },
+            near,
+            far,
+            ..OrthographicProjection::default_3d()
+        });
+        (tf, proj)
+    }
+}
+
+/// One tile a batch writes: where it goes, and the square it covers.
+#[derive(Clone, Debug)]
+pub struct CaptureJob {
+    pub out: PathBuf,
+    pub frame: OrthoCapture,
+    /// `render_chunk.py --transparent` (`film_transparent`), which `render_floor_chunk.py` passes
+    /// for every layer above the ground floor: the tile is RGBA and the backdrop is absent rather
+    /// than dark, so Periscope can alpha-composite the floor over the ones below it.
+    pub transparent: bool,
+}
+
+/// `EFT_ORTHO_BATCH=<file.json>`: every chunk of every layer, rendered from ONE pack load.
+#[derive(Debug)]
+pub struct CaptureBatch {
+    pub jobs: Vec<CaptureJob>,
+    /// Square output size in pixels, shared by every job -- one render target serves them all.
+    pub pixels: u32,
+}
+
+/// Parsed once: the batch file is read from disk, and these accessors are called from several
+/// systems (and from the CPU blob build) every time they need to know whether a capture is on.
+fn batch() -> Option<&'static CaptureBatch> {
+    static BATCH: OnceLock<Option<CaptureBatch>> = OnceLock::new();
+    BATCH.get_or_init(parse_batch).as_ref()
+}
+
+fn parse_batch() -> Option<CaptureBatch> {
+    let path = std::env::var("EFT_ORTHO_BATCH").ok()?;
+    let txt = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) => {
+            error!("EFT_ORTHO_BATCH='{path}': {e}");
+            return None;
+        }
+    };
+    let root: serde_json::Value = match serde_json::from_str(&txt) {
+        Ok(v) => v,
+        Err(e) => {
+            error!("EFT_ORTHO_BATCH='{path}': not JSON: {e}");
+            return None;
+        }
+    };
+    let pixels = match root.get("pixels").and_then(|v| v.as_u64()) {
+        Some(p) if p > 0 && p <= 16384 => p as u32,
+        _ => {
+            error!("EFT_ORTHO_BATCH='{path}': want \"pixels\": a square size in 1..=16384");
+            return None;
+        }
+    };
+    let Some(raw_jobs) = root.get("jobs").and_then(|v| v.as_array()) else {
+        error!("EFT_ORTHO_BATCH='{path}': want \"jobs\": an array of tiles");
+        return None;
+    };
+    let vec2 = |job: &serde_json::Value, key: &str| -> Option<Vec2> {
+        let a = job.get(key)?.as_array()?;
+        if a.len() != 2 {
+            return None;
+        }
+        Some(Vec2::new(a[0].as_f64()? as f32, a[1].as_f64()? as f32))
+    };
+    let mut jobs = Vec::with_capacity(raw_jobs.len());
+    for (i, job) in raw_jobs.iter().enumerate() {
+        let bad = |what: &str| -> Option<CaptureBatch> {
+            error!("EFT_ORTHO_BATCH='{path}' job {i}: {what}");
+            None
+        };
+        let Some(out) = job.get("out").and_then(|v| v.as_str()) else {
+            return bad("want \"out\": the PNG path to write");
+        };
+        let Some(center) = vec2(job, "center") else {
+            return bad("want \"center\": [x, z] in GAME space");
+        };
+        let Some(span) = job.get("span").and_then(|v| v.as_f64()) else {
+            return bad("want \"span\": the square side in metres");
+        };
+        // right/down default to the identity raster frame (+X right, +Z down), as EFT_ORTHO's
+        // 3-number form does. A frame that names one must name both.
+        let (right, down) = match (job.get("right"), job.get("down")) {
+            (None, None) => (Vec2::X, Vec2::Y),
+            (Some(_), Some(_)) => match (vec2(job, "right"), vec2(job, "down")) {
+                (Some(r), Some(d)) => (r, d),
+                _ => return bad("\"right\"/\"down\" must each be [x, z]"),
+            },
+            _ => return bad("\"right\" and \"down\" go together; give both or neither"),
+        };
+        let height = |key: &str| -> Result<Option<f32>, ()> {
+            match job.get(key) {
+                None | Some(serde_json::Value::Null) => Ok(None),
+                Some(v) => v.as_f64().map(|h| Some(h as f32)).ok_or(()),
+            }
+        };
+        let (Ok(min_y), Ok(cut_y)) = (height("minY"), height("cutY")) else {
+            return bad("\"minY\"/\"cutY\" must each be one number of metres (world Y)");
+        };
+        let transparent = match job.get("transparent") {
+            None => false,
+            Some(serde_json::Value::Bool(b)) => *b,
+            Some(_) => return bad("\"transparent\" must be true or false"),
+        };
+        match OrthoCapture::new(center, span as f32, right, down, min_y, cut_y) {
+            Ok(frame) => jobs.push(CaptureJob { out: PathBuf::from(out), frame, transparent }),
+            Err(e) => return bad(&e),
+        }
+    }
+    if jobs.is_empty() {
+        error!("EFT_ORTHO_BATCH='{path}': no jobs");
+        return None;
+    }
+    info!("ortho batch: {} tile(s) at {pixels}px from '{path}'", jobs.len());
+    Some(CaptureBatch { jobs, pixels })
+}
+
+/// The frame the camera is BUILT with: the single `EFT_ORTHO` square, or a batch's first tile.
+///
+/// `EFT_ORTHO="cx,cz,span"` or `"cx,cz,span,right_x,right_z,down_x,down_z"` -- centre in GAME XZ,
+/// square side in metres, and the raster's right/down game-XZ unit vectors (default right=+X,
+/// down=+Z); the same numbers `render_chunk.py` takes. `EFT_ORTHO_MIN_Y` and `EFT_ORTHO_CUT_Y`
+/// are its `--minimum-height` / `--cut-height`, each independently optional.
+pub fn ortho_capture() -> Option<OrthoCapture> {
+    if let Some(b) = batch() {
+        return Some(b.jobs[0].frame);
+    }
+    let raw = std::env::var("EFT_ORTHO").ok()?;
+    let v: Vec<f32> = raw.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+    let (center, span, right, down) = match v.len() {
+        3 => (Vec2::new(v[0], v[1]), v[2], Vec2::X, Vec2::Y),
+        7 => (
+            Vec2::new(v[0], v[1]),
+            v[2],
+            Vec2::new(v[3], v[4]),
+            Vec2::new(v[5], v[6]),
+        ),
+        _ => {
+            error!("EFT_ORTHO='{raw}': want 3 or 7 comma-separated numbers (cx,cz,span[,rx,rz,dx,dz])");
+            return None;
+        }
+    };
+    let height = |key: &str| -> Result<Option<f32>, ()> {
+        match std::env::var(key) {
+            Err(_) => Ok(None),
+            Ok(v) => match v.trim().parse::<f32>() {
+                Ok(h) if h.is_finite() => Ok(Some(h)),
+                _ => {
+                    error!("{key}='{v}': want one finite number (metres of world Y)");
+                    Err(())
+                }
+            },
+        }
+    };
+    let (Ok(min_y), Ok(cut_y)) = (height("EFT_ORTHO_MIN_Y"), height("EFT_ORTHO_CUT_Y")) else {
+        return None;
+    };
+    match OrthoCapture::new(center, span, right, down, min_y, cut_y) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            error!("EFT_ORTHO='{raw}': {e}");
+            None
+        }
+    }
+}
+
+/// Which instance selection the CPU blob build should apply for this process.
+///
+/// `capture_select` mirrors the Blender importer's `select_bounded`, whose three steps are the
+/// chunk-box AABB test, an albedo-prefix exclusion and a dedupe of identical placements. Only the
+/// box test depends on the chunk -- and it is PIXEL-REDUNDANT: its XZ extent is the ortho frustum's
+/// own square and its Y range strictly contains the camera's clip range (box relaxes the cut by
+/// 0.1 m, the camera by 0.05), so anything it drops the frustum and near/far planes drop too. A
+/// batch therefore builds ONE whole-map blob and lets the per-tile camera do the cutting, which is
+/// the whole reason a tile costs a frame instead of a pack load.
+pub enum CaptureSelection {
+    /// Not capturing: the realtime path, untouched.
+    Off,
+    /// One tile. Keep the box test as well -- on a single square it is a large, free saving in
+    /// blob size and build time, and it is the form verified instance-for-instance against the
+    /// Blender importer.
+    Chunk(OrthoCapture),
+    /// A batch: every tile draws from one resident blob, so only the chunk-independent steps run.
+    WholeMap,
+}
+
+pub fn capture_selection() -> CaptureSelection {
+    if batch().is_some() {
+        return CaptureSelection::WholeMap;
+    }
+    match ortho_capture() {
+        Some(c) => CaptureSelection::Chunk(c),
+        None => CaptureSelection::Off,
+    }
+}
+
+/// The capture's square output size in PHYSICAL pixels: the plan's `renderPixels` and
+/// `render_chunk.py --resolution`. A batch carries it in the file; a single tile takes
+/// `EFT_ORTHO_PIXELS`.
+///
+/// Present => the camera renders to an OFFSCREEN image of exactly this size, so the output is
+/// independent of the window, the desktop's display scaling and any UI. Absent on a single tile =>
+/// the window is the target, as before, which keeps an interactive `EFT_ORTHO` launch usable for
+/// eyeballing a frame.
+pub fn ortho_capture_pixels() -> Option<u32> {
+    if let Some(b) = batch() {
+        return Some(b.pixels);
+    }
+
+    let raw = std::env::var("EFT_ORTHO_PIXELS").ok()?;
+    match raw.trim().parse::<u32>() {
+        Ok(px) if px > 0 && px <= 16384 => Some(px),
+        _ => {
+            eprintln!("EFT_ORTHO_PIXELS='{raw}': want a square size in 1..=16384");
+            None
+        }
+    }
+}
+
+/// True for any capture process, cached: the render world asks once per frame.
+///
+/// A tile must be REPRODUCIBLE -- the same square rendered twice, in two processes or twice in one
+/// batch, has to come out the same -- so a capture freezes the animation clock (`gfx.w`, the phase
+/// behind the grass sway and the water shimmer). Left running, a batch renders each tile at a
+/// different instant and no two runs agree; measured on Factory chunk 1,1, six identical jobs in
+/// one batch drifted apart by up to 17k pixels. Blender renders a still scene, so frozen is also
+/// the contract.
+pub fn capturing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| ortho_capture().is_some())
+}
+
+/// True when the batch holds at least one `--transparent` tile, so the display chain must carry
+/// scene alpha all the way out (see `render::grade::pass_alpha_lane`). Decided once for the
+/// process: the grade pass's alpha lane is a pipeline-wide constant, not a per-tile one, and an
+/// opaque tile is unaffected by it because its own clear colour is opaque.
+pub fn capture_transparent() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| batch().is_some_and(|b| b.jobs.iter().any(|j| j.transparent)))
+}
+
+/// `EFT_ORTHO_OFFSCREEN=0` sends a single tile back to the window instead of an image. Kept as the
+/// A/B for the one class of error an offscreen target exists to remove: the window's size is in
+/// LOGICAL pixels, so a scaled desktop silently rescales the tile, and its swapchain carries
+/// whatever was drawn over it. A batch ignores this -- it has no usable window at all.
+pub fn offscreen() -> bool {
+    batch().is_some()
+        || std::env::var("EFT_ORTHO_OFFSCREEN").map(|v| v.trim() != "0").unwrap_or(true)
+}
+
+/// The offscreen image every capture frame is drawn into, and read back from.
+#[derive(Resource)]
+pub struct CaptureTarget {
+    pub image: Handle<Image>,
+}
+
+impl CaptureTarget {
+    /// Create the target and the camera component that draws into it.
+    ///
+    /// `Rgba8UnormSrgb`, matching the swapchain's encoding so an offscreen tile and a
+    /// window-captured one hold the same values; the screenshot path substitutes its own COPY_SRC
+    /// texture as the colour attachment, so the image's own usages need nothing added.
+    pub fn new(images: &mut Assets<Image>, pixels: u32) -> (Self, Camera) {
+        let mut image = Image::new_target_texture(pixels, pixels, TextureFormat::Rgba8UnormSrgb);
+        image.texture_descriptor.usage |= TextureUsages::COPY_SRC;
+        let image = images.add(image);
+        let camera = Camera {
+            target: RenderTarget::Image(image.clone().into()),
+            ..default()
+        };
+        (Self { image }, camera)
+    }
+}
+
+/// Where the batch driver is in the one job it is working on.
+#[derive(Default, PartialEq, Eq, Clone, Copy, Debug)]
+enum Phase {
+    /// Waiting for the pack, the GPU build and the draw pipelines, then settling.
+    #[default]
+    Loading,
+    /// The camera is on this job's square; let the frames that need it go through.
+    Arming(u32),
+    /// Readback requested; waiting for the pixels.
+    Reading,
+    /// Every tile written; waiting on the PNG encoders.
+    Draining,
+}
+
+#[derive(Resource, Default)]
+struct BatchState {
+    job: usize,
+    phase: Phase,
+    settle: i32,
+    /// Set by the screenshot observer when job `job`'s pixels have arrived.
+    captured: bool,
+    /// PNG encodes, running on the IO pool so they overlap the next tile's render instead of
+    /// stalling it. Joined in `Draining`.
+    saves: Vec<Task<()>>,
+    start: Option<Instant>,
+    job_start: Option<Instant>,
+    /// Per-tile wall time, for the summary line.
+    times_ms: Vec<f32>,
+}
+
+/// How many frames to hold a new camera before reading it back. One would do -- the camera is
+/// extracted and drawn in the frame it is set, and with `EFT_HIZ=0` nothing in the capture path is
+/// temporal -- but a tile is compared against an accepted baseline, so the default leaves slack.
+/// `EFT_ORTHO_BATCH_ARM=<n>` tunes it.
+fn arm_frames() -> u32 {
+    std::env::var("EFT_ORTHO_BATCH_ARM")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(4)
+}
+
+/// Render every job in the batch from the one pack load: point the camera at a square, let it
+/// settle, read the offscreen target back, write the PNG off-thread, move to the next.
+#[allow(clippy::too_many_arguments)]
+fn drive_batch(
+    mut commands: Commands,
+    mut st: ResMut<BatchState>,
+    target: Option<Res<CaptureTarget>>,
+    pending: Res<crate::PendingMapLoad>,
+    gpu_load: Option<Res<crate::render::GpuLoadSignal>>,
+    pack: Option<Res<crate::render::LoadedPack>>,
+    render_path: Res<crate::render::RenderPath>,
+    mut cam: Query<(&mut Transform, &mut Projection), With<crate::render::CullCamera>>,
+    mut clear: ResMut<ClearColor>,
+    mut exit: MessageWriter<bevy::app::AppExit>,
+) {
+    let Some(b) = batch() else { return };
+    let Some(target) = target else { return };
+    let Some(pack) = pack else { return };
+
+    match st.phase {
+        Phase::Loading => {
+            // The same gate `auto_screenshot` uses, and for the same reason: a draw specialization
+            // still compiling draws NOTHING, with no error and no missing resource, so an early
+            // capture yields a sky-only image that looks like a real render.
+            let pipelines_ok = *render_path != crate::render::RenderPath::GpuDriven
+                || crate::render::gpu_driven::DRAW_PIPELINES_READY
+                    .load(std::sync::atomic::Ordering::Relaxed);
+            let ready = pending.loading().is_none()
+                && gpu_load.as_ref().map(|s| !s.in_progress()).unwrap_or(true)
+                && pipelines_ok;
+            if !ready {
+                st.settle = 0;
+                return;
+            }
+            st.settle += 1;
+            let want: i32 = std::env::var("EFT_SHOT_SETTLE")
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(30);
+            if st.settle < want {
+                return;
+            }
+            st.start = Some(Instant::now());
+            st.phase = Phase::Arming(0);
+        }
+        Phase::Arming(n) => {
+            if n == 0 {
+                let Ok((mut tf, mut proj)) = cam.single_mut() else { return };
+                let frame = b.jobs[st.job].frame;
+                let bounds = pack.0.manifest.bounds;
+                let (otf, oproj) = frame.camera(bounds[1], bounds[4]);
+                *tf = otf;
+                *proj = oproj;
+                // Transparent layers clear to nothing at all; opaque ones to the Blender world
+                // colour `setup` chose from the light rig.
+                clear.0 = if b.jobs[st.job].transparent {
+                    Color::NONE
+                } else {
+                    opaque_background()
+                };
+                st.job_start = Some(Instant::now());
+            }
+            if n + 1 < arm_frames() {
+                st.phase = Phase::Arming(n + 1);
+                return;
+            }
+            st.captured = false;
+            let job = &b.jobs[st.job];
+            commands
+                .spawn(bevy::render::view::screenshot::Screenshot::image(target.image.clone()))
+                .observe(save_tile(job.out.clone(), job.transparent));
+            st.phase = Phase::Reading;
+        }
+        Phase::Reading => {
+            if !st.captured {
+                return;
+            }
+            let ms = st.job_start.map(|t| t.elapsed().as_secs_f32() * 1000.0).unwrap_or(0.0);
+            st.times_ms.push(ms);
+            info!(
+                "ortho batch: tile {}/{} -> {} ({ms:.0} ms)",
+                st.job + 1,
+                b.jobs.len(),
+                b.jobs[st.job].out.display()
+            );
+            st.job += 1;
+            st.phase = if st.job < b.jobs.len() { Phase::Arming(0) } else { Phase::Draining };
+        }
+        Phase::Draining => {
+            st.saves.retain_mut(|t| block_on(future::poll_once(t)).is_none());
+            if !st.saves.is_empty() {
+                return;
+            }
+            let total = st.start.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0);
+            let n = st.times_ms.len().max(1);
+            let mean = st.times_ms.iter().sum::<f32>() / n as f32;
+            info!(
+                "ortho batch: {} tile(s) in {total:.2} s ({mean:.0} ms/tile rendered, \
+                 {:.0} ms/tile including the one-time load)",
+                st.times_ms.len(),
+                total * 1000.0 / n as f32
+            );
+            exit.write(bevy::app::AppExit::Success);
+        }
+    }
+}
+
+/// Encode and write one tile on the IO pool, so the next tile's render does not wait on PNG
+/// compression (the single largest per-tile cost once the pack is resident).
+/// The clear colour an opaque tile uses: the Blender world the rig's ambient comes from, or
+/// Atlas's own clear when the capture asked for the pack's look.
+fn opaque_background() -> Color {
+    match crate::render::gpu_driven::capture_background() {
+        Some(bg) => Color::LinearRgba(bevy::color::LinearRgba::rgb(bg.x, bg.y, bg.z)),
+        None => Color::srgb(0.55, 0.58, 0.58),
+    }
+}
+
+fn save_tile(
+    out: PathBuf,
+    transparent: bool,
+) -> impl FnMut(On<bevy::render::view::screenshot::ScreenshotCaptured>, ResMut<BatchState>) {
+    move |captured, mut st| {
+        let img = captured.image.clone();
+        let out = out.clone();
+        let task = IoTaskPool::get().spawn(async move {
+            let dyn_img = match img.try_into_dynamic() {
+                Ok(d) => d,
+                Err(e) => {
+                    error!("ortho batch: {} not readable as an image: {e}", out.display());
+                    return;
+                }
+            };
+            if let Some(dir) = out.parent() {
+                if let Err(e) = std::fs::create_dir_all(dir) {
+                    error!("ortho batch: {}: {e}", dir.display());
+                    return;
+                }
+            }
+            // RGB or RGBA, matching `render_chunk.py`'s `color_mode`.
+            let written = if transparent {
+                dyn_img.to_rgba8().save(&out)
+            } else {
+                dyn_img.to_rgb8().save(&out)
+            };
+            if let Err(e) = written {
+                error!("ortho batch: {}: {e}", out.display());
+            }
+        });
+        st.saves.push(task);
+        st.captured = true;
+    }
+}
+
+pub struct OrthoBatchPlugin;
+
+impl Plugin for OrthoBatchPlugin {
+    fn build(&self, app: &mut App) {
+        if batch().is_none() {
+            return;
+        }
+        app.init_resource::<BatchState>().add_systems(Update, drive_batch);
+    }
+}

@@ -19,6 +19,7 @@ mod game_watch;
 mod gpu_lease;
 mod insights;
 mod import_packs;
+mod ortho;
 mod overlay;
 mod i18n;
 mod inspect;
@@ -64,6 +65,7 @@ use bevy::render::view::{ColorGrading, ColorGradingGlobal, ColorGradingSection, 
 use bevy::window::{CursorGrabMode, CursorOptions, PresentMode, PrimaryWindow};
 
 use eftpack::Pack;
+use ortho::{ortho_capture, ortho_capture_pixels, OrthoCapture};
 use render::{
     CullCamera, EftGpuDrivenPlugin, EftInstancingPlugin, GradeLutCpu, GradePlugin, LoadedPack,
     RenderPath,
@@ -666,7 +668,10 @@ fn reset_map_view(
     let (sun_dir, _) = pack_sun_dir(Some(&pack.0));
     // Toggling ESP on a session that already loaded a Full map leaves the old skybox on the
     // camera; nothing else removes it, and it would keep painting the frame.
-    if esp.0 {
+    // ORTHO CAPTURE: same removal, for the same reason -- the tile's backdrop is the Blender
+    // world colour (`setup` sets it as the clear colour), and a procedural sky painted over an
+    // upper-floor slab, which is mostly empty, would BE most of the tile.
+    if esp.0 || render::gpu_driven::capture_background().is_some() {
         if let Some(sb) = skybox {
             let old = sb.image.clone();
             images.remove(&old);
@@ -1014,7 +1019,10 @@ fn main() {
     // monitor) and idle when the window loses focus (see WinitSettings below) — so with the game in
     // the foreground the viewer stops churning the GPU. EFT_UNCAPPED=1 restores the old uncapped /
     // always-render behaviour for FPS A/B benchmarking.
-    let uncapped = std::env::var("EFT_UNCAPPED").map(|v| v.trim() == "1").unwrap_or(false);
+    // A batch forces it: the window is hidden, so it is never focused, so the reactive-low-power
+    // clock below would run the whole run at 2 fps -- four arm frames per tile would take 2 s.
+    let uncapped = std::env::var("EFT_UNCAPPED").map(|v| v.trim() == "1").unwrap_or(false)
+        || std::env::var_os("EFT_ORTHO_BATCH").is_some();
     let present_mode = if uncapped {
         PresentMode::AutoNoVsync // Immediate/Mailbox — uncapped, lowest latency (benchmark)
     } else {
@@ -1369,6 +1377,7 @@ fn main() {
         ClearColor(Color::srgb(0.55, 0.58, 0.58))
     })
         .add_plugins(pick::PickPlugin) // double-LEFT-click raycast-vs-pack-data debug pick
+        .add_plugins(ortho::OrthoBatchPlugin) // EFT_ORTHO_BATCH: every raster tile from one pack load
         .add_plugins(loot::LootPlugin) // 823 loot containers from tarkmap out/loot.json
         .add_plugins(fx::FxPlugin) // looping fires/smoke/steam from the game's ParticleSystems
         .add_plugins(npc::NpcPlugin) // scavs walking the game's own patrol_ways
@@ -1525,6 +1534,7 @@ fn main() {
 pub fn automated_finite_job() -> bool {
     std::env::var_os("EFT_SHOT").is_some()
         || std::env::var_os("EFT_BENCH").is_some()
+        || std::env::var_os("EFT_ORTHO_BATCH").is_some()
         || std::env::var("EFT_HIDDEN_ALLOW").map(|v| v.trim() == "1").unwrap_or(false)
 }
 
@@ -1788,152 +1798,6 @@ fn frame_for_pack(pack: Option<&crate::eftpack::Pack>) -> (Vec3, Vec3, f32, f32,
     (cam_pos, target, far, yaw, pitch)
 }
 
-/// A deterministic top-down orthographic chunk frame, mirroring the Blender raster renderer's
-/// camera (`_camera` in periscope `tool/raster_maps/blender/render_chunk.py`) so an Atlas capture
-/// and a Blender render of the same chunk cover an identical world square. The accepted tiles are
-/// the contract, so every quantity here is taken from that script rather than chosen.
-///
-/// COORDINATES: the fields hold GAME XZ, the space a map definition's `frame` is written in and
-/// `render_chunk.py` takes on its command line. Pack space -- which IS Atlas world space -- negates
-/// X: periscope `detect_floors.py::pack_to_game_xz` is `(-pack_x, pack_z)`. The conversion happens
-/// once, in `camera()`, so no caller has to carry the sign.
-#[derive(Clone, Copy, Debug)]
-pub struct OrthoCapture {
-    /// Square centre in game XZ.
-    pub center: Vec2,
-    /// Square side in metres (Blender's `ortho_scale`).
-    pub span: f32,
-    /// Game-XZ unit vector drawn rightward in the raster (a map definition's `frame.rightWorld`).
-    pub right: Vec2,
-    /// Game-XZ unit vector drawn downward in the raster (`frame.downWorld`).
-    pub down: Vec2,
-    /// `--minimum-height`: hide geometry below this world Y. The cut plan's
-    /// `minimumHeightMetres`, which `render_floor_chunk.py` passes for every level above the
-    /// ground floor and omits on the ground floor itself. None = down to the pack's floor.
-    pub min_y: Option<f32>,
-    /// `--cut-height`: hide geometry above this world Y (`cutHeightMetres`). None = up to the
-    /// pack's ceiling, which is the uncut base pass.
-    pub cut_y: Option<f32>,
-}
-
-impl OrthoCapture {
-    /// The frame in Atlas world (= pack) space: centre, and the raster's right/down directions.
-    pub fn pack_frame(&self) -> (Vec2, Vec2, Vec2) {
-        let to_pack = |v: Vec2| Vec2::new(-v.x, v.y);
-        (to_pack(self.center), to_pack(self.right), to_pack(self.down))
-    }
-
-    /// Camera pose + projection for a pack's vertical bounds, matching `_camera`: the eye sits 25 m
-    /// above the taller of the pack top and the cut, and the clip range covers exactly the visible
-    /// slab, so an ortho depth buffer spends no precision on empty air above the cut.
-    pub fn camera(&self, min_y: f32, max_y: f32) -> (Transform, Projection) {
-        let visible_bottom = self.min_y.unwrap_or(min_y);
-        let visible_top = self.cut_y.unwrap_or(max_y);
-        let eye_y = max_y.max(visible_top) + 25.0;
-        let near = (eye_y - visible_top - 0.05).max(0.01);
-        let far = (eye_y - visible_bottom + 0.05).max(near + 1.0);
-        let (center, right, down) = self.pack_frame();
-        // Camera basis: +X along the raster's right, +Y along the raster's UP (= -down), so -Z (the
-        // Bevy view direction) comes out as world -Y and the capture looks straight down. Negating
-        // one axis in the game->pack conversion flips handedness, so the determinant checked on the
-        // input (-1, a top-left image frame) is +1 here; [x, y, x cross y] is a rotation either way.
-        let x = Vec3::new(right.x, 0.0, right.y);
-        let y = Vec3::new(-down.x, 0.0, -down.y);
-        let tf = Transform::from_translation(Vec3::new(center.x, eye_y, center.y))
-            .with_rotation(Quat::from_mat3(&Mat3::from_cols(x, y, x.cross(y))));
-        let proj = Projection::Orthographic(OrthographicProjection {
-            // Fixed (not WindowSize/FixedVertical): the square must cover `span` metres whatever
-            // the viewport is, or the capture would silently rescale against the baseline.
-            scaling_mode: bevy::camera::ScalingMode::Fixed {
-                width: self.span,
-                height: self.span,
-            },
-            near,
-            far,
-            ..OrthographicProjection::default_3d()
-        });
-        (tf, proj)
-    }
-}
-
-/// `EFT_ORTHO_PIXELS`: the capture's square output size in PHYSICAL pixels, the plan's
-/// `renderPixels` and `render_chunk.py --resolution`. Read separately from `ortho_capture()`
-/// because the window is built before any pack is known.
-pub fn ortho_capture_pixels() -> Option<u32> {
-    let raw = std::env::var("EFT_ORTHO_PIXELS").ok()?;
-    match raw.trim().parse::<u32>() {
-        Ok(px) if px > 0 => Some(px),
-        _ => {
-            eprintln!("EFT_ORTHO_PIXELS='{raw}': want a positive pixel count");
-            None
-        }
-    }
-}
-
-/// The requested ortho capture frame, or None for the ordinary perspective camera.
-///
-/// `EFT_ORTHO="cx,cz,span"` or `"cx,cz,span,right_x,right_z,down_x,down_z"` — centre in GAME XZ,
-/// square side in metres, and the raster's right/down game-XZ unit vectors (default right=+X,
-/// down=+Z); the same numbers `render_chunk.py` takes. `EFT_ORTHO_MIN_Y` and `EFT_ORTHO_CUT_Y`
-/// are its `--minimum-height` / `--cut-height`, each independently optional.
-///
-/// Malformed input logs and returns None rather than approximating: a capture that quietly framed
-/// the wrong square would be compared against the accepted tiles as if it were valid.
-pub fn ortho_capture() -> Option<OrthoCapture> {
-    let raw = std::env::var("EFT_ORTHO").ok()?;
-    let v: Vec<f32> = raw.split(',').filter_map(|x| x.trim().parse().ok()).collect();
-    let (center, span, right, down) = match v.len() {
-        3 => (Vec2::new(v[0], v[1]), v[2], Vec2::X, Vec2::Y),
-        7 => (
-            Vec2::new(v[0], v[1]),
-            v[2],
-            Vec2::new(v[3], v[4]),
-            Vec2::new(v[5], v[6]),
-        ),
-        _ => {
-            error!("EFT_ORTHO='{raw}': want 3 or 7 comma-separated numbers (cx,cz,span[,rx,rz,dx,dz])");
-            return None;
-        }
-    };
-    if !(span > 0.0) {
-        error!("EFT_ORTHO='{raw}': span must be positive");
-        return None;
-    }
-    // The same orthonormal top-left image frame `render_chunk.py` enforces (determinant -1). A
-    // skewed, non-unit or right-handed pair would shear, rescale or mirror the capture.
-    let det = right.x * down.y - right.y * down.x;
-    if (right.length() - 1.0).abs() > 1.0e-4
-        || (down.length() - 1.0).abs() > 1.0e-4
-        || right.dot(down).abs() > 1.0e-4
-        || (det + 1.0).abs() > 1.0e-4
-    {
-        error!("EFT_ORTHO='{raw}': right/down must be orthogonal unit vectors forming a top-left frame (determinant -1, got {det})");
-        return None;
-    }
-    let height = |key: &str| -> Result<Option<f32>, ()> {
-        match std::env::var(key) {
-            Err(_) => Ok(None),
-            Ok(v) => match v.trim().parse::<f32>() {
-                Ok(h) if h.is_finite() => Ok(Some(h)),
-                _ => {
-                    error!("{key}='{v}': want one finite number (metres of world Y)");
-                    Err(())
-                }
-            },
-        }
-    };
-    let (Ok(min_y), Ok(cut_y)) = (height("EFT_ORTHO_MIN_Y"), height("EFT_ORTHO_CUT_Y")) else {
-        return None;
-    };
-    if let (Some(lo), Some(hi)) = (min_y, cut_y) {
-        if lo > hi {
-            error!("EFT_ORTHO_MIN_Y={lo} is above EFT_ORTHO_CUT_Y={hi}: the slab is empty");
-            return None;
-        }
-    }
-    Some(OrthoCapture { center, span, right, down, min_y, cut_y })
-}
-
 /// The pack's baked sun direction (viewer-space; the bake already conjugates it) + whether it was
 /// found (gates real-time shadows). Falls back to a plausible high overcast sun.
 fn pack_sun_dir(pack: Option<&crate::eftpack::Pack>) -> (Vec3, bool) {
@@ -1987,7 +1851,26 @@ fn setup(
     // (#090909, set in main) must be the backdrop behind the transparent egui panel /
     // the 3D CCTV decor (menu_fx).
     let menu_mode = pack.is_none();
-    let sky = (!menu_mode).then(|| build_sky_cubemap(&mut images, sun_dir));
+    // A capture gets the Blender world instead: one flat background radiance, no sun disk, no
+    // gradient. The ambient the rig lights with and the backdrop the film shows are the SAME
+    // value there, so taking both from the rig keeps them in step across the presets.
+    let capture_bg = render::gpu_driven::capture_background();
+    if let Some(bg) = capture_bg {
+        commands.insert_resource(ClearColor(Color::LinearRgba(bevy::color::LinearRgba::rgb(
+            bg.x, bg.y, bg.z,
+        ))));
+    }
+    let sky = (!menu_mode && capture_bg.is_none())
+        .then(|| build_sky_cubemap(&mut images, sun_dir));
+
+    // OFFSCREEN CAPTURE: with a pixel size known, the camera draws into an image of exactly that
+    // size instead of the window. The window's size is in LOGICAL pixels, so a scaled desktop
+    // silently rescaled the tile; its swapchain also carried whatever UI was drawn over it. An
+    // image target has neither problem, and it is what lets a batch render tile after tile with no
+    // window involved at all.
+    let capture_target = ortho_capture_pixels()
+        .filter(|_| ortho_capture().is_some() && ortho::offscreen())
+        .map(|px| (px, ortho::CaptureTarget::new(&mut images, px)));
 
     let mut cam = commands.spawn((
         Camera3d {
@@ -2083,6 +1966,12 @@ fn setup(
             brightness: 900.0,
             rotation: Quat::IDENTITY,
         });
+    }
+
+    if let Some((px, (res, camera))) = capture_target {
+        info!("ortho capture: offscreen {px}x{px} render target");
+        cam.insert(camera);
+        commands.insert_resource(res);
     }
 
     // Analytic-sky key light (real sun_dir comes from the SH volume sidecar later).
@@ -2592,6 +2481,7 @@ fn auto_screenshot(
     gpu_load: Option<Res<render::GpuLoadSignal>>,
     pack: Option<Res<LoadedPack>>,
     render_path: Res<RenderPath>,
+    capture: Option<Res<ortho::CaptureTarget>>,
 ) {
     if *done {
         return;
@@ -2638,14 +2528,16 @@ fn auto_screenshot(
     use bevy::render::view::screenshot::{save_to_disk, Screenshot};
     let exit_after = std::env::var("EFT_HIDDEN").map(|v| v.trim() == "1").unwrap_or(false)
         || std::env::var("EFT_SHOT_EXIT").map(|v| v.trim() == "1").unwrap_or(false);
+    // An ortho capture draws into an offscreen image, so the WINDOW holds nothing -- shoot the
+    // image the camera actually rendered to.
+    let shot = match capture.as_ref() {
+        Some(c) => Screenshot::image(c.image.clone()),
+        None => Screenshot::primary_window(),
+    };
     if exit_after {
-        commands
-            .spawn(Screenshot::primary_window())
-            .observe(save_screenshot_then_exit(path.clone()));
+        commands.spawn(shot).observe(save_screenshot_then_exit(path.clone()));
     } else {
-        commands
-            .spawn(Screenshot::primary_window())
-            .observe(save_to_disk(path.clone()));
+        commands.spawn(shot).observe(save_to_disk(path.clone()));
     }
     info!(
         "auto-screenshot -> {path} (frame {}, exit_after={exit_after})",

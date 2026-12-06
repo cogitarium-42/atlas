@@ -602,6 +602,16 @@ fn capture_sun() -> [f32; 4] {
     }
 }
 
+/// The capture's background: the Blender world the rig's ambient comes FROM. `render_chunk.py`
+/// sets one world background colour and reads it as both the uniform environment and the film's
+/// backdrop, so a tile's empty sky is that same radiance -- never Atlas's procedural overcast sky,
+/// which on an upper-floor slab (mostly empty) would fill the frame with a gradient Blender never
+/// drew. `None` when not capturing, or under `EFT_ORTHO_LIGHT=pack` (which asks for Atlas's own
+/// look, sky included).
+pub fn capture_background() -> Option<Vec3> {
+    capture_rig().map(|p| p.env)
+}
+
 /// `cap_env` for the uniform: uniform environment radiance. A Lambertian surface under a uniform
 /// environment returns `albedo * radiance`, so this is used without a 1/pi.
 fn capture_env() -> [f32; 4] {
@@ -1909,7 +1919,17 @@ fn softcutout_params(vp: &Option<crate::eftpack::VertPaint>) -> Option<[f32; 4]>
 /// square's XZ extent with the cut faces relaxed by 0.1 m, and the test is the instance's world
 /// AABB overlapping that box. An instance straddling the cut is kept WHOLE -- the cut selects
 /// objects, it never slices geometry, which is why no fragment discard is needed here.
-fn capture_select(pack: &Pack, by_mesh: Vec<Vec<u32>>, cap: &crate::OrthoCapture) -> Vec<Vec<u32>> {
+///
+/// `chunk` is the square to clip to, or `None` to apply only the two CHUNK-INDEPENDENT steps (the
+/// texture exclusion and the dedupe) and keep the whole map. A batch takes that form: the box test
+/// is pixel-redundant with the capture camera -- its XZ extent IS the ortho frustum's square and
+/// its Y range strictly contains the camera's clip range -- so one resident blob serves every tile
+/// and a tile costs a frame instead of a pack load. See `crate::ortho::CaptureSelection`.
+fn capture_select(
+    pack: &Pack,
+    by_mesh: Vec<Vec<u32>>,
+    chunk: Option<&crate::OrthoCapture>,
+) -> Vec<Vec<u32>> {
     let aabbs = match pack.mesh_local_aabbs() {
         Ok(v) => v,
         Err(e) => {
@@ -1919,20 +1939,24 @@ fn capture_select(pack: &Pack, by_mesh: Vec<Vec<u32>>, cap: &crate::OrthoCapture
             return vec![Vec::new(); by_mesh.len()];
         }
     };
-    let (center, right, down) = cap.pack_frame();
-    let half = 0.5 * cap.span;
-    let mut lo2 = Vec2::splat(f32::INFINITY);
-    let mut hi2 = Vec2::splat(f32::NEG_INFINITY);
-    for sx in [-1.0f32, 1.0] {
-        for sy in [-1.0f32, 1.0] {
-            let p = center + sx * right * half + sy * down * half;
-            lo2 = lo2.min(p);
-            hi2 = hi2.max(p);
+    let clip = chunk.map(|cap| {
+        let (center, right, down) = cap.pack_frame();
+        let half = 0.5 * cap.span;
+        let mut lo2 = Vec2::splat(f32::INFINITY);
+        let mut hi2 = Vec2::splat(f32::NEG_INFINITY);
+        for sx in [-1.0f32, 1.0] {
+            for sy in [-1.0f32, 1.0] {
+                let p = center + sx * right * half + sy * down * half;
+                lo2 = lo2.min(p);
+                hi2 = hi2.max(p);
+            }
         }
-    }
-    let b = &pack.manifest.bounds;
-    let box_lo = Vec3::new(lo2.x, cap.min_y.map_or(b[1], |y| y - 0.1), lo2.y);
-    let box_hi = Vec3::new(hi2.x, cap.cut_y.map_or(b[4], |y| y + 0.1), hi2.y);
+        let b = &pack.manifest.bounds;
+        (
+            Vec3::new(lo2.x, cap.min_y.map_or(b[1], |y| y - 0.1), lo2.y),
+            Vec3::new(hi2.x, cap.cut_y.map_or(b[4], |y| y + 0.1), hi2.y),
+        )
+    });
 
     // `render.excludeTextures`: drop every instance with a submesh whose albedo FILE NAME starts
     // with one of these prefixes (the periscope definition's own semantics -- basename, not path).
@@ -1995,11 +2019,13 @@ fn capture_select(pack: &Pack, by_mesh: Vec<Vec<u32>>, cap: &crate::OrthoCapture
                 m.y_axis.abs(),
                 m.z_axis.abs(),
             ) * local_extent;
-            if (world_center + world_extent).cmplt(box_lo).any()
-                || (world_center - world_extent).cmpgt(box_hi).any()
-            {
-                n_bounds += 1;
-                continue;
+            if let Some((box_lo, box_hi)) = clip {
+                if (world_center + world_extent).cmplt(box_lo).any()
+                    || (world_center - world_extent).cmpgt(box_hi).any()
+                {
+                    n_bounds += 1;
+                    continue;
+                }
             }
             let key = (
                 inst.mesh_id,
@@ -2014,9 +2040,15 @@ fn capture_select(pack: &Pack, by_mesh: Vec<Vec<u32>>, cap: &crate::OrthoCapture
         }
         out.push(keep);
     }
+    let where_ = match clip {
+        Some((lo, hi)) => format!(
+            "[{:.1},{:.1},{:.1}]..[{:.1},{:.1},{:.1}]",
+            lo.x, lo.y, lo.z, hi.x, hi.y, hi.z
+        ),
+        None => "the whole map (batch: the camera does the cutting)".to_string(),
+    };
     info!(
-        "ortho capture select: {n_keep} kept, {n_bounds} outside [{:.1},{:.1},{:.1}]..[{:.1},{:.1},{:.1}],          {n_excl} by texture, {n_dupe} duplicate",
-        box_lo.x, box_lo.y, box_lo.z, box_hi.x, box_hi.y, box_hi.z,
+        "ortho capture select: {n_keep} kept, {n_bounds} outside {where_}, {n_excl} by texture, {n_dupe} duplicate"
     );
     out
 }
@@ -2046,9 +2078,10 @@ fn compute_cpu_blob(pack: &Pack, lod: i32, show_disabled: bool) -> Option<CpuDat
     // of its cut -- an AABB test against the chunk's clip bounds, an albedo-prefix exclusion, then a
     // dedupe of identical placements -- and all three are instance-level, so they belong here and
     // not in the cull shader. The realtime path sets no EFT_ORTHO and is untouched.
-    let by_mesh = match crate::ortho_capture() {
-        Some(cap) => capture_select(pack, by_mesh, &cap),
-        None => by_mesh,
+    let by_mesh = match crate::ortho::capture_selection() {
+        crate::ortho::CaptureSelection::Off => by_mesh,
+        crate::ortho::CaptureSelection::Chunk(cap) => capture_select(pack, by_mesh, Some(&cap)),
+        crate::ortho::CaptureSelection::WholeMap => capture_select(pack, by_mesh, None),
     };
     let t_bymesh = build_t0.elapsed(); // phase: instance-by-mesh grouping
     // Per-instance LOD encode (multi-LOD only): (ids.z extra bits, ids.w f16 window). `ids.z` bit8 =
@@ -7566,7 +7599,13 @@ fn prepare_shadow_uniforms(
     // gfx.w = app time in seconds, the phase for the grass WavingGrass sway (gpu_draw.wgsl
     // vertex stage). Wrapped to a long period so f32 keeps sub-millisecond precision over a
     // multi-hour session instead of visibly quantising the animation.
-    let t_wind = (time.elapsed_secs_wrapped() % 3600.0) as f32;
+    // An ortho capture freezes it: see `crate::ortho::capturing`. Every tile must land on the same
+    // phase, or two tiles of one batch -- and two runs of one tile -- disagree.
+    let t_wind = if crate::ortho::capturing() {
+        0.0
+    } else {
+        (time.elapsed_secs_wrapped() % 3600.0) as f32
+    };
     let gfx = match settings.as_ref() {
         Some(s) => [s.fog, s.sky_refl, s.emissive, t_wind],
         None => [1.0, 1.0, 1.0, t_wind],

@@ -494,14 +494,16 @@ fn update_grade_params(
     );
 }
 
-/// 1.0 on a transparent launch (grade must carry scene alpha to the swapchain), else 0.0 (the
-/// historical constant-1.0 behaviour, which map-mode screenshot diffs depend on byte-for-byte).
+/// 1.0 on a transparent launch, or an ortho batch holding a `--transparent` tile (grade must carry
+/// scene alpha out, to the swapchain or to the capture image), else 0.0 (the historical
+/// constant-1.0 behaviour, which map-mode screenshot diffs depend on byte-for-byte).
 /// Read from the env at each call: it is two atomically-cached string compares per frame at most,
 /// and it keeps the decision in exactly one place (main() sets EFT_TRANSPARENT for child sessions).
 fn pass_alpha_lane() -> f32 {
     static LANE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *LANE.get_or_init(|| {
         if std::env::var("EFT_TRANSPARENT").map(|v| v.trim() == "1").unwrap_or(false)
+            || crate::ortho::capture_transparent()
             || crate::menu::config_str_pub("overlayPresentation").as_deref() == Some("transparent")
         {
             1.0
