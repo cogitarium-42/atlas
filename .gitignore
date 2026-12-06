@@ -96,6 +96,11 @@ target_*/
 # markdown at a neutral path so an importer author, a person, or any agent reads the same source;
 # .claude/skills/ holds only a discovery shim pointing here.
 !docs/extraction/**/*.md
+# Same exception, same reason, for the renderer side: docs/ortho-capture.md states the contract the
+# Periscope raster tiles are rendered against (coordinate frames, selection semantics, the light
+# rig) and the traps around it. Invariants the code must obey, verified against the source, not a
+# record of one investigation.
+!docs/ortho-capture.md
 !.claude/skills/**/*.md
 
 # GAME CONTENT - never tracked. The grade LUT source is extracted verbatim from the
