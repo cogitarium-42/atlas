@@ -7990,6 +7990,7 @@ fn debug_dump_indirect(
     render_queue: Res<RenderQueue>,
     buffers: Option<Res<EftGpuBuffers>>,
     draw_inputs: Option<Res<EftDrawBgInputs>>,
+    prepass: Option<Res<EftPrepassResources>>,
     load: Option<Res<GpuLoadSignal>>,
     mut done: Local<bool>,
     mut settle: Local<u32>,
@@ -8108,6 +8109,72 @@ fn debug_dump_indirect(
         }
     }
     staging.unmap();
+
+    // Did ANY of those triangles rasterize? The prepass clears depth to 0.0 (reverse-z far) and
+    // draws from the very same indirect buffer, so a depth target still at 0.0 everywhere means
+    // nothing reached the rasterizer, while populated depth moves the fault into the fragment
+    // stage of the main pass. Needs the prepass to be ACTIVE, which today means EFT_SSAO=1.
+    if let Some(pre) = prepass.as_ref() {
+        match (&pre.depth_texture, pre.active) {
+            (Some(tex), true) => {
+                let (w, h) = (pre.size.x, pre.size.y);
+                let row = (w * 4).div_ceil(256) * 256; // wgpu copy alignment
+                let dst = render_device.create_buffer(&BufferDescriptor {
+                    label: Some("eft_cull_debug_depth"),
+                    size: row as u64 * h as u64,
+                    usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let mut enc = render_device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("eft_cull_debug_depth_copy"),
+                });
+                enc.copy_texture_to_buffer(
+                    tex.as_image_copy(),
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &dst,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(row),
+                            rows_per_image: Some(h),
+                        },
+                    },
+                    Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                );
+                render_queue.submit(Some(enc.finish()));
+                let (tx, rx) = std::sync::mpsc::channel();
+                dst.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+                    let _ = tx.send(r);
+                });
+                if render_device.poll(wgpu::PollType::Wait).is_ok() && matches!(rx.recv(), Ok(Ok(())))
+                {
+                    {
+                        let data = dst.slice(..).get_mapped_range();
+                        let (mut hit, mut maxd) = (0u64, 0.0f32);
+                        for y in 0..h as usize {
+                            let base = y * row as usize;
+                            let px: &[f32] =
+                                bytemuck::cast_slice(&data[base..base + w as usize * 4]);
+                            for &d in px {
+                                if d > 0.0 {
+                                    hit += 1;
+                                    maxd = maxd.max(d);
+                                }
+                            }
+                        }
+                        let tot = w as u64 * h as u64;
+                        eprintln!(
+                            "[cull-debug] prepass depth {w}x{h}: {hit} of {tot} texels written                              ({:.1}%), max depth {maxd:.6}",
+                            100.0 * hit as f64 / tot as f64
+                        );
+                    }
+                    dst.unmap();
+                }
+            }
+            _ => eprintln!(
+                "[cull-debug] prepass inactive (needs EFT_SSAO=1) - no depth to read back"
+            ),
+        }
+    }
 }
 
 /// Blocking copy-and-map of `count` u32s at `offset` bytes. Debug path only: it submits its own
@@ -8364,7 +8431,9 @@ fn prepare_prepass(
             sample_count: 1,
             dimension: TextureDimension::D2,
             format: TextureFormat::Depth32Float,
-            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+            usage: TextureUsages::RENDER_ATTACHMENT
+                | TextureUsages::TEXTURE_BINDING
+                | TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         res.normal_view = Some(normal.create_view(&TextureViewDescriptor::default()));
