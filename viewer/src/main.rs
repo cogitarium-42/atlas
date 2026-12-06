@@ -628,7 +628,16 @@ fn reset_map_view(
     // The screenshot handoff must win AFTER an async cold load becomes active. PostStartup has
     // already removed EFT_POSE by now, so consulting only the environment here used to reframe the
     // camera to the map overview and lose the user's position.
-    if let Some(pose) = startup_pose {
+    // EFT_ORTHO wins outright: a capture frame is a contract against the accepted tiles, and the
+    // async cold-load path reaches `setup` with no pack, so this is where the frame is first
+    // applied on that path (the pack's vertical bounds set the ortho clip range).
+    if let Some(o) = ortho_capture() {
+        let b = pack.0.manifest.bounds;
+        let (otf, oproj) = o.camera(b[1], b[4]);
+        *tf = otf;
+        *proj = oproj;
+        info!("ortho capture: {o:?} -> eye {:?}", otf.translation);
+    } else if let Some(pose) = startup_pose {
         tf.translation = pose.position;
         tf.rotation =
             Quat::from_axis_angle(Vec3::Y, pose.yaw) * Quat::from_axis_angle(Vec3::X, pose.pitch);
@@ -1754,6 +1763,110 @@ fn frame_for_pack(pack: Option<&crate::eftpack::Pack>) -> (Vec3, Vec3, f32, f32,
     (cam_pos, target, far, yaw, pitch)
 }
 
+/// A deterministic top-down orthographic chunk frame, mirroring the Blender raster renderer's
+/// camera (`_camera` in periscope `tool/raster_maps/blender/render_chunk.py`) so an Atlas capture
+/// and a Blender render of the same chunk cover an identical world square. The accepted tiles are
+/// the contract, so every quantity here is taken from that script rather than chosen.
+#[derive(Clone, Copy, Debug)]
+pub struct OrthoCapture {
+    /// Square centre in world XZ.
+    pub center: Vec2,
+    /// Square side in metres (Blender's `ortho_scale`).
+    pub span: f32,
+    /// World-XZ unit vector drawn rightward in the raster (a map definition's `frame.rightWorld`).
+    pub right: Vec2,
+    /// World-XZ unit vector drawn downward in the raster (`frame.downWorld`).
+    pub down: Vec2,
+    /// Visible slab `(minimum_height, cut_height)`, the cut plan's per-region metres. None = the
+    /// pack's whole vertical extent.
+    pub cut: Option<(f32, f32)>,
+}
+
+impl OrthoCapture {
+    /// Camera pose + projection for a pack's vertical bounds, matching `_camera`: the eye sits 25 m
+    /// above the taller of the pack top and the cut, and the clip range covers exactly the visible
+    /// slab, so an ortho depth buffer spends no precision on empty air above the cut.
+    pub fn camera(&self, min_y: f32, max_y: f32) -> (Transform, Projection) {
+        let visible_bottom = self.cut.map_or(min_y, |c| c.0);
+        let visible_top = self.cut.map_or(max_y, |c| c.1);
+        let eye_y = max_y.max(visible_top) + 25.0;
+        let near = (eye_y - visible_top - 0.05).max(0.01);
+        let far = (eye_y - visible_bottom + 0.05).max(near + 1.0);
+        // Camera basis: +X along the raster's right, +Y along the raster's UP (= -down), so -Z (the
+        // Bevy view direction) comes out as world -Y and the capture looks straight down.
+        let x = Vec3::new(self.right.x, 0.0, self.right.y);
+        let y = Vec3::new(-self.down.x, 0.0, -self.down.y);
+        let tf = Transform::from_translation(Vec3::new(self.center.x, eye_y, self.center.y))
+            .with_rotation(Quat::from_mat3(&Mat3::from_cols(x, y, x.cross(y))));
+        let proj = Projection::Orthographic(OrthographicProjection {
+            // Fixed (not WindowSize/FixedVertical): the square must cover `span` metres whatever
+            // the viewport is, or the capture would silently rescale against the baseline.
+            scaling_mode: bevy::camera::ScalingMode::Fixed {
+                width: self.span,
+                height: self.span,
+            },
+            near,
+            far,
+            ..OrthographicProjection::default_3d()
+        });
+        (tf, proj)
+    }
+}
+
+/// The requested ortho capture frame, or None for the ordinary perspective camera.
+///
+/// `EFT_ORTHO="cx,cz,span"` or `"cx,cz,span,right_x,right_z,down_x,down_z"` — centre in world XZ,
+/// square side in metres, and the raster's right/down world-XZ unit vectors (default right=+X,
+/// down=+Z). `EFT_ORTHO_CUT="min_y,cut_y"` sets the visible slab from the cut plan's
+/// `minimumHeightMetres` / `cutHeightMetres`.
+///
+/// Malformed input logs and returns None rather than approximating: a capture that quietly framed
+/// the wrong square would be compared against the accepted tiles as if it were valid.
+pub fn ortho_capture() -> Option<OrthoCapture> {
+    let raw = std::env::var("EFT_ORTHO").ok()?;
+    let v: Vec<f32> = raw.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+    let (center, span, right, down) = match v.len() {
+        3 => (Vec2::new(v[0], v[1]), v[2], Vec2::X, Vec2::Y),
+        7 => (
+            Vec2::new(v[0], v[1]),
+            v[2],
+            Vec2::new(v[3], v[4]),
+            Vec2::new(v[5], v[6]),
+        ),
+        _ => {
+            error!("EFT_ORTHO='{raw}': want 3 or 7 comma-separated numbers (cx,cz,span[,rx,rz,dx,dz])");
+            return None;
+        }
+    };
+    if !(span > 0.0) {
+        error!("EFT_ORTHO='{raw}': span must be positive");
+        return None;
+    }
+    // The same orthonormal top-left image frame `render_chunk.py` enforces (determinant -1). A
+    // skewed, non-unit or right-handed pair would shear, rescale or mirror the capture.
+    let det = right.x * down.y - right.y * down.x;
+    if (right.length() - 1.0).abs() > 1.0e-4
+        || (down.length() - 1.0).abs() > 1.0e-4
+        || right.dot(down).abs() > 1.0e-4
+        || (det + 1.0).abs() > 1.0e-4
+    {
+        error!("EFT_ORTHO='{raw}': right/down must be orthogonal unit vectors forming a top-left frame (determinant -1, got {det})");
+        return None;
+    }
+    let cut = match std::env::var("EFT_ORTHO_CUT") {
+        Err(_) => None,
+        Ok(s) => {
+            let c: Vec<f32> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            if c.len() != 2 || c[0] > c[1] {
+                error!("EFT_ORTHO_CUT='{s}': want 'min_y,cut_y' with min_y <= cut_y");
+                return None;
+            }
+            Some((c[0], c[1]))
+        }
+    };
+    Some(OrthoCapture { center, span, right, down, cut })
+}
+
 /// The pack's baked sun direction (viewer-space; the bake already conjugates it) + whether it was
 /// found (gates real-time shadows). Falls back to a plausible high overcast sun.
 fn pack_sun_dir(pack: Option<&crate::eftpack::Pack>) -> (Vec3, bool) {
@@ -1785,6 +1898,18 @@ fn setup(
     mut gfx: ResMut<render::GfxSettings>,
 ) {
     let (cam_pos, target, far, yaw, pitch) = frame_for_pack(pack.as_ref().map(|p| &*p.0));
+    // EFT_ORTHO replaces that framing with a deterministic top-down chunk square (raster capture).
+    // Its clip range needs the pack's vertical bounds, exactly as the Blender renderer reads them
+    // out of the manifest; with no pack there is nothing to capture and the frame is skipped.
+    let (ortho_tf, ortho_proj) = match (ortho_capture(), pack.as_ref()) {
+        (Some(o), Some(p)) => {
+            let b = p.0.manifest.bounds;
+            let (tf, proj) = o.camera(b[1], b[4]);
+            info!("ortho capture: {o:?} -> eye {:?}", tf.translation);
+            (Some(tf), Some(proj))
+        }
+        _ => (None, None),
+    };
 
     // Sky sun direction from the pack's volume sidecar (same one the SH/shadow path uses, so the
     // skybox sun disk, baked GI and reflected sun agree). The experimental shadow toggle needs a
@@ -1819,14 +1944,17 @@ fn setup(
         // approximation is only the EFT_GRADE=0 fallback.
         // Far plane derived from pack bounds so the whole map is visible; the
         // default 1000 m clipped Interchange (extent >745 m) — Codex P1.
-        Projection::Perspective(PerspectiveProjection {
+        ortho_proj.unwrap_or(Projection::Perspective(PerspectiveProjection {
             far,
             ..default()
-        }),
+        })),
         // Build rotation from yaw/pitch (the FlyCam convention) so it matches FlyCam.{yaw,pitch}
         // exactly — for the normal path these derive from `target`, and EFT_POSE overrides them.
-        Transform::from_translation(cam_pos)
-            .with_rotation(Quat::from_axis_angle(Vec3::Y, yaw) * Quat::from_axis_angle(Vec3::X, pitch)),
+        ortho_tf.unwrap_or_else(|| {
+            Transform::from_translation(cam_pos).with_rotation(
+                Quat::from_axis_angle(Vec3::Y, yaw) * Quat::from_axis_angle(Vec3::X, pitch),
+            )
+        }),
         // The custom instancing path is incompatible with Bevy's GPU indirect
         // draw preprocessing; opt this view out (matches the bevy example).
         NoIndirectDrawing,
