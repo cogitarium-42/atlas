@@ -266,6 +266,12 @@ struct LightGrid {
     grid_min: vec4<f32>,   // xyz = grid world-min corner, w = cell size (meters)
     grid_dims: vec4<u32>,  // xyz = grid dims, w = n_lights (0 => skip the loop)
     params: vec4<f32>,     // x = light_scale, y = ambient_scale, z = rt_enabled (1/0), w unused
+    // ORTHO CAPTURE light rig (raster tiles). cap_sun.xyz = unit direction TOWARD the sun in pack
+    // space, cap_sun.w = its irradiance W/m^2; cap_env.rgb = uniform environment radiance.
+    // cap_sun.w == 0 everywhere else, and the capture branch is skipped, so the realtime look is
+    // untouched.
+    cap_sun: vec4<f32>,
+    cap_env: vec4<f32>,
 };
 @group(3) @binding(8) var<uniform> lgrid: LightGrid;
 // 3 vec4 per light: v0=(pos.xyz,range) v1=(color.rgb,cos_outer) v2=(dir.xyz,cos_inner).
@@ -1457,8 +1463,20 @@ fn fragment(o: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     let ao_f = select(ao_s, 1.0, (m.flags & MAT_FLAG_BLEND) != 0u);
     // SH ambient (× gi_intensity × ambient_scale) + the realtime diffuse (which carries its own
     // light_scale, independent of gi_intensity), all modulated by albedo.
-    let lit = albedo.rgb
-        * ((gi_shadowed * sh.vol_min.w * lgrid.params.y + rt.diffuse) * ao_f + sun_diffuse);
+    // ORTHO CAPTURE: the accepted raster tiles are lit by a rig the Blender renderer builds itself
+    // after wiping the scene -- one shadowless sun plus a flat world background -- and never read
+    // the pack's lights or its SH volume. Reproducing that rig is the contract; reproducing the
+    // pack's own (very dark, on Factory) baked lighting would be the wrong target. Lambert: a sun
+    // of irradiance E gives outgoing radiance albedo*E*cos/pi, and a uniform environment of
+    // radiance L gives albedo*L.
+    var lit: vec3<f32>;
+    if (lgrid.cap_sun.w > 0.0) {
+        let ndl = max(dot(N, lgrid.cap_sun.xyz), 0.0);
+        lit = albedo.rgb * (lgrid.cap_sun.w * ndl * 0.31830989 + lgrid.cap_env.rgb);
+    } else {
+        lit = albedo.rgb
+            * ((gi_shadowed * sh.vol_min.w * lgrid.params.y + rt.diffuse) * ao_f + sun_diffuse);
+    }
 
     var spec_rgb = vec3<f32>(0.0);
     if (dom.mag >= 1e-4) {
@@ -1486,6 +1504,10 @@ fn fragment(o: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     // The realtime-light GGX (rt.spec) is added AFTER the sun-shadow attenuation — it's lit by the
     // practicals, not the sun, so the sun-shadow term must not darken it.
     spec_rgb = spec_rgb * (1.0 - shadow_event) + rt.spec;
+    // Both the GGX lobe and the environment reflection below are aimed by the SH volume's dominant
+    // light. The capture rig has no such light, so they would be reflecting a sun that is not in
+    // the frame; the contract's own render has neither.
+    spec_rgb = select(spec_rgb, vec3<f32>(0.0), lgrid.cap_sun.w > 0.0);
 
     // --- Environment reflection (analytic sky + sun, anchored to the baked SH) --------------------
     // Two environments: the SH volume (scene-accurate color, but a dull ground-level probe) and an
@@ -1501,7 +1523,8 @@ fn fragment(o: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     let sky_env = sky_reflect(R, refl_level);
     let gloss = 1.0 - rough; // per-pixel when RFA — glossy pipes/tiles pop, worn surfaces go matte
     let env = mix(sh_env, max(sh_env, sky_env), gloss);
-    let refl_rgb = env * (fresnel_v * gloss * ENV_REFL_STRENGTH) * (1.0 - shadow_event);
+    var refl_rgb = env * (fresnel_v * gloss * ENV_REFL_STRENGTH) * (1.0 - shadow_event);
+    refl_rgb = select(refl_rgb, vec3<f32>(0.0), lgrid.cap_sun.w > 0.0);
 
     // Water class is needed by BOTH passes now: textured puddles blend (P2), untextured DEEP
     // water (sea / basins) is OPAQUE (P1) so depth sorts it correctly under glass.

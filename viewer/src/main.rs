@@ -807,6 +807,13 @@ fn apply_camera_command(mut cmd: ResMut<CameraCommand>, mut q: Query<(&mut Trans
 }
 
 fn main() {
+    // An ortho capture is a raster tile, so nothing that is not the map may appear in it. EFT_CLEAN
+    // is the existing gate for exactly that (panels and the pick HUD both honour it), so set it
+    // rather than add a second condition at every site. Done before the app is built, which is when
+    // those gates are read.
+    if ortho_capture().is_some() {
+        std::env::set_var("EFT_CLEAN", "1");
+    }
     // Texture-quality (0 full / 1 half / 2 quarter) is read by the render world at map build;
     // seed it from the persisted setting before anything can load a pack.
     // DEFAULT = 1 (Half). Full-resolution textures are ~5 GB on streets alone, which is more

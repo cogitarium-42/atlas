@@ -487,8 +487,60 @@ struct LightGridUniform {
     /// x = light_scale, y = ambient_scale, z = rt_enabled (1/0), w = B4-M sun-diffuse strength
     /// (EFT_SUN_DIFFUSE, 0 on a full/direct bake so it never double-counts the baked sun).
     params: [f32; 4],
+    /// ORTHO CAPTURE light rig: xyz = unit direction TOWARD the sun in pack space, w = its
+    /// irradiance in W/m^2. w = 0 (the default everywhere else) leaves the shader's normal
+    /// baked-SH lighting untouched, so the realtime path is byte-identical.
+    cap_sun: [f32; 4],
+    /// ORTHO CAPTURE ambient: xyz = uniform environment radiance (world colour x strength).
+    cap_env: [f32; 4],
 }
-const _: () = assert!(std::mem::size_of::<LightGridUniform>() == 48);
+const _: () = assert!(std::mem::size_of::<LightGridUniform>() == 80);
+
+/// The ortho capture's sun: `(direction toward the sun in PACK space, irradiance W/m^2)`, or all
+/// zeros when not capturing (the shader then keeps the pack's baked lighting).
+///
+/// The contract is periscope `render_chunk.py::_sun`: one SUN, `energy = 2.0`, `use_shadow = False`,
+/// oriented by `Vector((0.35, -0.45, -1.0)).to_track_quat("-Z", "Y")`. A Blender SUN emits along its
+/// local -Z, so light TRAVELS along that vector and the direction toward the sun is its negation.
+/// Blender space is pack `(x, y, z) -> (x, -z, y)` (`YUP_TO_ZUP` in tools/blender/import_eftpack.py),
+/// so pack = (-0.35, 1.0, -0.45) before normalising. `EFT_ORTHO_SUN="x,y,z,energy"` overrides it for
+/// tuning; the components are pack space.
+fn capture_sun() -> [f32; 4] {
+    if crate::ortho_capture().is_none() {
+        return [0.0; 4];
+    }
+    let (dir, energy) = std::env::var("EFT_ORTHO_SUN")
+        .ok()
+        .and_then(|s| {
+            let v: Vec<f32> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            (v.len() == 4).then(|| (Vec3::new(v[0], v[1], v[2]), v[3]))
+        })
+        .unwrap_or((Vec3::new(-0.35, 1.0, -0.45), 2.0));
+    let d = dir.normalize_or_zero();
+    if d == Vec3::ZERO || energy <= 0.0 {
+        error!("EFT_ORTHO_SUN: direction is degenerate or energy <= 0; capture sun disabled");
+        return [0.0; 4];
+    }
+    [d.x, d.y, d.z, energy]
+}
+
+/// The ortho capture's ambient: uniform environment RADIANCE, the contract's world background
+/// colour (0.025, 0.03, 0.035) times its strength 0.35 (`_configure_render`). A Lambertian surface
+/// under a uniform environment returns `albedo * radiance`, so this is used without a 1/pi.
+/// `EFT_ORTHO_ENV="r,g,b"` overrides, as already-multiplied radiance.
+fn capture_env() -> [f32; 4] {
+    if crate::ortho_capture().is_none() {
+        return [0.0; 4];
+    }
+    let c = std::env::var("EFT_ORTHO_ENV")
+        .ok()
+        .and_then(|s| {
+            let v: Vec<f32> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            (v.len() == 3).then(|| Vec3::new(v[0], v[1], v[2]))
+        })
+        .unwrap_or_else(|| 0.35 * Vec3::new(0.025, 0.03, 0.035));
+    [c.x, c.y, c.z, 0.0]
+}
 
 /// CPU-staged realtime light set + CSR world grid, uploaded once in `prepare_gpu_buffers`.
 /// Rides in `CpuData` (Arc-extracted, then freed with the rest of the staging blob).
@@ -571,6 +623,8 @@ fn build_light_grid(lights: &[crate::eftpack::Light], bounds: &[f32; 6], rt_enab
                 grid_min: [min.x, min.y, min.z, 8.0],
                 grid_dims: [1, 1, 1, 0],
                 params: [light_scale, ambient_scale, 0.0, sun_diffuse],
+                cap_sun: capture_sun(),
+                cap_env: capture_env(),
             },
             lights: lbuf,
             light_group,
@@ -679,6 +733,8 @@ fn build_light_grid(lights: &[crate::eftpack::Light], bounds: &[f32; 6], rt_enab
             grid_min: [min.x, min.y, min.z, cell],
             grid_dims: [nx, ny, nz, lights.len() as u32],
             params: [light_scale, ambient_scale, 1.0, sun_diffuse],
+            cap_sun: capture_sun(),
+            cap_env: capture_env(),
         },
         lights: lbuf,
         light_group,
