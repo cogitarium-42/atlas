@@ -1092,6 +1092,12 @@ fn main() {
                         // point is pixel-exact registration with the game's own framebuffer.
                         bevy::window::WindowResolution::new(size.x as u32, size.y as u32)
                             .with_scale_factor_override(1.0)
+                    } else if let Some(px) = ortho_capture_pixels() {
+                        // Scale factor 1: EFT_ORTHO_PIXELS is `render_chunk.py --resolution`, a
+                        // count of PHYSICAL pixels. Without the override a 125%-scaled desktop
+                        // silently returns a 1.25x image, so the tile would not line up with the
+                        // accepted one at all.
+                        bevy::window::WindowResolution::new(px, px).with_scale_factor_override(1.0)
                     } else {
                         std::env::var("EFT_WIN")
                             .ok()
@@ -1447,6 +1453,18 @@ fn main() {
         // releases; adjust these two lines if they don't match your bevy_egui 0.37.x.
         // egui UI runs in EguiPrimaryContextPass, not Update (else ctx_mut() panics: no fonts).
         app.add_plugins(bevy_egui::EguiPlugin::default());
+        // ORTHO CAPTURE: no primary egui context, so no panel is created and none is drawn into
+        // the tile. Every panel here reaches its context through `ctx_mut()` and returns on Err,
+        // so withholding the context disables all of them at one point instead of 18. It also
+        // stops `ui::fit_camera_viewport` writing `PanelLensShift`, which lens-shifts the camera
+        // by half the panel width -- on a capture that is a silent framing error, not a cosmetic
+        // one.
+        if ortho_capture().is_some() {
+            app.insert_resource(bevy_egui::EguiGlobalSettings {
+                auto_create_primary_context: false,
+                ..default()
+            });
+        }
         if menu_mode {
             app.add_systems(bevy_egui::EguiPrimaryContextPass, menu::menu_ui);
         }
@@ -1767,36 +1785,54 @@ fn frame_for_pack(pack: Option<&crate::eftpack::Pack>) -> (Vec3, Vec3, f32, f32,
 /// camera (`_camera` in periscope `tool/raster_maps/blender/render_chunk.py`) so an Atlas capture
 /// and a Blender render of the same chunk cover an identical world square. The accepted tiles are
 /// the contract, so every quantity here is taken from that script rather than chosen.
+///
+/// COORDINATES: the fields hold GAME XZ, the space a map definition's `frame` is written in and
+/// `render_chunk.py` takes on its command line. Pack space -- which IS Atlas world space -- negates
+/// X: periscope `detect_floors.py::pack_to_game_xz` is `(-pack_x, pack_z)`. The conversion happens
+/// once, in `camera()`, so no caller has to carry the sign.
 #[derive(Clone, Copy, Debug)]
 pub struct OrthoCapture {
-    /// Square centre in world XZ.
+    /// Square centre in game XZ.
     pub center: Vec2,
     /// Square side in metres (Blender's `ortho_scale`).
     pub span: f32,
-    /// World-XZ unit vector drawn rightward in the raster (a map definition's `frame.rightWorld`).
+    /// Game-XZ unit vector drawn rightward in the raster (a map definition's `frame.rightWorld`).
     pub right: Vec2,
-    /// World-XZ unit vector drawn downward in the raster (`frame.downWorld`).
+    /// Game-XZ unit vector drawn downward in the raster (`frame.downWorld`).
     pub down: Vec2,
-    /// Visible slab `(minimum_height, cut_height)`, the cut plan's per-region metres. None = the
-    /// pack's whole vertical extent.
-    pub cut: Option<(f32, f32)>,
+    /// `--minimum-height`: hide geometry below this world Y. The cut plan's
+    /// `minimumHeightMetres`, which `render_floor_chunk.py` passes for every level above the
+    /// ground floor and omits on the ground floor itself. None = down to the pack's floor.
+    pub min_y: Option<f32>,
+    /// `--cut-height`: hide geometry above this world Y (`cutHeightMetres`). None = up to the
+    /// pack's ceiling, which is the uncut base pass.
+    pub cut_y: Option<f32>,
 }
 
 impl OrthoCapture {
+    /// The frame in Atlas world (= pack) space: centre, and the raster's right/down directions.
+    pub fn pack_frame(&self) -> (Vec2, Vec2, Vec2) {
+        let to_pack = |v: Vec2| Vec2::new(-v.x, v.y);
+        (to_pack(self.center), to_pack(self.right), to_pack(self.down))
+    }
+
     /// Camera pose + projection for a pack's vertical bounds, matching `_camera`: the eye sits 25 m
     /// above the taller of the pack top and the cut, and the clip range covers exactly the visible
     /// slab, so an ortho depth buffer spends no precision on empty air above the cut.
     pub fn camera(&self, min_y: f32, max_y: f32) -> (Transform, Projection) {
-        let visible_bottom = self.cut.map_or(min_y, |c| c.0);
-        let visible_top = self.cut.map_or(max_y, |c| c.1);
+        let visible_bottom = self.min_y.unwrap_or(min_y);
+        let visible_top = self.cut_y.unwrap_or(max_y);
         let eye_y = max_y.max(visible_top) + 25.0;
         let near = (eye_y - visible_top - 0.05).max(0.01);
         let far = (eye_y - visible_bottom + 0.05).max(near + 1.0);
+        let (center, right, down) = self.pack_frame();
         // Camera basis: +X along the raster's right, +Y along the raster's UP (= -down), so -Z (the
-        // Bevy view direction) comes out as world -Y and the capture looks straight down.
-        let x = Vec3::new(self.right.x, 0.0, self.right.y);
-        let y = Vec3::new(-self.down.x, 0.0, -self.down.y);
-        let tf = Transform::from_translation(Vec3::new(self.center.x, eye_y, self.center.y))
+        // Bevy view direction) comes out as world -Y and the capture looks straight down. Negating
+        // one axis in the game->pack conversion flips handedness, so the determinant checked on the
+        // input (-1, a top-left image frame) is +1 here; [x, y, x cross y] is a rotation either way.
+        let x = Vec3::new(right.x, 0.0, right.y);
+        let y = Vec3::new(-down.x, 0.0, -down.y);
+        let tf = Transform::from_translation(Vec3::new(center.x, eye_y, center.y))
             .with_rotation(Quat::from_mat3(&Mat3::from_cols(x, y, x.cross(y))));
         let proj = Projection::Orthographic(OrthographicProjection {
             // Fixed (not WindowSize/FixedVertical): the square must cover `span` metres whatever
@@ -1813,12 +1849,26 @@ impl OrthoCapture {
     }
 }
 
+/// `EFT_ORTHO_PIXELS`: the capture's square output size in PHYSICAL pixels, the plan's
+/// `renderPixels` and `render_chunk.py --resolution`. Read separately from `ortho_capture()`
+/// because the window is built before any pack is known.
+pub fn ortho_capture_pixels() -> Option<u32> {
+    let raw = std::env::var("EFT_ORTHO_PIXELS").ok()?;
+    match raw.trim().parse::<u32>() {
+        Ok(px) if px > 0 => Some(px),
+        _ => {
+            eprintln!("EFT_ORTHO_PIXELS='{raw}': want a positive pixel count");
+            None
+        }
+    }
+}
+
 /// The requested ortho capture frame, or None for the ordinary perspective camera.
 ///
-/// `EFT_ORTHO="cx,cz,span"` or `"cx,cz,span,right_x,right_z,down_x,down_z"` — centre in world XZ,
-/// square side in metres, and the raster's right/down world-XZ unit vectors (default right=+X,
-/// down=+Z). `EFT_ORTHO_CUT="min_y,cut_y"` sets the visible slab from the cut plan's
-/// `minimumHeightMetres` / `cutHeightMetres`.
+/// `EFT_ORTHO="cx,cz,span"` or `"cx,cz,span,right_x,right_z,down_x,down_z"` — centre in GAME XZ,
+/// square side in metres, and the raster's right/down game-XZ unit vectors (default right=+X,
+/// down=+Z); the same numbers `render_chunk.py` takes. `EFT_ORTHO_MIN_Y` and `EFT_ORTHO_CUT_Y`
+/// are its `--minimum-height` / `--cut-height`, each independently optional.
 ///
 /// Malformed input logs and returns None rather than approximating: a capture that quietly framed
 /// the wrong square would be compared against the accepted tiles as if it were valid.
@@ -1853,18 +1903,28 @@ pub fn ortho_capture() -> Option<OrthoCapture> {
         error!("EFT_ORTHO='{raw}': right/down must be orthogonal unit vectors forming a top-left frame (determinant -1, got {det})");
         return None;
     }
-    let cut = match std::env::var("EFT_ORTHO_CUT") {
-        Err(_) => None,
-        Ok(s) => {
-            let c: Vec<f32> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
-            if c.len() != 2 || c[0] > c[1] {
-                error!("EFT_ORTHO_CUT='{s}': want 'min_y,cut_y' with min_y <= cut_y");
-                return None;
-            }
-            Some((c[0], c[1]))
+    let height = |key: &str| -> Result<Option<f32>, ()> {
+        match std::env::var(key) {
+            Err(_) => Ok(None),
+            Ok(v) => match v.trim().parse::<f32>() {
+                Ok(h) if h.is_finite() => Ok(Some(h)),
+                _ => {
+                    error!("{key}='{v}': want one finite number (metres of world Y)");
+                    Err(())
+                }
+            },
         }
     };
-    Some(OrthoCapture { center, span, right, down, cut })
+    let (Ok(min_y), Ok(cut_y)) = (height("EFT_ORTHO_MIN_Y"), height("EFT_ORTHO_CUT_Y")) else {
+        return None;
+    };
+    if let (Some(lo), Some(hi)) = (min_y, cut_y) {
+        if lo > hi {
+            error!("EFT_ORTHO_MIN_Y={lo} is above EFT_ORTHO_CUT_Y={hi}: the slab is empty");
+            return None;
+        }
+    }
+    Some(OrthoCapture { center, span, right, down, min_y, cut_y })
 }
 
 /// The pack's baked sun direction (viewer-space; the bake already conjugates it) + whether it was

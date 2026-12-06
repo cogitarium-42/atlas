@@ -1763,6 +1763,126 @@ fn softcutout_params(vp: &Option<crate::eftpack::VertPaint>) -> Option<[f32; 4]>
 /// the caller (`poll_cpu_build`) clears the loading flag in that case. The heavy work here — the
 /// fused geometry encode, the material table, grass, SH/light-grid load — is exactly what used to
 /// stall the main thread for ~0.6–1.3 s per map load.
+/// The Blender raster renderer's import-time instance selection for one ortho chunk, applied to the
+/// by-mesh instance lists. Returns them with every instance that renderer would not have imported
+/// removed, so an Atlas capture draws the same set of objects as the accepted tile.
+///
+/// Mirrors `select_bounded` step for step, including its tolerances: the clip box is the chunk
+/// square's XZ extent with the cut faces relaxed by 0.1 m, and the test is the instance's world
+/// AABB overlapping that box. An instance straddling the cut is kept WHOLE -- the cut selects
+/// objects, it never slices geometry, which is why no fragment discard is needed here.
+fn capture_select(pack: &Pack, by_mesh: Vec<Vec<u32>>, cap: &crate::OrthoCapture) -> Vec<Vec<u32>> {
+    let aabbs = match pack.mesh_local_aabbs() {
+        Ok(v) => v,
+        Err(e) => {
+            // Refuse rather than approximate: a capture missing its selection would be compared
+            // against the accepted tiles as if it were valid.
+            error!("ortho capture: mesh_local_aabbs failed ({e:#}); NOTHING will be drawn");
+            return vec![Vec::new(); by_mesh.len()];
+        }
+    };
+    let (center, right, down) = cap.pack_frame();
+    let half = 0.5 * cap.span;
+    let mut lo2 = Vec2::splat(f32::INFINITY);
+    let mut hi2 = Vec2::splat(f32::NEG_INFINITY);
+    for sx in [-1.0f32, 1.0] {
+        for sy in [-1.0f32, 1.0] {
+            let p = center + sx * right * half + sy * down * half;
+            lo2 = lo2.min(p);
+            hi2 = hi2.max(p);
+        }
+    }
+    let b = &pack.manifest.bounds;
+    let box_lo = Vec3::new(lo2.x, cap.min_y.map_or(b[1], |y| y - 0.1), lo2.y);
+    let box_hi = Vec3::new(hi2.x, cap.cut_y.map_or(b[4], |y| y + 0.1), hi2.y);
+
+    // `render.excludeTextures`: drop every instance with a submesh whose albedo FILE NAME starts
+    // with one of these prefixes (the periscope definition's own semantics -- basename, not path).
+    let excl: Vec<String> = std::env::var("EFT_ORTHO_EXCLUDE")
+        .ok()
+        .map(|s| {
+            s.split(',')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mesh_excluded: Vec<bool> = pack
+        .manifest
+        .meshes
+        .iter()
+        .map(|m| {
+            !excl.is_empty()
+                && m.submeshes.iter().any(|sm| {
+                    pack.materials
+                        .get(sm.material_id as usize)
+                        .and_then(|mat| mat.albedo.as_deref())
+                        .map(|a| {
+                            let name = a.rsplit(['/', '\\']).next().unwrap_or(a);
+                            excl.iter().any(|p| name.starts_with(p.as_str()))
+                        })
+                        .unwrap_or(false)
+                })
+        })
+        .collect();
+
+    // Dedupe: some scenes place the same object twice and translucent copies would stack their
+    // coverage. Keyed on (meshId, affine rounded to 1e-3) exactly as `select_bounded` does, and
+    // kept GLOBAL across meshes so the key means the same thing as there.
+    let mut seen: std::collections::HashSet<(u32, [i64; 12])> = std::collections::HashSet::new();
+    let (mut n_bounds, mut n_excl, mut n_dupe, mut n_keep) = (0usize, 0usize, 0usize, 0usize);
+    let mut out: Vec<Vec<u32>> = Vec::with_capacity(by_mesh.len());
+    for (mi, ids) in by_mesh.into_iter().enumerate() {
+        if mesh_excluded.get(mi).copied().unwrap_or(false) {
+            n_excl += ids.len();
+            out.push(Vec::new());
+            continue;
+        }
+        let (local_lo, local_hi) = aabbs.get(mi).copied().unwrap_or((Vec3::ZERO, Vec3::ZERO));
+        let local_center = 0.5 * (local_hi + local_lo);
+        let local_extent = 0.5 * (local_hi - local_lo);
+        let mut keep = Vec::with_capacity(ids.len());
+        for i in ids {
+            let inst = &pack.instances[i as usize];
+            let a = &inst.affine;
+            let m = Mat3::from_cols(
+                Vec3::new(a[0], a[4], a[8]),
+                Vec3::new(a[1], a[5], a[9]),
+                Vec3::new(a[2], a[6], a[10]),
+            );
+            let world_center = m * local_center + Vec3::new(a[3], a[7], a[11]);
+            // |M| * extent: the AABB of the transformed box, shear included.
+            let world_extent = Mat3::from_cols(
+                m.x_axis.abs(),
+                m.y_axis.abs(),
+                m.z_axis.abs(),
+            ) * local_extent;
+            if (world_center + world_extent).cmplt(box_lo).any()
+                || (world_center - world_extent).cmpgt(box_hi).any()
+            {
+                n_bounds += 1;
+                continue;
+            }
+            let key = (
+                inst.mesh_id,
+                std::array::from_fn(|k| (a[k] * 1000.0).round() as i64),
+            );
+            if !seen.insert(key) {
+                n_dupe += 1;
+                continue;
+            }
+            n_keep += 1;
+            keep.push(i);
+        }
+        out.push(keep);
+    }
+    info!(
+        "ortho capture select: {n_keep} kept, {n_bounds} outside [{:.1},{:.1},{:.1}]..[{:.1},{:.1},{:.1}],          {n_excl} by texture, {n_dupe} duplicate",
+        box_lo.x, box_lo.y, box_lo.z, box_hi.x, box_hi.y, box_hi.z,
+    );
+    out
+}
+
 fn compute_cpu_blob(pack: &Pack, lod: i32, show_disabled: bool) -> Option<CpuData> {
     let build_t0 = std::time::Instant::now(); // STALL INSTRUMENTATION (off-thread now)
     // DISTANCE-LOD: a pack that ships more than one shell per group ("multi-LOD") packs EVERY shell
@@ -1783,7 +1903,15 @@ fn compute_cpu_blob(pack: &Pack, lod: i32, show_disabled: bool) -> Option<CpuDat
             v.retain(|&i| !pack.instances[i as usize].is_inactive());
         }
     }
-    let by_mesh = by_mesh;
+    // ORTHO CAPTURE: mirror the Blender raster renderer's import-time instance selection
+    // (`select_bounded` in periscope tool/raster_maps/atlas_import.py). That selection IS the whole
+    // of its cut -- an AABB test against the chunk's clip bounds, an albedo-prefix exclusion, then a
+    // dedupe of identical placements -- and all three are instance-level, so they belong here and
+    // not in the cull shader. The realtime path sets no EFT_ORTHO and is untouched.
+    let by_mesh = match crate::ortho_capture() {
+        Some(cap) => capture_select(pack, by_mesh, &cap),
+        None => by_mesh,
+    };
     let t_bymesh = build_t0.elapsed(); // phase: instance-by-mesh grouping
     // Per-instance LOD encode (multi-LOD only): (ids.z extra bits, ids.w f16 window). `ids.z` bit8 =
     // is-default-shell, bits9..12 = lod_index (clamped 0..15); `ids.w` = pack_f16(near', far') where the
