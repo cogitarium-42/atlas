@@ -1678,6 +1678,8 @@ impl Plugin for EftGpuDrivenPlugin {
                         .after(prepare_gpu_buffers)
                         .before(prepare_shadow_uniforms),
                     queue_gpu_driven.in_set(RenderSystems::QueueMeshes),
+                    // EFT_CULL_DEBUG=1 diagnostic; inert otherwise.
+                    debug_dump_indirect.in_set(RenderSystems::Cleanup),
                 ),
             )
             // #5: EftCull (writes visible/indirect) -> EftShadow (reads them, writes the depth
@@ -3415,6 +3417,26 @@ fn compute_cpu_blob(pack: &Pack, lod: i32, show_disabled: bool) -> Option<CpuDat
         info!("gpu-driven sea: synthesized ocean quad at y={sl:.1} ({:.0}x{:.0} m)", hx * 2.0, hz * 2.0);
     }
 
+    if std::env::var("EFT_CULL_DEBUG").map(|v| v.trim() == "1").unwrap_or(false) {
+        let (mut c0, mut c1, mut c2, mut zero_idx, mut zero_inst) = (0usize, 0, 0, 0, 0);
+        for mm in &mesh_meta {
+            match mm.blend_class {
+                0 => c0 += 1,
+                1 => c1 += 1,
+                _ => c2 += 1,
+            }
+            if mm.index_count == 0 {
+                zero_idx += 1;
+            }
+            if mm.instance_count == 0 {
+                zero_inst += 1;
+            }
+        }
+        eprintln!(
+            "[cull-debug] CPU mesh_meta: {} records; blend_class 0(opaque)={c0} 1(blend)={c1}              2(mixed)={c2}; index_count==0 on {zero_idx}; instance_count==0 on {zero_inst}",
+            mesh_meta.len()
+        );
+    }
     let mesh_count = mesh_meta.len() as u32;
     let instance_total = inst_cursor;
     if mesh_count == 0 || instance_total == 0 {
@@ -4447,7 +4469,7 @@ pub(crate) fn prepare_gpu_buffers(
             let vertex = render_device.create_buffer(&BufferDescriptor {
                 label: Some("eft_gpu_vertex"),
                 size: vtx_total as u64,
-                usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
+                usage: BufferUsages::VERTEX | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
             let index = render_device.create_buffer(&BufferDescriptor {
@@ -4654,7 +4676,7 @@ pub(crate) fn prepare_gpu_buffers(
     let instances = render_device.create_buffer_with_data(&BufferInitDescriptor {
         label: Some("eft_gpu_instances"),
         contents: bytemuck::cast_slice(instance_records),
-        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
     });
     // DOORS: match each swing door to its GPU instance (the panel sits at the door pivot) so
     // `animate_doors` can rotate it on click. Nearest instance by translation within 1.5 m.
@@ -4795,13 +4817,16 @@ pub(crate) fn prepare_gpu_buffers(
     let visible = render_device.create_buffer(&BufferDescriptor {
         label: Some("eft_gpu_visible"),
         size: instance_total as u64 * 4,
-        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
     let indirect = render_device.create_buffer(&BufferDescriptor {
         label: Some("eft_gpu_indirect"),
         size: cpu.mesh_count as u64 * DRAW_ARG_STRIDE,
-        usage: BufferUsages::INDIRECT | BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        usage: BufferUsages::INDIRECT
+            | BufferUsages::STORAGE
+            | BufferUsages::COPY_DST
+            | BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
     let indirect_blend = render_device.create_buffer(&BufferDescriptor {
@@ -7667,6 +7692,27 @@ fn queue_gpu_driven(
                 );
             }
         }
+        if std::env::var("EFT_CULL_DEBUG").map(|v| v.trim() == "1").unwrap_or(false) {
+            // Print ONCE, when every specialization has finished compiling. The first frames run
+            // before the pipelines exist, so an early sample says nothing about the captured frame.
+            static SETTLED: AtomicBool = AtomicBool::new(false);
+            let ready = |id| pipeline_cache.get_render_pipeline(id).is_some();
+            let all = ready(opaque_pipeline)
+                && ready(blend_pipeline)
+                && ready(decal_depth_pipeline)
+                && ready(decal_color_pipeline);
+            if all && !SETTLED.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "[cull-debug] queue: {} marker(s), {} blend run(s); pipelines ready:                      opaque={} blend={} decal_depth={} decal_color={}",
+                    markers.iter().count(),
+                    order_cache.runs.len(),
+                    ready(opaque_pipeline),
+                    ready(blend_pipeline),
+                    ready(decal_depth_pipeline),
+                    ready(decal_color_pipeline),
+                );
+            }
+        }
         for (entity, main_entity) in &markers {
             // Transparent3d sorts ASCENDING by distance (values increase toward the camera), so
             // the OPAQUE item at a large NEGATIVE distance runs FIRST and writes depth. The blend
@@ -7932,6 +7978,175 @@ impl SpecializedRenderPipeline for EftDrawPipeline {
 }
 
 // ===========================================================================
+/// `EFT_CULL_DEBUG=1`: one-shot readback of the OPAQUE indirect records after the cull.
+///
+/// A map that draws nothing on this path fails in one of three places, and from outside they look
+/// identical. The record tells them apart: `index_count == 0` everywhere means `cs_reset` zeroed
+/// the opaque side (blend classification), `instance_count == 0` everywhere means `cs_cull`
+/// passed nothing (cull inputs), and both non-zero means the draw args are live and the fault is
+/// downstream of this buffer.
+fn debug_dump_indirect(
+    render_device: Res<RenderDevice>,
+    render_queue: Res<RenderQueue>,
+    buffers: Option<Res<EftGpuBuffers>>,
+    draw_inputs: Option<Res<EftDrawBgInputs>>,
+    load: Option<Res<GpuLoadSignal>>,
+    mut done: Local<bool>,
+    mut settle: Local<u32>,
+) {
+    if *done || !std::env::var("EFT_CULL_DEBUG").map(|v| v.trim() == "1").unwrap_or(false) {
+        return;
+    }
+    let Some(buffers) = buffers else { return };
+    // Wait for the streamed build to finish, then give the cull a few settled frames.
+    if load.map(|s| s.in_progress()).unwrap_or(false) {
+        *settle = 0;
+        return;
+    }
+    *settle += 1;
+    if *settle < 30 {
+        return;
+    }
+    *done = true;
+
+    let n = buffers.mesh_count as usize;
+    let size = buffers.mesh_count as u64 * DRAW_ARG_STRIDE;
+    let staging = render_device.create_buffer(&BufferDescriptor {
+        label: Some("eft_cull_debug_readback"),
+        size,
+        usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut enc = render_device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("eft_cull_debug_copy"),
+    });
+    enc.copy_buffer_to_buffer(&buffers.indirect, 0, &staging, 0, size);
+    render_queue.submit(Some(enc.finish()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    if render_device.poll(wgpu::PollType::Wait).is_err() {
+        eprintln!("[cull-debug] device.poll failed");
+        return;
+    }
+    if !matches!(rx.recv(), Ok(Ok(()))) {
+        eprintln!("[cull-debug] buffer map failed");
+        return;
+    }
+    {
+        let data = staging.slice(..).get_mapped_range();
+        let r: &[u32] = bytemuck::cast_slice(&data);
+        // DrawIndexedIndirectArgs: index_count, instance_count, first_index, base_vertex, first_instance
+        let (mut live_idx, mut live_inst, mut drawable, mut tot_inst, mut tot_tris) =
+            (0usize, 0usize, 0usize, 0u64, 0u64);
+        for m in 0..n {
+            let (ic, inst) = (r[m * 5], r[m * 5 + 1]);
+            if ic > 0 {
+                live_idx += 1;
+            }
+            if inst > 0 {
+                live_inst += 1;
+            }
+            if ic > 0 && inst > 0 {
+                drawable += 1;
+                tot_tris += (ic as u64 / 3) * inst as u64;
+            }
+            tot_inst += inst as u64;
+        }
+        eprintln!(
+            "[cull-debug] {n} opaque records: index_count>0 on {live_idx}, instance_count>0 on              {live_inst}, DRAWABLE {drawable}; {tot_inst} visible instances of {}, {tot_tris} tris",
+            buffers.instance_total
+        );
+        for m in (0..n).step_by((n / 8).max(1)).take(8) {
+            eprintln!(
+                "[cull-debug]   mesh {m}: index_count={} instance_count={} first_index={}                  base_vertex={} first_instance={}",
+                r[m * 5],
+                r[m * 5 + 1],
+                r[m * 5 + 2],
+                r[m * 5 + 3] as i32,
+                r[m * 5 + 4],
+            );
+        }
+        // Follow the draw's OWN fetch for the first few drawable meshes: visible[first_instance]
+        // -> instance record -> affine translation + world sphere, and the vertex the index run
+        // starts from. Garbage here is a vertex-stage fault; sane values move the fault to the
+        // fragment stage.
+        if let Some(di) = draw_inputs.as_ref() {
+            let drawables: Vec<usize> =
+                (0..n).filter(|&m| r[m * 5] > 0 && r[m * 5 + 1] > 0).take(4).collect();
+            for m in drawables {
+                let first_instance = r[m * 5 + 4] as u64;
+                let base_vertex = r[m * 5 + 3] as u64;
+                let vis = debug_read_u32s(&render_device, &render_queue, &di.visible, first_instance * 4, 1);
+                let Some(inst_idx) = vis.first().copied() else { continue };
+                let rec = debug_read_u32s(
+                    &render_device,
+                    &render_queue,
+                    &di.instances,
+                    inst_idx as u64 * 80,
+                    20,
+                );
+                let vtx = debug_read_u32s(
+                    &render_device,
+                    &render_queue,
+                    &buffers.vertex,
+                    base_vertex * 32,
+                    8,
+                );
+                let f = |v: &[u32], i: usize| -> f32 { f32::from_bits(v[i]) };
+                if rec.len() == 20 && vtx.len() == 8 {
+                    eprintln!(
+                        "[cull-debug]   DRAW mesh {m}: visible[{first_instance}]={inst_idx}                          affine_t=({:.2},{:.2},{:.2}) sphere=({:.2},{:.2},{:.2} r={:.2})                          ids=[{},{},{},{}] vtx0=({:.2},{:.2},{:.2})",
+                        f(&rec, 3), f(&rec, 7), f(&rec, 11),
+                        f(&rec, 16), f(&rec, 17), f(&rec, 18), f(&rec, 19),
+                        rec[12], rec[13], rec[14], rec[15],
+                        f(&vtx, 0), f(&vtx, 1), f(&vtx, 2),
+                    );
+                }
+            }
+        }
+    }
+    staging.unmap();
+}
+
+/// Blocking copy-and-map of `count` u32s at `offset` bytes. Debug path only: it submits its own
+/// encoder and waits on the device, which would be unacceptable in a frame but is exactly what a
+/// one-shot diagnostic wants.
+fn debug_read_u32s(
+    device: &RenderDevice,
+    queue: &RenderQueue,
+    src: &Buffer,
+    offset: u64,
+    count: u64,
+) -> Vec<u32> {
+    let size = count * 4;
+    let staging = device.create_buffer(&BufferDescriptor {
+        label: Some("eft_cull_debug_window"),
+        size,
+        usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("eft_cull_debug_window_copy"),
+    });
+    enc.copy_buffer_to_buffer(src, offset, &staging, 0, size);
+    queue.submit(Some(enc.finish()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    if device.poll(wgpu::PollType::Wait).is_err() || !matches!(rx.recv(), Ok(Ok(()))) {
+        return Vec::new();
+    }
+    let out = {
+        let data = staging.slice(..).get_mapped_range();
+        bytemuck::cast_slice::<u8, u32>(&data).to_vec()
+    };
+    staging.unmap();
+    out
+}
+
 // Compute node: cs_reset then cs_cull, before the main pass.
 // ===========================================================================
 #[derive(RenderLabel, Debug, Clone, Hash, PartialEq, Eq)]
