@@ -116,6 +116,19 @@ upper-floor slab, which is mostly empty, Atlas's sky gradient was most of the ti
 A `transparent` tile clears to nothing instead, and the grade pass carries scene alpha out
 (the same lane a transparent-window launch uses).
 
+## What else a capture turns off
+
+Both are frame-relative effects, and a tile's frame is an arbitrary cut through the map:
+
+- **The vignette** (`GfxSettings::vignette`, on by default) darkens the edges of the frame, so
+  it prints the chunk grid into the mosaic. Plainly visible across Customs' flat ground, and
+  gone once disabled.
+- **Auto-exposure** would adapt to whatever one tile happens to contain, leaving neighbouring
+  tiles disagreeing about how bright the same ground is. Off by default; forced off here.
+
+`sharpen` is 0 by default and `EFT_SSAO`/`EFT_SSR`/`EFT_TAA` are opt-in, so none of them is on
+unless asked for; none belongs in a tile.
+
 ## Coordinates
 
 A map definition's `frame` is written in GAME space. Pack space — which is also Atlas world space,

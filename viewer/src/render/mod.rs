@@ -226,7 +226,11 @@ impl Default for GfxSettings {
                 .ok()
                 .and_then(|s| s.trim().parse().ok())
                 .unwrap_or(DEFAULT_GRADE_EXPOSURE),
-            vignette: !std::env::var("EFT_VIGNETTE").map(|v| v.trim() == "0").unwrap_or(false),
+            // A CAPTURE HAS NO VIGNETTE. It darkens the edges of the FRAME, and a tile's frame is
+            // an arbitrary cut through the map, so the vignette prints the chunk grid into the
+            // mosaic -- plainly visible across Customs' flat ground. Blender draws none.
+            vignette: !crate::ortho::capturing()
+                && !std::env::var("EFT_VIGNETTE").map(|v| v.trim() == "0").unwrap_or(false),
             grass: true,
             cull_px,
             cull_px_grass,
@@ -244,9 +248,10 @@ impl Default for GfxSettings {
                 .and_then(|s| s.trim().parse().ok())
                 .unwrap_or(0.0),
             aa: !std::env::var("EFT_AA").map(|v| v.trim() == "0").unwrap_or(false),
-            auto_exposure: std::env::var("EFT_AUTO_EXPOSURE")
-                .map(|v| v.trim() == "1")
-                .unwrap_or(false),
+            // Likewise never under a capture: an exposure that adapts to what one tile happens to
+            // contain makes neighbouring tiles disagree about how bright the same ground is.
+            auto_exposure: !crate::ortho::capturing()
+                && std::env::var("EFT_AUTO_EXPOSURE").map(|v| v.trim() == "1").unwrap_or(false),
             exposure_armed: false,
             aa_strength: std::env::var("EFT_AA_STRENGTH")
                 .ok()
