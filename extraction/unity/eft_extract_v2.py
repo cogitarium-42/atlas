@@ -839,7 +839,11 @@ def main():
         if not os.path.exists(path):
             print(f"level{lv} missing"); continue
         env = UnityPy.load(path)
-        tfm = {o.path_id: o for o in env.objects if o.type.name == "Transform"}
+        # Snapshot before any streamed read: UnityPy <= 1.25.4's load_dependencies loads every
+        # external as a top-level file, which adds resources.assets prefabs to env.objects, and
+        # later passes would place them as scene geometry through colliding path_ids.
+        level_objects = env.objects
+        tfm = {o.path_id: o for o in level_objects if o.type.name == "Transform"}
         wcache = {}
 
         # ONE shared per-Transform memo (built once below) replaces the FOUR separate re-reads of every Transform
@@ -1377,11 +1381,11 @@ def main():
         # (Unity's lossyScale rule). center stays in UNITY world here -- assemble conjugates it by the map global_matrix when
         # it writes lod.json (same as instance placement). No hardcoded thresholds; keyed on path_ids present in every scene.
         lod0_rids = set(); all_lod_rids = set(); billboard_only_rids = set()
-        _otype = {o.path_id: o.type.name for o in env.objects}    # path_id -> type (billboard-vs-mesh check below)
+        _otype = {o.path_id: o.type.name for o in level_objects}    # path_id -> type (billboard-vs-mesh check below)
         rid2lod = {}                                              # renderer path_id -> (GLOBAL groupIdx, lodIndex)  [min index if shared]
         rid2levels = {}                                           # renderer path_id -> {(groupIdx, lodIndex)}: the FULL span (AUDIT #3)
         group_min_lod = {}                                        # gidx -> FINEST non-billboard lodIndex that actually has renderers
-        for o in env.objects:
+        for o in level_objects:
             if o.type.name != "LODGroup": continue
             try:
                 d = o.read_typetree(); mlods = d.get("m_LODs") or []
@@ -1514,7 +1518,7 @@ def main():
         # MeshFilter only (not MeshCollider): the filter carries the renderable surface, while the
         # ballistics colliders describe the same volume and would double-draw it.
         nwater = 0
-        for _mf in env.objects:
+        for _mf in level_objects:
             if _mf.type.name != "MeshFilter":
                 continue
             try:
@@ -1573,7 +1577,7 @@ def main():
         # "material-less renderer whose PARENT also parents a Water-layer collider". WATER_LEVEL has
         # no renderer sibling, so the two passes cannot double-emit.
         water_parent_tfs = set()
-        for _mc in env.objects:
+        for _mc in level_objects:
             if _mc.type.name not in ("MeshCollider", "MeshFilter"):
                 continue
             try:
@@ -1590,7 +1594,7 @@ def main():
                 continue
         if water_parent_tfs:
             _seen_wr = set()
-            for _mr in env.objects:
+            for _mr in level_objects:
                 if _mr.type.name != "MeshRenderer" or _mr.path_id in _seen_wr:
                     continue
                 try:
@@ -1643,7 +1647,7 @@ def main():
         cnt = 0
         nomat_skipped = {}   # GameObject name -> count of renderers dropped for having NO material
         if not args.terrain_only:
-            for o in env.objects:
+            for o in level_objects:
                 tn = o.type.name
                 if tn not in ("MeshRenderer", "SkinnedMeshRenderer"): continue
                 try:
@@ -1745,7 +1749,7 @@ def main():
         # PNG is bit-identical to the sequential bake). EFT_TERRAIN_TILE_JOBS=1 forces sequential.
         tcnt = 0
         _tile_jobs = []   # (tname, alb_path, prep) — composites deferred to pass 2
-        for o in env.objects:
+        for o in level_objects:
             if o.type.name != "Terrain": continue
             try:
                 t = o.read(); tdpp = g(t, "m_TerrainData")

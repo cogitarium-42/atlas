@@ -145,6 +145,14 @@ def main():
     mat_cache = {}
     mat_envs = {}
 
+    def own_objects(env_, fname):
+        """Objects of `fname` itself: once a streamed texture is read, UnityPy <= 1.25.4 adds the
+        file's externals to env.objects, whose path ids collide with this file's."""
+        for path, f in env_.files.items():
+            if os.path.basename(path).lower() == fname.lower():
+                return f.objects
+        return {}
+
     def material_info(fname, pid):
         # NOTE the local name `menv`. This used to be `env`, which SHADOWED nothing at define
         # time but read the enclosing per-level `env` at call time under Python's closure rules
@@ -159,7 +167,7 @@ def main():
             if fname not in mat_envs:
                 mat_envs[fname] = UnityPy.load(os.path.join(DATA, fname))
             menv = mat_envs[fname]
-            byid = {o.path_id: o for o in menv.objects}
+            byid = own_objects(menv, fname)
             mo = byid.get(pid)
             if mo is not None and mo.type.name == "Material":
                 md = mo.read_typetree()
@@ -218,7 +226,7 @@ def main():
                                 mat_envs[fname2] = UnityPy.load(os.path.join(DATA, fname2))
                             except Exception:
                                 continue
-                        to = {o2.path_id: o2 for o2 in mat_envs[fname2].objects}.get(tp)
+                        to = own_objects(mat_envs[fname2], fname2).get(tp)
                         tex_src = fname2
                     if to is None or to.type.name != "Texture2D":
                         continue
@@ -413,6 +421,9 @@ def main():
                 continue
             x1, y1, x2, y2 = struct.unpack_from("<4f", pl, 0)
             mfid, mpid = struct.unpack_from("<iq", pl, 16)
+            # Current builds store the texture size (two floats) between the rect and the material.
+            if (mfid <= 0 or not ext or mfid > len(ext)) and len(pl) >= 36:
+                mfid, mpid = struct.unpack_from("<iq", pl, 24)
             # Rects legitimately carry small NEGATIVE insets (-2, -8 px are common) and can
             # overrun the texture by a pixel: they are authored bleed, not corruption. Rejecting
             # on `0 <= v` threw away whole atlas families, the writings sprays among them.
