@@ -31,6 +31,10 @@ Do not push to `upstream`.
    [findings](findings.md#determinism)).
 
 **Later:**
+- **Heights cost (measure first).** A capture with `heights` waits for the depth readback of
+  each tile. Customs took 55 s with heights against 43–45 s recorded before, from runs that
+  may not compare. Time one batch with and without `heights` paths; if the wait is the cost,
+  map the readback a frame later instead of blocking.
 - **Moss over water (polish, maybe never).** In Factory's collector tunnel the `city_moss_atlas`
   cutout draws above the water in Atlas and below it in Blender. The game is believed to draw it
   on top, so Blender may be the one that is wrong.
