@@ -19,7 +19,8 @@ Do not push to `upstream`.
 - Blender's AgX Base view transform and its sun specular;
 - transparent layers;
 - offscreen target;
-- batch mode.
+- batch mode;
+- per-tile heights from the depth buffer.
 
 **Missing before it can replace Blender:**
 

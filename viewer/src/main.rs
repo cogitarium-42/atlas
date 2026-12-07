@@ -20,6 +20,7 @@ mod gpu_lease;
 mod insights;
 mod import_packs;
 mod ortho;
+mod ortho_heights;
 mod overlay;
 mod i18n;
 mod inspect;

@@ -101,11 +101,7 @@ impl OrthoCapture {
     /// one, and it is why no fragment discard is needed: Blender clips the same way (`clip_start =
     /// camera_height - visible_top - 0.05`).
     pub fn camera(&self, min_y: f32, max_y: f32) -> (Transform, Projection) {
-        let visible_bottom = self.min_y.unwrap_or(min_y);
-        let visible_top = self.cut_y.unwrap_or(max_y);
-        let eye_y = max_y.max(visible_top) + 25.0;
-        let near = (eye_y - visible_top - 0.05).max(0.01);
-        let far = (eye_y - visible_bottom + 0.05).max(near + 1.0);
+        let (eye_y, near, far) = self.clip(min_y, max_y);
         let (center, right, down) = self.pack_frame();
         // Camera basis: +X along the raster's right, +Y along the raster's UP (= -down), so -Z (the
         // Bevy view direction) comes out as world -Y and the capture looks straight down. Negating
@@ -125,6 +121,16 @@ impl OrthoCapture {
         });
         (tf, proj)
     }
+
+    /// Eye height and near/far distances of [`Self::camera`].
+    pub fn clip(&self, min_y: f32, max_y: f32) -> (f32, f32, f32) {
+        let visible_bottom = self.min_y.unwrap_or(min_y);
+        let visible_top = self.cut_y.unwrap_or(max_y);
+        let eye_y = max_y.max(visible_top) + 25.0;
+        let near = (eye_y - visible_top - 0.05).max(0.01);
+        let far = (eye_y - visible_bottom + 0.05).max(near + 1.0);
+        (eye_y, near, far)
+    }
 }
 
 /// One tile a batch writes: where it goes, and the square it covers.
@@ -138,6 +144,8 @@ pub struct CaptureJob {
     pub transparent: bool,
     /// The chunk's per-pixel cut field, as `render_cut_field.py` reads it (see [`CutField`]).
     pub field: Option<PathBuf>,
+    /// Where to write the tile's heights PNG (see [`heights_png`]), if wanted.
+    pub heights: Option<PathBuf>,
 }
 
 /// `EFT_ORTHO_BATCH=<file.json>`: every chunk of every layer, rendered from ONE pack load.
@@ -258,11 +266,18 @@ fn parse_batch() -> Option<CaptureBatch> {
             }
             Some(_) => return bad("\"field\" must be a path"),
         };
+        let heights = match job.get("heights") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(f)) => Some(PathBuf::from(f)),
+            Some(_) => return bad("\"heights\" must be a path"),
+        };
         if field.is_some() && (min_y.is_some() || cut_y.is_some()) {
             return bad("a job with a \"field\" takes its heights from it; drop \"minY\"/\"cutY\"");
         }
         match OrthoCapture::new(center, span as f32, right, down, min_y, cut_y) {
-            Ok(frame) => jobs.push(CaptureJob { out: PathBuf::from(out), frame, transparent, field }),
+            Ok(frame) => {
+                jobs.push(CaptureJob { out: PathBuf::from(out), frame, transparent, field, heights })
+            }
             Err(e) => return bad(&e),
         }
     }
@@ -467,6 +482,30 @@ pub fn capturing() -> bool {
     *ON.get_or_init(|| ortho_capture().is_some())
 }
 
+/// True when some batch job asks for heights, so the depth readback must be installed.
+pub fn capture_heights() -> bool {
+    batch().is_some_and(|b| b.jobs.iter().any(|j| j.heights.is_some()))
+}
+
+/// World Y of a heights PNG value `v`: `v / 100 - HEIGHTS_OFFSET_M` metres; 0 is nothing drawn.
+pub const HEIGHTS_OFFSET_M: f32 = 200.0;
+
+/// Reverse-z depth to a 16-bit heights image: centimetres above `-HEIGHTS_OFFSET_M`, clamped to
+/// 1..=65535, and 0 where depth is still the clear value. Orthographic depth is linear in distance:
+/// 1 at `near`, 0 at `far`.
+fn heights_png(d: &crate::ortho_heights::Depth, eye_y: f32, near: f32, far: f32) -> Vec<u16> {
+    d.data
+        .iter()
+        .map(|&z| {
+            if z <= 0.0 {
+                return 0;
+            }
+            let y = eye_y - (far - z * (far - near));
+            ((y + HEIGHTS_OFFSET_M) * 100.0).round().clamp(1.0, 65535.0) as u16
+        })
+        .collect()
+}
+
 /// True when the batch holds at least one `--transparent` tile, so the display chain must carry
 /// scene alpha all the way out (see `render::grade::pass_alpha_lane`). Decided once for the
 /// process: the grade pass's alpha lane is a pipeline-wide constant, not a per-tile one, and an
@@ -530,6 +569,8 @@ struct BatchState {
     settle: i32,
     /// Set by the screenshot observer when job `job`'s pixels have arrived.
     captured: bool,
+    /// Job `job`'s heights readback is still outstanding.
+    heights_pending: bool,
     /// PNG encodes, running on the IO pool so they overlap the next tile's render instead of
     /// stalling it. Joined in `Draining`.
     saves: Vec<Task<()>>,
@@ -564,6 +605,7 @@ fn drive_batch(
     mut cam: Query<(&mut Transform, &mut Projection), With<crate::render::CullCamera>>,
     mut clear: ResMut<ClearColor>,
     mut field: ResMut<CutField>,
+    mut heights: Option<ResMut<crate::ortho_heights::HeightsRequest>>,
     mut exit: MessageWriter<bevy::app::AppExit>,
 ) {
     let Some(b) = batch() else { return };
@@ -628,13 +670,38 @@ fn drive_batch(
             }
             st.captured = false;
             let job = &b.jobs[st.job];
+            st.heights_pending = job.heights.is_some();
+            if st.heights_pending {
+                let Some(req) = heights.as_mut() else { return };
+                req.gen = st.job as u64 + 1;
+            }
             commands
                 .spawn(bevy::render::view::screenshot::Screenshot::image(target.image.clone()))
                 .observe(save_tile(job.out.clone(), job.transparent));
             st.phase = Phase::Reading;
         }
         Phase::Reading => {
-            if !st.captured {
+            if st.heights_pending {
+                let job = &b.jobs[st.job];
+                match crate::ortho_heights::take(st.job as u64 + 1) {
+                    None => {}
+                    Some(Err(e)) => {
+                        error!("ortho batch: job {} heights: {e}", st.job);
+                        exit.write(bevy::app::AppExit::error());
+                        return;
+                    }
+                    Some(Ok(depth)) => {
+                        let bounds = pack.0.manifest.bounds;
+                        let (eye_y, near, far) = job.frame.clip(bounds[1], bounds[4]);
+                        let out = job.heights.clone().unwrap();
+                        st.saves.push(IoTaskPool::get().spawn(async move {
+                            save_heights(&out, &depth, eye_y, near, far);
+                        }));
+                        st.heights_pending = false;
+                    }
+                }
+            }
+            if !st.captured || st.heights_pending {
                 return;
             }
             let ms = st.job_start.map(|t| t.elapsed().as_secs_f32() * 1000.0).unwrap_or(0.0);
@@ -714,6 +781,23 @@ fn save_tile(
     }
 }
 
+fn save_heights(out: &Path, d: &crate::ortho_heights::Depth, eye_y: f32, near: f32, far: f32) {
+    let px = heights_png(d, eye_y, near, far);
+    let Some(img) = image::ImageBuffer::<image::Luma<u16>, _>::from_raw(d.width, d.height, px) else {
+        error!("ortho batch: {}: depth is not {}x{}", out.display(), d.width, d.height);
+        return;
+    };
+    if let Some(dir) = out.parent() {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            error!("ortho batch: {}: {e}", dir.display());
+            return;
+        }
+    }
+    if let Err(e) = img.save(out) {
+        error!("ortho batch: {}: {e}", out.display());
+    }
+}
+
 /// Overlay lines (zone outlines, routes) draw outside the cut field and would land in every tile.
 fn hide_gizmos(mut store: ResMut<GizmoConfigStore>) {
     for (_, config, _) in store.iter_mut() {
@@ -735,5 +819,8 @@ impl Plugin for OrthoBatchPlugin {
             .init_resource::<CutField>()
             .add_plugins(ExtractResourcePlugin::<CutField>::default())
             .add_systems(Update, drive_batch);
+        if capture_heights() {
+            app.add_plugins(crate::ortho_heights::OrthoHeightsPlugin);
+        }
     }
 }

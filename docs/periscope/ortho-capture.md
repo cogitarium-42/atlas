@@ -42,6 +42,7 @@ input is refused rather than approximated: a wrong frame would be compared as if
 - `transparent` is `--transparent`: clear to nothing, write RGBA. Periscope passes it for every
   layer except the ground floor.
 - `field` is the job's per-pixel cut field, replacing `minY`/`cutY`. See *Cut field*.
+- `heights` (optional) is a PNG path for the tile's heights. See *Heights*.
 - `puddleOpacity` and `waterOpacity` (top level, default 1) are `render.puddleOpacity` and
   `render.waterOpacity`. Untextured water joins the blend pass as the importer's `deep` colour at
   that opacity.
@@ -103,6 +104,29 @@ A job's `field` is what `render_cut_chunks.py::chunk_fields` hands Blender for o
   Second 0.957, Third 0.970. Customs: Ground 0.996, Underground 0.999, Second 0.980, Third 0.921,
   Fourth 0.939. What remains is mostly edge anti-aliasing, a few hundred thousand pixels
   concentrated in the dorms' grating.
+
+## Heights
+
+A job with `heights` also writes the world height of each pixel's topmost opaque surface:
+16-bit grayscale PNG at the tile's resolution, value `round((y + 200) * 100)` clamped to
+1..65535, 0 where nothing was drawn (`ortho::HEIGHTS_OFFSET_M`).
+
+- **Source.** The GPU-driven draw is a `Transparent3d` phase item, so it renders into the view's
+  `ViewDepthTexture`: Bevy's opaque pass clears it to 0 (reverse-z far), the main pass writes it
+  after the cut-field discard, and nothing later touches it. The normal prepass has a depth
+  target of its own, active only with SSAO, which a capture does not use.
+- **Readback.** `ortho_heights.rs`: a node between `MainTransparentPass` and `EndMainPass`
+  resolves the depth with `shaders/ortho_heights.wgsl` into a buffer, keeping the nearest of
+  the view's MSAA samples (Bevy's default 4x, which rules out a plain texture copy); `Cleanup`
+  maps it and the batch converts and writes it off-thread. The batch waits for both the colour
+  and the heights before moving on.
+- **Depth to height.** Orthographic reverse-z is linear: depth 1 at `near`, 0 at `far`, so
+  `y = eye_y - (far - d * (far - near))` with `OrthoCapture::clip`'s values.
+- **Translucent surfaces write none.** Water, puddles and decal colour do not write depth, so a
+  height under water is the floor beneath, and water over nothing the view keeps has colour but
+  no height. Road decals' depth pass does write.
+- **Checked.** Against Periscope's Probe (rays through the Blender import) on Factory and Customs:
+  267 of 270 sampled flat pixels within 2 cm, all within 10 cm.
 
 ## Culling
 
