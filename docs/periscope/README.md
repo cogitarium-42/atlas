@@ -2,7 +2,7 @@
 
 Atlas renders Periscope's level-0 raster chunks: an orthographic top-down view of a pack, lit by
 Periscope's rig, every chunk and layer from one pack load. It replaces the Blender renderer in
-periscope `tool/raster_maps/`. The code is `viewer/src/ortho.rs`, on branch `periscope-render`.
+periscope `tool/raster_maps/`. The code is `viewer/src/ortho.rs`, on branch `wip/periscope-render`.
 Do not push to `upstream`.
 
 - [ortho-capture.md](ortho-capture.md): how to run it, the contract it reproduces, traps.
