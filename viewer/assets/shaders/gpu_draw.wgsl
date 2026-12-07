@@ -210,6 +210,75 @@ struct VpGpu {
 };
 @group(2) @binding(5) var<storage, read> vp_table: array<VpGpu>;
 
+// Periscope tile capture: the current job's cut field (`ortho::CutField`). Header `[enabled, width,
+// height, span, centre.xz, right.xz, down.xz, 1 - puddle opacity, 1 - water opacity]` in GAME XZ,
+// padded to 16 floats, then cut, floor and
+// coverage planes of `height` rows along `down` by `width` columns along `right`. Mirrors the node
+// group `render_cut_field.py` adds to every material: linear interpolation between texel centres,
+// clamped at the edge, and hidden above the cut, below the floor or under one half coverage.
+@group(2) @binding(6) var<storage, read> cut_field: array<f32>;
+
+// Diffuse irradiance (over pi) on the capture light rig, as the generic `lit` path uses it, or
+// `fallback` (the pack's GI) when no rig is active.
+fn capture_irradiance(n: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    if (lgrid.cap_sun.w <= 0.0) {
+        return fallback;
+    }
+    return lgrid.cap_sun.w * max(dot(n, lgrid.cap_sun.xyz), 0.0) * 0.31830989 + lgrid.cap_env.rgb;
+}
+
+fn cut_field_texel(plane: u32, x: u32, y: u32, w: u32, h: u32) -> f32 {
+    return cut_field[16u + plane * w * h + y * w + x];
+}
+
+fn cut_field_sample(plane: u32, x0: u32, y0: u32, x1: u32, y1: u32, t: vec2<f32>, w: u32, h: u32) -> f32 {
+    let top = mix(cut_field_texel(plane, x0, y0, w, h), cut_field_texel(plane, x1, y0, w, h), t.x);
+    let bottom = mix(cut_field_texel(plane, x0, y1, w, h), cut_field_texel(plane, x1, y1, w, h), t.x);
+    return mix(top, bottom, t.y);
+}
+
+fn cut_field_hidden(world_pos: vec3<f32>) -> bool {
+    if (cut_field[0] < 0.5) {
+        return false;
+    }
+    let w = u32(cut_field[1]);
+    let h = u32(cut_field[2]);
+    let span = cut_field[3];
+    // Pack space is game space with X negated (`detect_floors.py::pack_to_game_xz`).
+    let g = vec2<f32>(-world_pos.x, world_pos.z) - vec2<f32>(cut_field[4], cut_field[5]);
+    let u = dot(g, vec2<f32>(cut_field[6], cut_field[7])) / span + 0.5;
+    let v = dot(g, vec2<f32>(cut_field[8], cut_field[9])) / span + 0.5;
+    let f = clamp(vec2<f32>(u * f32(w), v * f32(h)) - 0.5, vec2<f32>(0.0), vec2<f32>(f32(w - 1u), f32(h - 1u)));
+    let x0 = u32(f.x);
+    let y0 = u32(f.y);
+    let x1 = min(x0 + 1u, w - 1u);
+    let y1 = min(y0 + 1u, h - 1u);
+    let t = f - vec2<f32>(f32(x0), f32(y0));
+    let cut = cut_field_sample(0u, x0, y0, x1, y1, t, w, h);
+    let floor_y = cut_field_sample(1u, x0, y0, x1, y1, t, w, h);
+    let coverage = cut_field_sample(2u, x0, y0, x1, y1, t, w, h);
+    return world_pos.y > cut || world_pos.y < floor_y || coverage < 0.5;
+}
+
+// Fraction of a 4x4 grid over the pixel's UV footprint whose full-resolution alpha passes the
+// cutoff. Blender tests the unfiltered texture at every sample, so a fine grating keeps its
+// coverage there instead of averaging below the cutoff in the mips.
+fn capture_cutout_coverage(idx: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, tint_a: f32, cutoff: f32) -> f32 {
+    var n = 0.0;
+    for (var i = 0u; i < 16u; i++) {
+        let s = (vec2<f32>(f32(i % 4u), f32(i / 4u)) + 0.5) * 0.25 - 0.5;
+        let a = textureSampleLevel(albedo_tex[idx], albedo_samp, uv + dx * s.x + dy * s.y, 0.0).a * tint_a;
+        n += select(0.0, 1.0, a > cutoff);
+    }
+    return n / 16.0;
+}
+
+// Opaque capture tiles keep a cutout pixel when most of it is covered; transparent ones keep any
+// coverage and store it as alpha, as Blender's film does.
+fn capture_cutout_kept(coverage: f32) -> bool {
+    return coverage >= select(0.5, 1.0 / 32.0, cut_field[12] > 1.5);
+}
+
 // --- Phase 1: baked SH-GI irradiance volume (group 3) ------------------------
 // Replaces the flat `ambient + N·L` hack with the RTX-baked spherical-harmonics
 // irradiance volume that ALREADY integrates the full scene lighting (neutral sky +
@@ -266,6 +335,12 @@ struct LightGrid {
     grid_min: vec4<f32>,   // xyz = grid world-min corner, w = cell size (meters)
     grid_dims: vec4<u32>,  // xyz = grid dims, w = n_lights (0 => skip the loop)
     params: vec4<f32>,     // x = light_scale, y = ambient_scale, z = rt_enabled (1/0), w unused
+    // ORTHO CAPTURE light rig (raster tiles). cap_sun.xyz = unit direction TOWARD the sun in pack
+    // space, cap_sun.w = its irradiance W/m^2; cap_env.rgb = uniform environment radiance.
+    // cap_sun.w == 0 everywhere else, and the capture branch is skipped, so the realtime look is
+    // untouched.
+    cap_sun: vec4<f32>,
+    cap_env: vec4<f32>,
 };
 @group(3) @binding(8) var<uniform> lgrid: LightGrid;
 // 3 vec4 per light: v0=(pos.xyz,range) v1=(color.rgb,cos_outer) v2=(dir.xyz,cos_inner).
@@ -1231,6 +1306,7 @@ fn fragment(o: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
 #endif
 #endif
 #endif
+    if (cut_field_hidden(o.world_pos)) { discard; }
 
     var albedo = m.tint; // untextured (sentinel) -> tint over implicit white
     if (has_albedo) {
@@ -1340,7 +1416,13 @@ fn fragment(o: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     // A2C: the threshold sits at HALF the cutoff so alpha-to-coverage can dither the lower half
     // of the coverage ramp (the return below outputs the fwidth-remapped coverage); the hard
     // discard still kills fully-transparent texels so depth stays clean.
-    if ((m.flags & MAT_FLAG_CUTOUT) != 0u && albedo.a < 0.5 * m.alpha_cutoff) {
+    var capture_cov = -1.0;
+    if ((m.flags & MAT_FLAG_CUTOUT) != 0u && has_albedo && cut_field[12] > 0.5) {
+        capture_cov = capture_cutout_coverage(idx, puv, duv_dx, duv_dy, m.tint.a, m.alpha_cutoff);
+        if (!capture_cutout_kept(capture_cov)) {
+            discard;
+        }
+    } else if ((m.flags & MAT_FLAG_CUTOUT) != 0u && albedo.a < 0.5 * m.alpha_cutoff) {
         discard;
     }
 
@@ -1418,7 +1500,10 @@ fn fragment(o: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     // N is the Phase-2b normal-mapped shading normal computed at the top (back-face-flipped
     // geometric normal, perturbed by the tangent-space normal map when the material has one).
     // Shared view + mirror-reflection direction (used by the GGX lobe AND the env reflection below).
-    let V = normalize(view.world_position.xyz - o.world_pos);
+    // An orthographic capture views every point along the camera's axis, as Blender's ortho
+    // camera does; a direction from the camera position would shift the reflections across a tile.
+    let V = select(normalize(view.world_position.xyz - o.world_pos),
+                   normalize(view.world_from_view[2].xyz), lgrid.cap_sun.w > 0.0);
     let NdotV = max(dot(N, V), 1e-3);
     let R = reflect(-V, N);
     let fresnel_v = 0.04 + 0.96 * pow(1.0 - NdotV, 5.0); // Schlick view-fresnel, dielectric F0=0.04
@@ -1457,8 +1542,20 @@ fn fragment(o: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     let ao_f = select(ao_s, 1.0, (m.flags & MAT_FLAG_BLEND) != 0u);
     // SH ambient (× gi_intensity × ambient_scale) + the realtime diffuse (which carries its own
     // light_scale, independent of gi_intensity), all modulated by albedo.
-    let lit = albedo.rgb
-        * ((gi_shadowed * sh.vol_min.w * lgrid.params.y + rt.diffuse) * ao_f + sun_diffuse);
+    // ORTHO CAPTURE: the accepted raster tiles are lit by a rig the Blender renderer builds itself
+    // after wiping the scene -- one shadowless sun plus a flat world background -- and never read
+    // the pack's lights or its SH volume. Reproducing that rig is the contract; reproducing the
+    // pack's own (very dark, on Factory) baked lighting would be the wrong target. Lambert: a sun
+    // of irradiance E gives outgoing radiance albedo*E*cos/pi, and a uniform environment of
+    // radiance L gives albedo*L.
+    var lit: vec3<f32>;
+    if (lgrid.cap_sun.w > 0.0) {
+        let ndl = max(dot(N, lgrid.cap_sun.xyz), 0.0);
+        lit = albedo.rgb * (lgrid.cap_sun.w * ndl * 0.31830989 + lgrid.cap_env.rgb);
+    } else {
+        lit = albedo.rgb
+            * ((gi_shadowed * sh.vol_min.w * lgrid.params.y + rt.diffuse) * ao_f + sun_diffuse);
+    }
 
     var spec_rgb = vec3<f32>(0.0);
     if (dom.mag >= 1e-4) {
@@ -1486,6 +1583,26 @@ fn fragment(o: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     // The realtime-light GGX (rt.spec) is added AFTER the sun-shadow attenuation — it's lit by the
     // practicals, not the sun, so the sun-shadow term must not darken it.
     spec_rgb = spec_rgb * (1.0 - shadow_event) + rt.spec;
+    // The capture rig replaces that lobe with its own sun's, as Blender's Principled BSDF reflects
+    // it: dielectric F0 0.04 at the material's roughness, physical strength (no SPEC_STRENGTH).
+    // Even rough surfaces return about 0.008 of the sun's 2.0 straight up, which is most of what
+    // separated dark surfaces from the accepted tiles.
+    if (lgrid.cap_sun.w > 0.0) {
+        spec_rgb = vec3<f32>(0.0);
+        let Ls = lgrid.cap_sun.xyz;
+        let NdotLs = max(dot(N, Ls), 0.0);
+        if (NdotLs > 0.0) {
+            let Hs = normalize(V + Ls);
+            let NdotHs = max(dot(N, Hs), 0.0);
+            let a2 = rough * rough * rough * rough;
+            let dd = NdotHs * NdotHs * (a2 - 1.0) + 1.0;
+            let D = a2 / (3.14159265 * dd * dd);
+            let sk = (rough + 1.0) * (rough + 1.0) / 8.0;
+            let G = (NdotV / (NdotV * (1.0 - sk) + sk)) * (NdotLs / (NdotLs * (1.0 - sk) + sk));
+            let F = 0.04 + 0.96 * pow(1.0 - max(dot(V, Hs), 0.0), 5.0);
+            spec_rgb = vec3<f32>(lgrid.cap_sun.w * D * G * F / (4.0 * NdotV));
+        }
+    }
 
     // --- Environment reflection (analytic sky + sun, anchored to the baked SH) --------------------
     // Two environments: the SH volume (scene-accurate color, but a dull ground-level probe) and an
@@ -1501,7 +1618,8 @@ fn fragment(o: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     let sky_env = sky_reflect(R, refl_level);
     let gloss = 1.0 - rough; // per-pixel when RFA — glossy pipes/tiles pop, worn surfaces go matte
     let env = mix(sh_env, max(sh_env, sky_env), gloss);
-    let refl_rgb = env * (fresnel_v * gloss * ENV_REFL_STRENGTH) * (1.0 - shadow_event);
+    var refl_rgb = env * (fresnel_v * gloss * ENV_REFL_STRENGTH) * (1.0 - shadow_event);
+    refl_rgb = select(refl_rgb, vec3<f32>(0.0), lgrid.cap_sun.w > 0.0);
 
     // Water class is needed by BOTH passes now: textured puddles blend (P2), untextured DEEP
     // water (sea / basins) is OPAQUE (P1) so depth sorts it correctly under glass.
@@ -1514,6 +1632,10 @@ fn fragment(o: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     // pipeline. The extra ×color.a keeps feather tails soft where _AlphaStrength would re-saturate.
     //   coverage = clamp(color.a*_AlphaStrength - (_Cutoff - _AlphaHeight), 0, 1) * color.a
     let coverage = clamp(o.color.a * m.vp.x - (m.vp.y - m.vp.z), 0.0, 1.0) * o.color.a;
+    // Captures draw this first, so the highest road surface owns each pixel (see the queue).
+    if (cut_field[12] > 0.5 && coverage < 0.5) {
+        discard;
+    }
     return vec4<f32>(0.0, 0.0, 0.0, coverage);
 #else
 #ifdef DECAL_COLOR_PASS
@@ -1530,6 +1652,13 @@ fn fragment(o: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     //  * Water/mirror (role=water): untextured water had albedo=tint=WHITE -> a flat white slab.
     //    Emit a translucent dark wet sheen instead (animated flow deferred).
     //  * Other blend (glass / plain decal): keep the tex.a*tint.a coverage.
+    if (is_water && !has_albedo) {
+        // Deep water in the blend pass only during a capture with `waterOpacity`: Periscope draws
+        // it as the importer's `deep` body at that opacity, so a shallow flood shows its floor.
+        let deep = vec3<f32>(0.0275, 0.1418, 0.1323);
+        let a = 1.0 - cut_field[11];
+        return vec4<f32>((deep * capture_irradiance(N, gi) + spec_rgb) * a, a);
+    }
     if (is_water) {
         // PUDDLE — the game's `Decal/Water Deferred Decal`, RE'd from its DX11 fragment and
         // reproduced in the forward BLEND pass. The hardware SrcAlpha/OneMinusSrcAlpha blend gives
@@ -1561,10 +1690,14 @@ fn fragment(o: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
         let ndv = max(NdotV, 1e-3);
         let fr = pow(1.0 - ndv * 0.354, 2.0);              // game _Fresnel
         let refl = max(sh_env, sky_env) * (fr * 0.88);     // _ReflectionStrength, sharp sky mirror
-        let refl_mix = select(clamp(ndv * ndv * 2.0 * max(coverage - 0.5, 0.0), 0.0, 1.0) * fr, 0.0, matte);
-        let wet = m.tint.rgb * gi;                          // dark wet asphalt (grey _Color), GI-lit
+        // A capture lights the film like Periscope's importer does: a diffuse of tint.rgb under the
+        // rig, with no sky mirror (its uniform world reflects next to nothing at F0 0.02).
+        let rig = lgrid.cap_sun.w > 0.0;
+        let refl_mix = select(clamp(ndv * ndv * 2.0 * max(coverage - 0.5, 0.0), 0.0, 1.0) * fr, 0.0, matte || rig);
+        let wet = m.tint.rgb * capture_irradiance(N, gi);   // dark wet asphalt (grey _Color)
         let col = mix(wet, refl, refl_mix) + select(spec_rgb, vec3<f32>(0.0), matte);
-        let a = coverage * m.tint.a;                        // _Color.a = overall puddle strength
+        // _Color.a = overall puddle strength; a capture's `puddleOpacity` scales it as Periscope does.
+        let a = coverage * m.tint.a * (1.0 - cut_field[10]);
         // PREMULTIPLIED output: rgb = col*a preserves the puddle's intended lerp(road, col, a) —
         // the reflection is DELIBERATELY weighted by coverage here (it wets the road), unlike glass.
         return vec4<f32>(apply_fog(col, o.world_pos, dom.directionality) * a, a);
@@ -1793,7 +1926,7 @@ fn fragment(o: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     // + emissive, all under the aerial-perspective fog. Cutouts output the fwidth-remapped
     // coverage ramp for alpha-to-coverage (MSAA dithers the edge); everything else is alpha 1.0.
     let is_cut = (m.flags & MAT_FLAG_CUTOUT) != 0u;
-    let cov = clamp((albedo.a - m.alpha_cutoff) / cutout_aw + 0.5, 0.0, 1.0);
+    let cov = select(clamp((albedo.a - m.alpha_cutoff) / cutout_aw + 0.5, 0.0, 1.0), capture_cov, capture_cov >= 0.0);
     var final_rgb = apply_fog(lit + spec_rgb + refl_rgb + em_rgb, o.world_pos, dom.directionality);
     // LOOT GLOW (loot.rs overlay): the container MODEL cycles between its normal shading and a
     // see-through emissive glass ghost in its marker class colour. At the pulse peak the interior

@@ -1743,6 +1743,57 @@ impl Pack {
         }
         Ok(out)
     }
+
+    /// Per-mesh LOCAL axis-aligned bounds `(min, max)`, indexed to match `manifest.meshes`.
+    ///
+    /// EXACT (every vertex), never sampled: the ortho capture selects instances by this box against
+    /// the chunk's clip bounds, and that selection is a contract against the accepted tiles. A
+    /// strided sample aliases on a terrain grid badly enough to move a slice's centre tens of
+    /// metres, which deletes ground. Meaningful in the mesh's own space; for a BAKED_WORLD mesh
+    /// that space IS world space, which is why the caller transforms by the affine either way.
+    pub fn mesh_local_aabbs(&self) -> Result<Vec<(Vec3, Vec3)>> {
+        let pos = self
+            .manifest
+            .vertex
+            .attr("position")
+            .ok_or_else(|| anyhow!("vertex layout has no 'position' attr"))?;
+        if !pos.fmt.starts_with("f32x3") {
+            return Err(anyhow!("position attr is {}, expected f32x3", pos.fmt));
+        }
+        let stride = self.manifest.vertex.stride as usize;
+        let poff = pos.offset as usize;
+        let mut out = Vec::with_capacity(self.manifest.meshes.len());
+        for m in &self.manifest.meshes {
+            let vtx_end = m.vtx_offset as usize + m.vtx_count as usize * stride;
+            if vtx_end > self.meshes_bin.len() {
+                return Err(anyhow!(
+                    "mesh {} '{}' vertex range out of bounds (end {}, meshes.bin {})",
+                    m.id,
+                    m.name,
+                    vtx_end,
+                    self.meshes_bin.len()
+                ));
+            }
+            let vb = self.vertex_bytes(m);
+            let n = m.vtx_count as usize;
+            // An empty mesh collapses to a degenerate box at the origin, so the instance is tested
+            // at its own translation rather than being silently kept or dropped.
+            let mut lo = Vec3::ZERO;
+            let mut hi = Vec3::ZERO;
+            for i in 0..n {
+                let v = read_vec3(vb, i * stride + poff);
+                if i == 0 {
+                    lo = v;
+                    hi = v;
+                } else {
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+            }
+            out.push((lo, hi));
+        }
+        Ok(out)
+    }
 }
 
 // ---------------------------------------------------------------------------

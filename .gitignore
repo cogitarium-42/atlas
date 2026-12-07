@@ -96,6 +96,9 @@ target_*/
 # markdown at a neutral path so an importer author, a person, or any agent reads the same source;
 # .claude/skills/ holds only a discovery shim pointing here.
 !docs/extraction/**/*.md
+# Exception: docs/periscope/, the Periscope tile renderer's contract, findings and status. Kept
+# with the code so the research behind the renderer is not split across repositories.
+!docs/periscope/**/*.md
 !.claude/skills/**/*.md
 
 # GAME CONTENT - never tracked. The grade LUT source is extracted verbatim from the

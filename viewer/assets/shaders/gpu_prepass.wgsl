@@ -71,6 +71,65 @@ struct MaterialGpu {
 @group(2) @binding(1) var albedo_tex: binding_array<texture_2d<f32>>;
 @group(2) @binding(2) var albedo_samp: sampler;
 
+// Periscope tile capture: the current job's cut field (`ortho::CutField`). Header `[enabled, width,
+// height, span, centre.xz, right.xz, down.xz]` in GAME XZ, padded to 16 floats, then cut, floor and
+// coverage planes of `height` rows along `down` by `width` columns along `right`. Mirrors the node
+// group `render_cut_field.py` adds to every material: linear interpolation between texel centres,
+// clamped at the edge, and hidden above the cut, below the floor or under one half coverage.
+@group(2) @binding(6) var<storage, read> cut_field: array<f32>;
+
+fn cut_field_texel(plane: u32, x: u32, y: u32, w: u32, h: u32) -> f32 {
+    return cut_field[16u + plane * w * h + y * w + x];
+}
+
+fn cut_field_sample(plane: u32, x0: u32, y0: u32, x1: u32, y1: u32, t: vec2<f32>, w: u32, h: u32) -> f32 {
+    let top = mix(cut_field_texel(plane, x0, y0, w, h), cut_field_texel(plane, x1, y0, w, h), t.x);
+    let bottom = mix(cut_field_texel(plane, x0, y1, w, h), cut_field_texel(plane, x1, y1, w, h), t.x);
+    return mix(top, bottom, t.y);
+}
+
+fn cut_field_hidden(world_pos: vec3<f32>) -> bool {
+    if (cut_field[0] < 0.5) {
+        return false;
+    }
+    let w = u32(cut_field[1]);
+    let h = u32(cut_field[2]);
+    let span = cut_field[3];
+    // Pack space is game space with X negated (`detect_floors.py::pack_to_game_xz`).
+    let g = vec2<f32>(-world_pos.x, world_pos.z) - vec2<f32>(cut_field[4], cut_field[5]);
+    let u = dot(g, vec2<f32>(cut_field[6], cut_field[7])) / span + 0.5;
+    let v = dot(g, vec2<f32>(cut_field[8], cut_field[9])) / span + 0.5;
+    let f = clamp(vec2<f32>(u * f32(w), v * f32(h)) - 0.5, vec2<f32>(0.0), vec2<f32>(f32(w - 1u), f32(h - 1u)));
+    let x0 = u32(f.x);
+    let y0 = u32(f.y);
+    let x1 = min(x0 + 1u, w - 1u);
+    let y1 = min(y0 + 1u, h - 1u);
+    let t = f - vec2<f32>(f32(x0), f32(y0));
+    let cut = cut_field_sample(0u, x0, y0, x1, y1, t, w, h);
+    let floor_y = cut_field_sample(1u, x0, y0, x1, y1, t, w, h);
+    let coverage = cut_field_sample(2u, x0, y0, x1, y1, t, w, h);
+    return world_pos.y > cut || world_pos.y < floor_y || coverage < 0.5;
+}
+
+// Fraction of a 4x4 grid over the pixel's UV footprint whose full-resolution alpha passes the
+// cutoff. Blender tests the unfiltered texture at every sample, so a fine grating keeps its
+// coverage there instead of averaging below the cutoff in the mips.
+fn capture_cutout_coverage(idx: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, tint_a: f32, cutoff: f32) -> f32 {
+    var n = 0.0;
+    for (var i = 0u; i < 16u; i++) {
+        let s = (vec2<f32>(f32(i % 4u), f32(i / 4u)) + 0.5) * 0.25 - 0.5;
+        let a = textureSampleLevel(albedo_tex[idx], albedo_samp, uv + dx * s.x + dy * s.y, 0.0).a * tint_a;
+        n += select(0.0, 1.0, a > cutoff);
+    }
+    return n / 16.0;
+}
+
+// Opaque capture tiles keep a cutout pixel when most of it is covered; transparent ones keep any
+// coverage and store it as alpha, as Blender's film does.
+fn capture_cutout_kept(coverage: f32) -> bool {
+    return coverage >= select(0.5, 1.0 / 32.0, cut_field[12] > 1.5);
+}
+
 const MAT_ALBEDO_NONE: u32 = 0xFFFFFFFFu;
 const MAT_FLAG_CUTOUT: u32 = 1u;
 const MAT_FLAG_BLEND: u32 = 2u;
@@ -99,6 +158,7 @@ struct PrepassVOut {
     @location(0) uv: vec2<f32>,
     @location(1) @interpolate(flat) material_index: u32,
     @location(2) world_normal: vec3<f32>,
+    @location(3) world_pos: vec3<f32>,
 };
 
 @vertex
@@ -119,6 +179,7 @@ fn vertex(
         g.uv = vec2<f32>(0.0);
         g.material_index = 0u;
         g.world_normal = vec3<f32>(0.0, 1.0, 0.0);
+        g.world_pos = vec3<f32>(0.0);
         return g;
     }
     let col0 = vec3<f32>(inst.m0.x, inst.m1.x, inst.m2.x);
@@ -132,6 +193,7 @@ fn vertex(
     o.uv = uv;
     o.material_index = material_index;
     o.world_normal = normalize(cofactor(col0, col1, col2) * oct_decode(normal_oct));
+    o.world_pos = world;
     return o;
 }
 
@@ -153,13 +215,20 @@ fn fragment(o: PrepassVOut, @builtin(front_facing) front: bool) -> PrepassOut {
     if ((m.flags & MAT_FLAG_BLEND) != 0u) {
         discard;
     }
+    if (cut_field_hidden(o.world_pos)) {
+        discard;
+    }
     // CUTOUT alpha test, or foliage/fences write solid card normals (same rule as the shadow pass).
     let n_tex = u32(max(prepass.params.x, 0.0));
     if ((m.flags & MAT_FLAG_CUTOUT) != 0u && m.albedo_index != MAT_ALBEDO_NONE && n_tex > 0u) {
         // CLAMP the bindless descriptor index — an OOB binding_array index faults AMD outright.
         let idx = min(m.albedo_index, n_tex - 1u);
         let a = textureSampleGrad(albedo_tex[idx], albedo_samp, o.uv, duv_dx, duv_dy).a * m.tint.a;
-        if (a < m.alpha_cutoff) {
+        if (cut_field[12] > 0.5) {
+            if (!capture_cutout_kept(capture_cutout_coverage(idx, o.uv, duv_dx, duv_dy, m.tint.a, m.alpha_cutoff))) {
+                discard;
+            }
+        } else if (a < m.alpha_cutoff) {
             discard;
         }
     }

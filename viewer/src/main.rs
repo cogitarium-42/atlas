@@ -19,6 +19,7 @@ mod game_watch;
 mod gpu_lease;
 mod insights;
 mod import_packs;
+mod ortho;
 mod overlay;
 mod i18n;
 mod inspect;
@@ -64,6 +65,7 @@ use bevy::render::view::{ColorGrading, ColorGradingGlobal, ColorGradingSection, 
 use bevy::window::{CursorGrabMode, CursorOptions, PresentMode, PrimaryWindow};
 
 use eftpack::Pack;
+use ortho::{ortho_capture, ortho_capture_pixels, OrthoCapture};
 use render::{
     CullCamera, EftGpuDrivenPlugin, EftInstancingPlugin, GradeLutCpu, GradePlugin, LoadedPack,
     RenderPath,
@@ -628,7 +630,16 @@ fn reset_map_view(
     // The screenshot handoff must win AFTER an async cold load becomes active. PostStartup has
     // already removed EFT_POSE by now, so consulting only the environment here used to reframe the
     // camera to the map overview and lose the user's position.
-    if let Some(pose) = startup_pose {
+    // EFT_ORTHO wins outright: a capture frame is a contract against the accepted tiles, and the
+    // async cold-load path reaches `setup` with no pack, so this is where the frame is first
+    // applied on that path (the pack's vertical bounds set the ortho clip range).
+    if let Some(o) = ortho_capture() {
+        let b = pack.0.manifest.bounds;
+        let (otf, oproj) = o.camera(b[1], b[4]);
+        *tf = otf;
+        *proj = oproj;
+        info!("ortho capture: {o:?} -> eye {:?}", otf.translation);
+    } else if let Some(pose) = startup_pose {
         tf.translation = pose.position;
         tf.rotation =
             Quat::from_axis_angle(Vec3::Y, pose.yaw) * Quat::from_axis_angle(Vec3::X, pose.pitch);
@@ -657,7 +668,10 @@ fn reset_map_view(
     let (sun_dir, _) = pack_sun_dir(Some(&pack.0));
     // Toggling ESP on a session that already loaded a Full map leaves the old skybox on the
     // camera; nothing else removes it, and it would keep painting the frame.
-    if esp.0 {
+    // ORTHO CAPTURE: same removal, for the same reason -- the tile's backdrop is the Blender
+    // world colour (`setup` sets it as the clear colour), and a procedural sky painted over an
+    // upper-floor slab, which is mostly empty, would BE most of the tile.
+    if esp.0 || render::gpu_driven::capture_background().is_some() {
         if let Some(sb) = skybox {
             let old = sb.image.clone();
             images.remove(&old);
@@ -798,6 +812,13 @@ fn apply_camera_command(mut cmd: ResMut<CameraCommand>, mut q: Query<(&mut Trans
 }
 
 fn main() {
+    // An ortho capture is a raster tile, so nothing that is not the map may appear in it. EFT_CLEAN
+    // is the existing gate for exactly that (panels and the pick HUD both honour it), so set it
+    // rather than add a second condition at every site. Done before the app is built, which is when
+    // those gates are read.
+    if ortho_capture().is_some() {
+        std::env::set_var("EFT_CLEAN", "1");
+    }
     // Texture-quality (0 full / 1 half / 2 quarter) is read by the render world at map build;
     // seed it from the persisted setting before anything can load a pack.
     // DEFAULT = 1 (Half). Full-resolution textures are ~5 GB on streets alone, which is more
@@ -998,7 +1019,10 @@ fn main() {
     // monitor) and idle when the window loses focus (see WinitSettings below) — so with the game in
     // the foreground the viewer stops churning the GPU. EFT_UNCAPPED=1 restores the old uncapped /
     // always-render behaviour for FPS A/B benchmarking.
-    let uncapped = std::env::var("EFT_UNCAPPED").map(|v| v.trim() == "1").unwrap_or(false);
+    // A batch forces it: the window is hidden, so it is never focused, so the reactive-low-power
+    // clock below would run the whole run at 2 fps -- four arm frames per tile would take 2 s.
+    let uncapped = std::env::var("EFT_UNCAPPED").map(|v| v.trim() == "1").unwrap_or(false)
+        || std::env::var_os("EFT_ORTHO_BATCH").is_some();
     let present_mode = if uncapped {
         PresentMode::AutoNoVsync // Immediate/Mailbox — uncapped, lowest latency (benchmark)
     } else {
@@ -1083,6 +1107,12 @@ fn main() {
                         // point is pixel-exact registration with the game's own framebuffer.
                         bevy::window::WindowResolution::new(size.x as u32, size.y as u32)
                             .with_scale_factor_override(1.0)
+                    } else if let Some(px) = ortho_capture_pixels() {
+                        // Scale factor 1: EFT_ORTHO_PIXELS is `render_chunk.py --resolution`, a
+                        // count of PHYSICAL pixels. Without the override a 125%-scaled desktop
+                        // silently returns a 1.25x image, so the tile would not line up with the
+                        // accepted one at all.
+                        bevy::window::WindowResolution::new(px, px).with_scale_factor_override(1.0)
                     } else {
                         std::env::var("EFT_WIN")
                             .ok()
@@ -1347,6 +1377,7 @@ fn main() {
         ClearColor(Color::srgb(0.55, 0.58, 0.58))
     })
         .add_plugins(pick::PickPlugin) // double-LEFT-click raycast-vs-pack-data debug pick
+        .add_plugins(ortho::OrthoBatchPlugin) // EFT_ORTHO_BATCH: every raster tile from one pack load
         .add_plugins(loot::LootPlugin) // 823 loot containers from tarkmap out/loot.json
         .add_plugins(fx::FxPlugin) // looping fires/smoke/steam from the game's ParticleSystems
         .add_plugins(npc::NpcPlugin) // scavs walking the game's own patrol_ways
@@ -1438,6 +1469,18 @@ fn main() {
         // releases; adjust these two lines if they don't match your bevy_egui 0.37.x.
         // egui UI runs in EguiPrimaryContextPass, not Update (else ctx_mut() panics: no fonts).
         app.add_plugins(bevy_egui::EguiPlugin::default());
+        // ORTHO CAPTURE: no primary egui context, so no panel is created and none is drawn into
+        // the tile. Every panel here reaches its context through `ctx_mut()` and returns on Err,
+        // so withholding the context disables all of them at one point instead of 18. It also
+        // stops `ui::fit_camera_viewport` writing `PanelLensShift`, which lens-shifts the camera
+        // by half the panel width -- on a capture that is a silent framing error, not a cosmetic
+        // one.
+        if ortho_capture().is_some() {
+            app.insert_resource(bevy_egui::EguiGlobalSettings {
+                auto_create_primary_context: false,
+                ..default()
+            });
+        }
         if menu_mode {
             app.add_systems(bevy_egui::EguiPrimaryContextPass, menu::menu_ui);
         }
@@ -1491,6 +1534,7 @@ fn main() {
 pub fn automated_finite_job() -> bool {
     std::env::var_os("EFT_SHOT").is_some()
         || std::env::var_os("EFT_BENCH").is_some()
+        || std::env::var_os("EFT_ORTHO_BATCH").is_some()
         || std::env::var("EFT_HIDDEN_ALLOW").map(|v| v.trim() == "1").unwrap_or(false)
 }
 
@@ -1785,6 +1829,18 @@ fn setup(
     mut gfx: ResMut<render::GfxSettings>,
 ) {
     let (cam_pos, target, far, yaw, pitch) = frame_for_pack(pack.as_ref().map(|p| &*p.0));
+    // EFT_ORTHO replaces that framing with a deterministic top-down chunk square (raster capture).
+    // Its clip range needs the pack's vertical bounds, exactly as the Blender renderer reads them
+    // out of the manifest; with no pack there is nothing to capture and the frame is skipped.
+    let (ortho_tf, ortho_proj) = match (ortho_capture(), pack.as_ref()) {
+        (Some(o), Some(p)) => {
+            let b = p.0.manifest.bounds;
+            let (tf, proj) = o.camera(b[1], b[4]);
+            info!("ortho capture: {o:?} -> eye {:?}", tf.translation);
+            (Some(tf), Some(proj))
+        }
+        _ => (None, None),
+    };
 
     // Sky sun direction from the pack's volume sidecar (same one the SH/shadow path uses, so the
     // skybox sun disk, baked GI and reflected sun agree). The experimental shadow toggle needs a
@@ -1795,7 +1851,26 @@ fn setup(
     // (#090909, set in main) must be the backdrop behind the transparent egui panel /
     // the 3D CCTV decor (menu_fx).
     let menu_mode = pack.is_none();
-    let sky = (!menu_mode).then(|| build_sky_cubemap(&mut images, sun_dir));
+    // A capture gets the Blender world instead: one flat background radiance, no sun disk, no
+    // gradient. The ambient the rig lights with and the backdrop the film shows are the SAME
+    // value there, so taking both from the rig keeps them in step across the presets.
+    let capture_bg = render::gpu_driven::capture_background();
+    if let Some(bg) = capture_bg {
+        commands.insert_resource(ClearColor(Color::LinearRgba(bevy::color::LinearRgba::rgb(
+            bg.x, bg.y, bg.z,
+        ))));
+    }
+    let sky = (!menu_mode && capture_bg.is_none())
+        .then(|| build_sky_cubemap(&mut images, sun_dir));
+
+    // OFFSCREEN CAPTURE: with a pixel size known, the camera draws into an image of exactly that
+    // size instead of the window. The window's size is in LOGICAL pixels, so a scaled desktop
+    // silently rescaled the tile; its swapchain also carried whatever UI was drawn over it. An
+    // image target has neither problem, and it is what lets a batch render tile after tile with no
+    // window involved at all.
+    let capture_target = ortho_capture_pixels()
+        .filter(|_| ortho_capture().is_some() && ortho::offscreen())
+        .map(|px| (px, ortho::CaptureTarget::new(&mut images, px)));
 
     let mut cam = commands.spawn((
         Camera3d {
@@ -1819,14 +1894,17 @@ fn setup(
         // approximation is only the EFT_GRADE=0 fallback.
         // Far plane derived from pack bounds so the whole map is visible; the
         // default 1000 m clipped Interchange (extent >745 m) — Codex P1.
-        Projection::Perspective(PerspectiveProjection {
+        ortho_proj.unwrap_or(Projection::Perspective(PerspectiveProjection {
             far,
             ..default()
-        }),
+        })),
         // Build rotation from yaw/pitch (the FlyCam convention) so it matches FlyCam.{yaw,pitch}
         // exactly — for the normal path these derive from `target`, and EFT_POSE overrides them.
-        Transform::from_translation(cam_pos)
-            .with_rotation(Quat::from_axis_angle(Vec3::Y, yaw) * Quat::from_axis_angle(Vec3::X, pitch)),
+        ortho_tf.unwrap_or_else(|| {
+            Transform::from_translation(cam_pos).with_rotation(
+                Quat::from_axis_angle(Vec3::Y, yaw) * Quat::from_axis_angle(Vec3::X, pitch),
+            )
+        }),
         // The custom instancing path is incompatible with Bevy's GPU indirect
         // draw preprocessing; opt this view out (matches the bevy example).
         NoIndirectDrawing,
@@ -1888,6 +1966,12 @@ fn setup(
             brightness: 900.0,
             rotation: Quat::IDENTITY,
         });
+    }
+
+    if let Some((px, (res, camera))) = capture_target {
+        info!("ortho capture: offscreen {px}x{px} render target");
+        cam.insert(camera);
+        commands.insert_resource(res);
     }
 
     // Analytic-sky key light (real sun_dir comes from the SH volume sidecar later).
@@ -2396,6 +2480,8 @@ fn auto_screenshot(
     pending: Res<PendingMapLoad>,
     gpu_load: Option<Res<render::GpuLoadSignal>>,
     pack: Option<Res<LoadedPack>>,
+    render_path: Res<RenderPath>,
+    capture: Option<Res<ortho::CaptureTarget>>,
 ) {
     if *done {
         return;
@@ -2414,9 +2500,19 @@ fn auto_screenshot(
         // Load-aware mode (default): pack present, file load done, and the GPU build finished
         // (GpuLoadSignal stays in_progress across the whole texcache+geometry build). Absent under
         // the M0/std path -> fall back to "pack present + not loading".
+        // The GPU-driven pass draws through four specializations, and one still compiling draws
+        // NOTHING -- no error, no missing resource, just absent geometry in a frame that presents
+        // normally. GpuLoadSignal does not cover that (it tracks the texcache/geometry stream), and
+        // neither does the settle, which counts frames while frames keep ticking through the
+        // compile. Captured early, the result is a sky-only image that looks like a real render:
+        // the worst failure mode there is for a tile. Only gates the GPU-driven path, which is the
+        // only one with the atomic; m0/std leave it false, so it is ignored there.
+        let pipelines_ok = *render_path != RenderPath::GpuDriven
+            || render::gpu_driven::DRAW_PIPELINES_READY.load(std::sync::atomic::Ordering::Relaxed);
         let loaded = pack.is_some()
             && pending.loading().is_none()
-            && gpu_load.as_ref().map(|s| !s.in_progress()).unwrap_or(true);
+            && gpu_load.as_ref().map(|s| !s.in_progress()).unwrap_or(true)
+            && pipelines_ok;
         if !loaded {
             *settle = 0;
             return;
@@ -2432,14 +2528,16 @@ fn auto_screenshot(
     use bevy::render::view::screenshot::{save_to_disk, Screenshot};
     let exit_after = std::env::var("EFT_HIDDEN").map(|v| v.trim() == "1").unwrap_or(false)
         || std::env::var("EFT_SHOT_EXIT").map(|v| v.trim() == "1").unwrap_or(false);
+    // An ortho capture draws into an offscreen image, so the WINDOW holds nothing -- shoot the
+    // image the camera actually rendered to.
+    let shot = match capture.as_ref() {
+        Some(c) => Screenshot::image(c.image.clone()),
+        None => Screenshot::primary_window(),
+    };
     if exit_after {
-        commands
-            .spawn(Screenshot::primary_window())
-            .observe(save_screenshot_then_exit(path.clone()));
+        commands.spawn(shot).observe(save_screenshot_then_exit(path.clone()));
     } else {
-        commands
-            .spawn(Screenshot::primary_window())
-            .observe(save_to_disk(path.clone()));
+        commands.spawn(shot).observe(save_to_disk(path.clone()));
     }
     info!(
         "auto-screenshot -> {path} (frame {}, exit_after={exit_after})",

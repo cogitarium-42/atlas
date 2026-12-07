@@ -487,8 +487,139 @@ struct LightGridUniform {
     /// x = light_scale, y = ambient_scale, z = rt_enabled (1/0), w = B4-M sun-diffuse strength
     /// (EFT_SUN_DIFFUSE, 0 on a full/direct bake so it never double-counts the baked sun).
     params: [f32; 4],
+    /// ORTHO CAPTURE light rig: xyz = unit direction TOWARD the sun in pack space, w = its
+    /// irradiance in W/m^2. w = 0 (the default everywhere else) leaves the shader's normal
+    /// baked-SH lighting untouched, so the realtime path is byte-identical.
+    cap_sun: [f32; 4],
+    /// ORTHO CAPTURE ambient: xyz = uniform environment radiance (world colour x strength).
+    cap_env: [f32; 4],
 }
-const _: () = assert!(std::mem::size_of::<LightGridUniform>() == 48);
+const _: () = assert!(std::mem::size_of::<LightGridUniform>() == 80);
+
+/// A named lighting rig for the ortho capture, chosen with `EFT_ORTHO_LIGHT`.
+///
+/// `contract` is the one the accepted tiles were rendered with, so it is both the default and the
+/// way back: any other preset is a deliberate departure from the baseline, and switching back is
+/// one environment variable. The others only change HOW MUCH light there is, never where it comes
+/// from, so a brighter tile stays the same picture.
+struct LightPreset {
+    /// Direction TOWARD the sun, pack space. Normalised on use.
+    sun: Vec3,
+    /// Sun irradiance, W/m^2. Scales the directional term, which is what gives surfaces their
+    /// form: a higher value brightens lit faces and WIDENS the gap to faces turned away.
+    energy: f32,
+    /// Uniform environment radiance. Adds the same amount to every surface whatever its
+    /// orientation, so it lifts interiors and undersides -- and, pushed far, flattens the image
+    /// into something milky and formless.
+    env: Vec3,
+}
+
+/// The contract direction, derived not chosen: a Blender SUN emits along its local -Z, and
+/// `_sun` in periscope `render_chunk.py` aims that at `(0.35, -0.45, -1.0)` via
+/// `to_track_quat("-Z", "Y")`, so light TRAVELS along that vector. Blender space is pack
+/// `(x, y, z) -> (x, -z, y)` (`YUP_TO_ZUP`), making the direction toward the sun pack
+/// `(-0.35, 1.0, -0.45)`.
+const CONTRACT_SUN: Vec3 = Vec3::new(-0.35, 1.0, -0.45);
+/// World background (0.025, 0.03, 0.035) at strength 0.35, from `_configure_render`.
+const CONTRACT_ENV: Vec3 = Vec3::new(0.00875, 0.0105, 0.01225);
+
+fn light_preset(name: &str) -> Option<LightPreset> {
+    match name {
+        // EXACTLY the Blender rig the accepted tiles were made with. The baseline; the default.
+        "contract" => Some(LightPreset { sun: CONTRACT_SUN, energy: 2.0, env: CONTRACT_ENV }),
+        // Same light, more of it, and the ambient lifted enough that interiors do not read as
+        // holes. For when the contract exposure is too dark to navigate by.
+        "bright" => Some(LightPreset { sun: CONTRACT_SUN, energy: 3.2, env: CONTRACT_ENV * 6.0 }),
+        // Ambient-dominated: almost no directional shading, so nothing is hidden in its own
+        // shadow. Most legible as a floor plan, least legible as a three-dimensional place.
+        // Ambient-dominated at roughly the contract's own exposure, so it reads as the same image
+        // with the modelling taken out rather than as a darker one: a floor facing the sun gets
+        // 0.8/pi*0.869 + 0.35 = 0.57, against the contract's 2.0/pi*0.869 + 0.01 = 0.56.
+        "flat" => Some(LightPreset { sun: CONTRACT_SUN, energy: 0.8, env: Vec3::splat(0.35) }),
+        // No capture rig at all -- the pack's own baked SH lighting, i.e. what Atlas shows when
+        // you fly the map. Dark on Factory, which is why it is not the default.
+        "pack" => None,
+        _ => None,
+    }
+}
+
+/// The capture's resolved light rig, or `None` when not capturing or the `pack` preset is chosen.
+///
+/// `EFT_ORTHO_LIGHT` picks the preset (default `contract`). `EFT_ORTHO_SUN="x,y,z,energy"` and
+/// `EFT_ORTHO_ENV="r,g,b"` override the chosen preset's sun and ambient for one-off tuning, so a
+/// value worth keeping can be measured before it becomes a preset.
+fn capture_rig() -> Option<LightPreset> {
+    crate::ortho_capture()?;
+    let name = std::env::var("EFT_ORTHO_LIGHT")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .unwrap_or_else(|_| "contract".to_string());
+    let known = ["contract", "bright", "flat", "pack"];
+    if !known.contains(&name.as_str()) {
+        error!("EFT_ORTHO_LIGHT='{name}': unknown preset (want one of {known:?}); using 'contract'");
+    }
+    let mut p = light_preset(&name).or_else(|| {
+        if name == "pack" {
+            None
+        } else {
+            light_preset("contract")
+        }
+    })?;
+    if let Some(v) = std::env::var("EFT_ORTHO_SUN").ok().and_then(|s| {
+        let v: Vec<f32> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        (v.len() == 4).then(|| (Vec3::new(v[0], v[1], v[2]), v[3]))
+    }) {
+        p.sun = v.0;
+        p.energy = v.1;
+    }
+    if let Some(c) = std::env::var("EFT_ORTHO_ENV").ok().and_then(|s| {
+        let v: Vec<f32> = s.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        (v.len() == 3).then(|| Vec3::new(v[0], v[1], v[2]))
+    }) {
+        p.env = c;
+    }
+    if p.sun.normalize_or_zero() == Vec3::ZERO || p.energy <= 0.0 {
+        error!("ortho light rig: direction is degenerate or energy <= 0; falling back to the pack's own lighting");
+        return None;
+    }
+    info!(
+        "ortho light rig '{name}': sun {:?} energy {:.3}, ambient {:?}",
+        p.sun.normalize(),
+        p.energy,
+        p.env
+    );
+    Some(p)
+}
+
+/// `cap_sun` for the uniform: `(unit direction toward the sun, irradiance)`, zeros when the
+/// capture uses the pack's own lighting (the shader then takes its normal baked-SH branch).
+fn capture_sun() -> [f32; 4] {
+    match capture_rig() {
+        Some(p) => {
+            let d = p.sun.normalize();
+            [d.x, d.y, d.z, p.energy]
+        }
+        None => [0.0; 4],
+    }
+}
+
+/// The capture's background: the Blender world the rig's ambient comes FROM. `render_chunk.py`
+/// sets one world background colour and reads it as both the uniform environment and the film's
+/// backdrop, so a tile's empty sky is that same radiance -- never Atlas's procedural overcast sky,
+/// which on an upper-floor slab (mostly empty) would fill the frame with a gradient Blender never
+/// drew. `None` when not capturing, or under `EFT_ORTHO_LIGHT=pack` (which asks for Atlas's own
+/// look, sky included).
+pub fn capture_background() -> Option<Vec3> {
+    capture_rig().map(|p| p.env)
+}
+
+/// `cap_env` for the uniform: uniform environment radiance. A Lambertian surface under a uniform
+/// environment returns `albedo * radiance`, so this is used without a 1/pi.
+fn capture_env() -> [f32; 4] {
+    match capture_rig() {
+        Some(p) => [p.env.x, p.env.y, p.env.z, 0.0],
+        None => [0.0; 4],
+    }
+}
 
 /// CPU-staged realtime light set + CSR world grid, uploaded once in `prepare_gpu_buffers`.
 /// Rides in `CpuData` (Arc-extracted, then freed with the rest of the staging blob).
@@ -571,6 +702,8 @@ fn build_light_grid(lights: &[crate::eftpack::Light], bounds: &[f32; 6], rt_enab
                 grid_min: [min.x, min.y, min.z, 8.0],
                 grid_dims: [1, 1, 1, 0],
                 params: [light_scale, ambient_scale, 0.0, sun_diffuse],
+                cap_sun: capture_sun(),
+                cap_env: capture_env(),
             },
             lights: lbuf,
             light_group,
@@ -679,6 +812,8 @@ fn build_light_grid(lights: &[crate::eftpack::Light], bounds: &[f32; 6], rt_enab
             grid_min: [min.x, min.y, min.z, cell],
             grid_dims: [nx, ny, nz, lights.len() as u32],
             params: [light_scale, ambient_scale, 1.0, sun_diffuse],
+            cap_sun: capture_sun(),
+            cap_env: capture_env(),
         },
         lights: lbuf,
         light_group,
@@ -1529,6 +1664,19 @@ pub fn gpu_fallback_relaunch(
     }
 }
 
+/// Whether every specialization the GPU-driven pass draws through has finished compiling.
+///
+/// THE CAPTURE GATE. A pipeline still in the cache's compile queue draws nothing and reports
+/// nothing: the pass queues its phase items, the frame presents, and the geometry is simply
+/// absent. A settle counted in FRAMES cannot see this, because frames keep ticking while the
+/// compile runs -- which is how a capture lands on a sky-only frame that looks like a plausible
+/// render. Written by `queue_gpu_driven` (render world) and read by `auto_screenshot` (main
+/// world), so it is an atomic rather than a resource.
+///
+/// False until the first frame that has them all. Reset on a map swap, where the specialized
+/// cache is dropped and every pipeline is compiled again.
+pub static DRAW_PIPELINES_READY: AtomicBool = AtomicBool::new(false);
+
 /// Marker for the camera whose frustum drives the GPU cull. Extracted so the render
 /// world can pick THE player view out of Bevy's multiple ExtractedViews â€” otherwise
 /// `views.iter().next()` grabs a prepass/default view nondeterministically and the cull
@@ -1629,6 +1777,9 @@ impl Plugin for EftGpuDrivenPlugin {
                     prepare_loot_glow
                         .in_set(RenderSystems::PrepareResources)
                         .after(prepare_gpu_buffers),
+                    prepare_cut_field
+                        .in_set(RenderSystems::PrepareResources)
+                        .after(prepare_gpu_buffers),
                     // SSAO AO lane: (re)create the target, then swap the draw bind group's AO
                     // binding between it and the white fallback. Registered HERE (not in
                     // SsaoPlugin) so the ordering can name the private `prepare_gpu_buffers`.
@@ -1678,6 +1829,8 @@ impl Plugin for EftGpuDrivenPlugin {
                         .after(prepare_gpu_buffers)
                         .before(prepare_shadow_uniforms),
                     queue_gpu_driven.in_set(RenderSystems::QueueMeshes),
+                    // EFT_CULL_DEBUG=1 diagnostic; inert otherwise.
+                    debug_dump_indirect.in_set(RenderSystems::Cleanup),
                 ),
             )
             // #5: EftCull (writes visible/indirect) -> EftShadow (reads them, writes the depth
@@ -1761,6 +1914,148 @@ fn softcutout_params(vp: &Option<crate::eftpack::VertPaint>) -> Option<[f32; 4]>
 /// the caller (`poll_cpu_build`) clears the loading flag in that case. The heavy work here — the
 /// fused geometry encode, the material table, grass, SH/light-grid load — is exactly what used to
 /// stall the main thread for ~0.6–1.3 s per map load.
+/// The Blender raster renderer's import-time instance selection for one ortho chunk, applied to the
+/// by-mesh instance lists. Returns them with every instance that renderer would not have imported
+/// removed, so an Atlas capture draws the same set of objects as the accepted tile.
+///
+/// Mirrors `select_bounded` step for step, including its tolerances: the clip box is the chunk
+/// square's XZ extent with the cut faces relaxed by 0.1 m, and the test is the instance's world
+/// AABB overlapping that box. An instance straddling the cut is kept WHOLE -- the cut selects
+/// objects, it never slices geometry, which is why no fragment discard is needed here.
+///
+/// `chunk` is the square to clip to, or `None` to apply only the two CHUNK-INDEPENDENT steps (the
+/// texture exclusion and the dedupe) and keep the whole map. A batch takes that form: the box test
+/// is pixel-redundant with the capture camera -- its XZ extent IS the ortho frustum's square and
+/// its Y range strictly contains the camera's clip range -- so one resident blob serves every tile
+/// and a tile costs a frame instead of a pack load. See `crate::ortho::CaptureSelection`.
+fn capture_select(
+    pack: &Pack,
+    by_mesh: Vec<Vec<u32>>,
+    chunk: Option<&crate::OrthoCapture>,
+) -> Vec<Vec<u32>> {
+    let aabbs = match pack.mesh_local_aabbs() {
+        Ok(v) => v,
+        Err(e) => {
+            // Refuse rather than approximate: a capture missing its selection would be compared
+            // against the accepted tiles as if it were valid.
+            error!("ortho capture: mesh_local_aabbs failed ({e:#}); NOTHING will be drawn");
+            return vec![Vec::new(); by_mesh.len()];
+        }
+    };
+    let clip = chunk.map(|cap| {
+        let (center, right, down) = cap.pack_frame();
+        let half = 0.5 * cap.span;
+        let mut lo2 = Vec2::splat(f32::INFINITY);
+        let mut hi2 = Vec2::splat(f32::NEG_INFINITY);
+        for sx in [-1.0f32, 1.0] {
+            for sy in [-1.0f32, 1.0] {
+                let p = center + sx * right * half + sy * down * half;
+                lo2 = lo2.min(p);
+                hi2 = hi2.max(p);
+            }
+        }
+        let b = &pack.manifest.bounds;
+        (
+            Vec3::new(lo2.x, cap.min_y.map_or(b[1], |y| y - 0.1), lo2.y),
+            Vec3::new(hi2.x, cap.cut_y.map_or(b[4], |y| y + 0.1), hi2.y),
+        )
+    });
+
+    // `render.excludeTextures`: drop every instance with a submesh whose albedo FILE NAME starts
+    // with one of these prefixes (the periscope definition's own semantics -- basename, not path).
+    let excl: Vec<String> = std::env::var("EFT_ORTHO_EXCLUDE")
+        .ok()
+        .map(|s| {
+            s.split(',')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mesh_excluded: Vec<bool> = pack
+        .manifest
+        .meshes
+        .iter()
+        .map(|m| {
+            !excl.is_empty()
+                && m.submeshes.iter().any(|sm| {
+                    pack.materials
+                        .get(sm.material_id as usize)
+                        .and_then(|mat| mat.albedo.as_deref())
+                        .map(|a| {
+                            let name = a.rsplit(['/', '\\']).next().unwrap_or(a);
+                            excl.iter().any(|p| name.starts_with(p.as_str()))
+                        })
+                        .unwrap_or(false)
+                })
+        })
+        .collect();
+
+    // Dedupe: some scenes place the same object twice and translucent copies would stack their
+    // coverage. Keyed on (meshId, affine rounded to 1e-3) exactly as `select_bounded` does, and
+    // kept GLOBAL across meshes so the key means the same thing as there.
+    let mut seen: std::collections::HashSet<(u32, [i64; 12])> = std::collections::HashSet::new();
+    let (mut n_bounds, mut n_excl, mut n_dupe, mut n_keep) = (0usize, 0usize, 0usize, 0usize);
+    let mut out: Vec<Vec<u32>> = Vec::with_capacity(by_mesh.len());
+    for (mi, ids) in by_mesh.into_iter().enumerate() {
+        if mesh_excluded.get(mi).copied().unwrap_or(false) {
+            n_excl += ids.len();
+            out.push(Vec::new());
+            continue;
+        }
+        let (local_lo, local_hi) = aabbs.get(mi).copied().unwrap_or((Vec3::ZERO, Vec3::ZERO));
+        let local_center = 0.5 * (local_hi + local_lo);
+        let local_extent = 0.5 * (local_hi - local_lo);
+        let mut keep = Vec::with_capacity(ids.len());
+        for i in ids {
+            let inst = &pack.instances[i as usize];
+            let a = &inst.affine;
+            let m = Mat3::from_cols(
+                Vec3::new(a[0], a[4], a[8]),
+                Vec3::new(a[1], a[5], a[9]),
+                Vec3::new(a[2], a[6], a[10]),
+            );
+            let world_center = m * local_center + Vec3::new(a[3], a[7], a[11]);
+            // |M| * extent: the AABB of the transformed box, shear included.
+            let world_extent = Mat3::from_cols(
+                m.x_axis.abs(),
+                m.y_axis.abs(),
+                m.z_axis.abs(),
+            ) * local_extent;
+            if let Some((box_lo, box_hi)) = clip {
+                if (world_center + world_extent).cmplt(box_lo).any()
+                    || (world_center - world_extent).cmpgt(box_hi).any()
+                {
+                    n_bounds += 1;
+                    continue;
+                }
+            }
+            let key = (
+                inst.mesh_id,
+                std::array::from_fn(|k| (a[k] * 1000.0).round() as i64),
+            );
+            if !seen.insert(key) {
+                n_dupe += 1;
+                continue;
+            }
+            n_keep += 1;
+            keep.push(i);
+        }
+        out.push(keep);
+    }
+    let where_ = match clip {
+        Some((lo, hi)) => format!(
+            "[{:.1},{:.1},{:.1}]..[{:.1},{:.1},{:.1}]",
+            lo.x, lo.y, lo.z, hi.x, hi.y, hi.z
+        ),
+        None => "the whole map (batch: the camera does the cutting)".to_string(),
+    };
+    info!(
+        "ortho capture select: {n_keep} kept, {n_bounds} outside {where_}, {n_excl} by texture, {n_dupe} duplicate"
+    );
+    out
+}
+
 fn compute_cpu_blob(pack: &Pack, lod: i32, show_disabled: bool) -> Option<CpuData> {
     let build_t0 = std::time::Instant::now(); // STALL INSTRUMENTATION (off-thread now)
     // DISTANCE-LOD: a pack that ships more than one shell per group ("multi-LOD") packs EVERY shell
@@ -1781,7 +2076,16 @@ fn compute_cpu_blob(pack: &Pack, lod: i32, show_disabled: bool) -> Option<CpuDat
             v.retain(|&i| !pack.instances[i as usize].is_inactive());
         }
     }
-    let by_mesh = by_mesh;
+    // ORTHO CAPTURE: mirror the Blender raster renderer's import-time instance selection
+    // (`select_bounded` in periscope tool/raster_maps/atlas_import.py). That selection IS the whole
+    // of its cut -- an AABB test against the chunk's clip bounds, an albedo-prefix exclusion, then a
+    // dedupe of identical placements -- and all three are instance-level, so they belong here and
+    // not in the cull shader. The realtime path sets no EFT_ORTHO and is untouched.
+    let by_mesh = match crate::ortho::capture_selection() {
+        crate::ortho::CaptureSelection::Off => by_mesh,
+        crate::ortho::CaptureSelection::Chunk(cap) => capture_select(pack, by_mesh, Some(&cap)),
+        crate::ortho::CaptureSelection::WholeMap => capture_select(pack, by_mesh, None),
+    };
     let t_bymesh = build_t0.elapsed(); // phase: instance-by-mesh grouping
     // Per-instance LOD encode (multi-LOD only): (ids.z extra bits, ids.w f16 window). `ids.z` bit8 =
     // is-default-shell, bits9..12 = lod_index (clamped 0..15); `ids.w` = pack_f16(near', far') where the
@@ -1995,6 +2299,11 @@ fn compute_cpu_blob(pack: &Pack, lod: i32, show_disabled: bool) -> Option<CpuDat
         let mut flags = 0u32;
         if mat.role == "cutout" || mat.alpha_mode == "MASK" {
             flags |= MAT_FLAG_CUTOUT;
+            // Captures alpha-test the top mip as Blender tests the source texture; a halved one
+            // loses thin wires under a high cutoff.
+            if crate::ortho::capturing() && albedo_index != NO_ALBEDO {
+                no_downscale.insert(albedo_index);
+            }
         }
         // NOTE: water is EXCLUDED here (its alphaMode is BLEND in the pack) — the water block
         // below decides blend vs opaque by whether it's a textured puddle or deep water.
@@ -2175,6 +2484,9 @@ fn compute_cpu_blob(pack: &Pack, lod: i32, show_disabled: bool) -> Option<CpuDat
             // Untextured water = DEEP water (sea / basins): OPAQUE pass — depth-write on, so
             // glass composites over it correctly and no pale clear-color bleeds through, and
             // the surface can't z-fight with the unsorted blend pass.
+            if albedo_index == NO_ALBEDO && crate::ortho::capture_water_opacity().is_some() {
+                flags |= MAT_FLAG_BLEND;
+            }
             if albedo_index != NO_ALBEDO {
                 flags |= MAT_FLAG_BLEND;
                 // Route the puddle shape mask to luma when its alpha is constant (atlas puddles).
@@ -3415,6 +3727,26 @@ fn compute_cpu_blob(pack: &Pack, lod: i32, show_disabled: bool) -> Option<CpuDat
         info!("gpu-driven sea: synthesized ocean quad at y={sl:.1} ({:.0}x{:.0} m)", hx * 2.0, hz * 2.0);
     }
 
+    if std::env::var("EFT_CULL_DEBUG").map(|v| v.trim() == "1").unwrap_or(false) {
+        let (mut c0, mut c1, mut c2, mut zero_idx, mut zero_inst) = (0usize, 0, 0, 0, 0);
+        for mm in &mesh_meta {
+            match mm.blend_class {
+                0 => c0 += 1,
+                1 => c1 += 1,
+                _ => c2 += 1,
+            }
+            if mm.index_count == 0 {
+                zero_idx += 1;
+            }
+            if mm.instance_count == 0 {
+                zero_inst += 1;
+            }
+        }
+        eprintln!(
+            "[cull-debug] CPU mesh_meta: {} records; blend_class 0(opaque)={c0} 1(blend)={c1}              2(mixed)={c2}; index_count==0 on {zero_idx}; instance_count==0 on {zero_inst}",
+            mesh_meta.len()
+        );
+    }
     let mesh_count = mesh_meta.len() as u32;
     let instance_total = inst_cursor;
     if mesh_count == 0 || instance_total == 0 {
@@ -4159,6 +4491,8 @@ fn reset_gpu_map_if_epoch_changed(
     // (PipelineCache itself has no removal API in Bevy 0.17 — a few leaked pipelines per swap is
     // acceptable for a viewer.)
     commands.insert_resource(SpecializedRenderPipelines::<EftDrawPipeline>::default());
+    // Those pipelines must all compile again, so the capture gate goes back to "not ready".
+    DRAW_PIPELINES_READY.store(false, Ordering::Relaxed);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4447,7 +4781,7 @@ pub(crate) fn prepare_gpu_buffers(
             let vertex = render_device.create_buffer(&BufferDescriptor {
                 label: Some("eft_gpu_vertex"),
                 size: vtx_total as u64,
-                usage: BufferUsages::VERTEX | BufferUsages::COPY_DST,
+                usage: BufferUsages::VERTEX | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
             let index = render_device.create_buffer(&BufferDescriptor {
@@ -4654,7 +4988,7 @@ pub(crate) fn prepare_gpu_buffers(
     let instances = render_device.create_buffer_with_data(&BufferInitDescriptor {
         label: Some("eft_gpu_instances"),
         contents: bytemuck::cast_slice(instance_records),
-        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
     });
     // DOORS: match each swing door to its GPU instance (the panel sits at the door pivot) so
     // `animate_doors` can rotate it on click. Nearest instance by translation within 1.5 m.
@@ -4795,13 +5129,16 @@ pub(crate) fn prepare_gpu_buffers(
     let visible = render_device.create_buffer(&BufferDescriptor {
         label: Some("eft_gpu_visible"),
         size: instance_total as u64 * 4,
-        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
     let indirect = render_device.create_buffer(&BufferDescriptor {
         label: Some("eft_gpu_indirect"),
         size: cpu.mesh_count as u64 * DRAW_ARG_STRIDE,
-        usage: BufferUsages::INDIRECT | BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        usage: BufferUsages::INDIRECT
+            | BufferUsages::STORAGE
+            | BufferUsages::COPY_DST
+            | BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
     let indirect_blend = render_device.create_buffer(&BufferDescriptor {
@@ -5138,6 +5475,21 @@ pub(crate) fn prepare_gpu_buffers(
         ..default()
     });
 
+    // Periscope tile capture: the current job's cut field (`ortho::CutField`), rewritten per job
+    // by `prepare_cut_field`. Zeroed means disabled, so every other launch draws unchanged.
+    let cut_field_buf = render_device.create_buffer(&BufferDescriptor {
+        label: Some("eft_cut_field"),
+        size: (crate::ortho::cut_field_floats() * 4) as u64,
+        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    render_queue.write_buffer(
+        &cut_field_buf,
+        0,
+        bytemuck::cast_slice(&vec![0.0f32; crate::ortho::CUT_FIELD_HEADER]),
+    );
+    commands.insert_resource(EftCutField { buffer: cut_field_buf.clone(), last_gen: 0 });
+
     // group(2): material-table SSBO (0) + albedo binding_array size tex_count (1) + sampler (2)
     // + Phase 2b normal-map binding_array size normal_count (3). The normal array reuses the
     // albedo sampler and the same non-uniform-indexing device feature.
@@ -5169,6 +5521,7 @@ pub(crate) fn prepare_gpu_buffers(
                 ),
                 (4, storage_buffer_read_only_sized(false, None)), // #1 terrain splat table
                 (5, storage_buffer_read_only_sized(false, None)), // vert-paint 3-layer splat table
+                (6, storage_buffer_read_only_sized(false, None)), // Periscope cut field
             ),
         ),
     );
@@ -5186,6 +5539,7 @@ pub(crate) fn prepare_gpu_buffers(
             (3, &normal_view_refs[..]),
             (4, terrain_buf.as_entire_binding()),
             (5, vp_buf.as_entire_binding()),
+            (6, cut_field_buf.as_entire_binding()),
         )),
     );
 
@@ -7113,6 +7467,29 @@ pub(crate) fn sync_draw_bg_ao(
     commands.insert_resource(EftDrawBindGroup(bg));
 }
 
+/// The cut-field buffer bound at group(2) binding(6), and the `ortho::CutField` generation in it.
+#[derive(Resource)]
+struct EftCutField {
+    buffer: Buffer,
+    last_gen: u64,
+}
+
+/// Upload the current capture job's cut field when the batch moves to a new job.
+fn prepare_cut_field(
+    field: Option<Res<crate::ortho::CutField>>,
+    res: Option<ResMut<EftCutField>>,
+    queue: Res<RenderQueue>,
+) {
+    let (Some(field), Some(mut res)) = (field, res) else {
+        return;
+    };
+    if field.gen == res.last_gen {
+        return;
+    }
+    res.last_gen = field.gen;
+    queue.write_buffer(&res.buffer, 0, bytemuck::cast_slice(&field.data));
+}
+
 /// Scatter the visible loot set into the highlight lane. Full-buffer rewrite (u32 per instance,
 /// ~370 KiB on ground_zero) on a GENERATION change only — toggle flips are user-rate events.
 fn prepare_loot_glow(
@@ -7273,7 +7650,13 @@ fn prepare_shadow_uniforms(
     // gfx.w = app time in seconds, the phase for the grass WavingGrass sway (gpu_draw.wgsl
     // vertex stage). Wrapped to a long period so f32 keeps sub-millisecond precision over a
     // multi-hour session instead of visibly quantising the animation.
-    let t_wind = (time.elapsed_secs_wrapped() % 3600.0) as f32;
+    // An ortho capture freezes it: see `crate::ortho::capturing`. Every tile must land on the same
+    // phase, or two tiles of one batch -- and two runs of one tile -- disagree.
+    let t_wind = if crate::ortho::capturing() {
+        0.0
+    } else {
+        (time.elapsed_secs_wrapped() % 3600.0) as f32
+    };
     let gfx = match settings.as_ref() {
         Some(s) => [s.fog, s.sky_refl, s.emissive, t_wind],
         None => [1.0, 1.0, 1.0, t_wind],
@@ -7623,8 +8006,12 @@ fn queue_gpu_driven(
                 Vec::with_capacity(_buffers.blend_items as usize);
             for (mesh_idx, centers, pass_mask) in &_buffers.blend_meshes {
                 if pass_mask & BLEND_MESH_SOFTCUTOUT != 0 {
+                    // Mesh order paints a lower road over a higher one (Customs' gravel tracks sit
+                    // 1-2 cm above the slab and asphalt they cross). Captures lay the road depth
+                    // down first, so each road's colour pass only lands where it is the top surface.
+                    let depth_key = if crate::ortho::capturing() { -2.5e6 } else { -1.5e6 };
                     entries.push((-2.0e6 - (*mesh_idx as f32), *mesh_idx, DrawPass::DecalColor));
-                    entries.push((-1.5e6, *mesh_idx, DrawPass::DecalDepth));
+                    entries.push((depth_key, *mesh_idx, DrawPass::DecalDepth));
                 }
                 if pass_mask & (BLEND_MESH_OVERLAY | BLEND_MESH_TRANSPARENT) != 0 {
                     let d = centers
@@ -7664,6 +8051,32 @@ fn queue_gpu_driven(
                     "gpu-driven blend: {} items collapse into {} same-pipeline runs at this pose",
                     order.len(),
                     order_cache.runs.len()
+                );
+            }
+        }
+        // Publish compile state for the capture gate (see DRAW_PIPELINES_READY). A specialization
+        // the cache has not finished compiling draws NOTHING, silently -- the pass still queues its
+        // phase items and the frame still presents, just without that geometry in it.
+        let ready = |id| pipeline_cache.get_render_pipeline(id).is_some();
+        let all_ready = ready(opaque_pipeline)
+            && ready(blend_pipeline)
+            && ready(decal_depth_pipeline)
+            && ready(decal_color_pipeline);
+        DRAW_PIPELINES_READY.store(all_ready, Ordering::Relaxed);
+        if std::env::var("EFT_CULL_DEBUG").map(|v| v.trim() == "1").unwrap_or(false) {
+            // Print ONCE, when every specialization has finished compiling. The first frames run
+            // before the pipelines exist, so an early sample says nothing about the captured frame.
+            static SETTLED: AtomicBool = AtomicBool::new(false);
+            let all = all_ready;
+            if all && !SETTLED.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "[cull-debug] queue: {} marker(s), {} blend run(s); pipelines ready:                      opaque={} blend={} decal_depth={} decal_color={}",
+                    markers.iter().count(),
+                    order_cache.runs.len(),
+                    ready(opaque_pipeline),
+                    ready(blend_pipeline),
+                    ready(decal_depth_pipeline),
+                    ready(decal_color_pipeline),
                 );
             }
         }
@@ -7932,6 +8345,242 @@ impl SpecializedRenderPipeline for EftDrawPipeline {
 }
 
 // ===========================================================================
+/// `EFT_CULL_DEBUG=1`: one-shot readback of the OPAQUE indirect records after the cull.
+///
+/// A map that draws nothing on this path fails in one of three places, and from outside they look
+/// identical. The record tells them apart: `index_count == 0` everywhere means `cs_reset` zeroed
+/// the opaque side (blend classification), `instance_count == 0` everywhere means `cs_cull`
+/// passed nothing (cull inputs), and both non-zero means the draw args are live and the fault is
+/// downstream of this buffer.
+fn debug_dump_indirect(
+    render_device: Res<RenderDevice>,
+    render_queue: Res<RenderQueue>,
+    buffers: Option<Res<EftGpuBuffers>>,
+    draw_inputs: Option<Res<EftDrawBgInputs>>,
+    prepass: Option<Res<EftPrepassResources>>,
+    load: Option<Res<GpuLoadSignal>>,
+    mut done: Local<bool>,
+    mut settle: Local<u32>,
+) {
+    if *done || !std::env::var("EFT_CULL_DEBUG").map(|v| v.trim() == "1").unwrap_or(false) {
+        return;
+    }
+    let Some(buffers) = buffers else { return };
+    // Wait for the streamed build to finish, then give the cull a few settled frames.
+    if load.map(|s| s.in_progress()).unwrap_or(false) {
+        *settle = 0;
+        return;
+    }
+    *settle += 1;
+    if *settle < 30 {
+        return;
+    }
+    *done = true;
+
+    let n = buffers.mesh_count as usize;
+    let size = buffers.mesh_count as u64 * DRAW_ARG_STRIDE;
+    let staging = render_device.create_buffer(&BufferDescriptor {
+        label: Some("eft_cull_debug_readback"),
+        size,
+        usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut enc = render_device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("eft_cull_debug_copy"),
+    });
+    enc.copy_buffer_to_buffer(&buffers.indirect, 0, &staging, 0, size);
+    render_queue.submit(Some(enc.finish()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    if render_device.poll(wgpu::PollType::Wait).is_err() {
+        eprintln!("[cull-debug] device.poll failed");
+        return;
+    }
+    if !matches!(rx.recv(), Ok(Ok(()))) {
+        eprintln!("[cull-debug] buffer map failed");
+        return;
+    }
+    {
+        let data = staging.slice(..).get_mapped_range();
+        let r: &[u32] = bytemuck::cast_slice(&data);
+        // DrawIndexedIndirectArgs: index_count, instance_count, first_index, base_vertex, first_instance
+        let (mut live_idx, mut live_inst, mut drawable, mut tot_inst, mut tot_tris) =
+            (0usize, 0usize, 0usize, 0u64, 0u64);
+        for m in 0..n {
+            let (ic, inst) = (r[m * 5], r[m * 5 + 1]);
+            if ic > 0 {
+                live_idx += 1;
+            }
+            if inst > 0 {
+                live_inst += 1;
+            }
+            if ic > 0 && inst > 0 {
+                drawable += 1;
+                tot_tris += (ic as u64 / 3) * inst as u64;
+            }
+            tot_inst += inst as u64;
+        }
+        eprintln!(
+            "[cull-debug] {n} opaque records: index_count>0 on {live_idx}, instance_count>0 on              {live_inst}, DRAWABLE {drawable}; {tot_inst} visible instances of {}, {tot_tris} tris",
+            buffers.instance_total
+        );
+        for m in (0..n).step_by((n / 8).max(1)).take(8) {
+            eprintln!(
+                "[cull-debug]   mesh {m}: index_count={} instance_count={} first_index={}                  base_vertex={} first_instance={}",
+                r[m * 5],
+                r[m * 5 + 1],
+                r[m * 5 + 2],
+                r[m * 5 + 3] as i32,
+                r[m * 5 + 4],
+            );
+        }
+        // Follow the draw's OWN fetch for the first few drawable meshes: visible[first_instance]
+        // -> instance record -> affine translation + world sphere, and the vertex the index run
+        // starts from. Garbage here is a vertex-stage fault; sane values move the fault to the
+        // fragment stage.
+        if let Some(di) = draw_inputs.as_ref() {
+            let drawables: Vec<usize> =
+                (0..n).filter(|&m| r[m * 5] > 0 && r[m * 5 + 1] > 0).take(4).collect();
+            for m in drawables {
+                let first_instance = r[m * 5 + 4] as u64;
+                let base_vertex = r[m * 5 + 3] as u64;
+                let vis = debug_read_u32s(&render_device, &render_queue, &di.visible, first_instance * 4, 1);
+                let Some(inst_idx) = vis.first().copied() else { continue };
+                let rec = debug_read_u32s(
+                    &render_device,
+                    &render_queue,
+                    &di.instances,
+                    inst_idx as u64 * 80,
+                    20,
+                );
+                let vtx = debug_read_u32s(
+                    &render_device,
+                    &render_queue,
+                    &buffers.vertex,
+                    base_vertex * 32,
+                    8,
+                );
+                let f = |v: &[u32], i: usize| -> f32 { f32::from_bits(v[i]) };
+                if rec.len() == 20 && vtx.len() == 8 {
+                    eprintln!(
+                        "[cull-debug]   DRAW mesh {m}: visible[{first_instance}]={inst_idx}                          affine_t=({:.2},{:.2},{:.2}) sphere=({:.2},{:.2},{:.2} r={:.2})                          ids=[{},{},{},{}] vtx0=({:.2},{:.2},{:.2})",
+                        f(&rec, 3), f(&rec, 7), f(&rec, 11),
+                        f(&rec, 16), f(&rec, 17), f(&rec, 18), f(&rec, 19),
+                        rec[12], rec[13], rec[14], rec[15],
+                        f(&vtx, 0), f(&vtx, 1), f(&vtx, 2),
+                    );
+                }
+            }
+        }
+    }
+    staging.unmap();
+
+    // Did ANY of those triangles rasterize? The prepass clears depth to 0.0 (reverse-z far) and
+    // draws from the very same indirect buffer, so a depth target still at 0.0 everywhere means
+    // nothing reached the rasterizer, while populated depth moves the fault into the fragment
+    // stage of the main pass. Needs the prepass to be ACTIVE, which today means EFT_SSAO=1.
+    if let Some(pre) = prepass.as_ref() {
+        match (&pre.depth_texture, pre.active) {
+            (Some(tex), true) => {
+                let (w, h) = (pre.size.x, pre.size.y);
+                let row = (w * 4).div_ceil(256) * 256; // wgpu copy alignment
+                let dst = render_device.create_buffer(&BufferDescriptor {
+                    label: Some("eft_cull_debug_depth"),
+                    size: row as u64 * h as u64,
+                    usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let mut enc = render_device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("eft_cull_debug_depth_copy"),
+                });
+                enc.copy_texture_to_buffer(
+                    tex.as_image_copy(),
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &dst,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(row),
+                            rows_per_image: Some(h),
+                        },
+                    },
+                    Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                );
+                render_queue.submit(Some(enc.finish()));
+                let (tx, rx) = std::sync::mpsc::channel();
+                dst.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+                    let _ = tx.send(r);
+                });
+                if render_device.poll(wgpu::PollType::Wait).is_ok() && matches!(rx.recv(), Ok(Ok(())))
+                {
+                    {
+                        let data = dst.slice(..).get_mapped_range();
+                        let (mut hit, mut maxd) = (0u64, 0.0f32);
+                        for y in 0..h as usize {
+                            let base = y * row as usize;
+                            let px: &[f32] =
+                                bytemuck::cast_slice(&data[base..base + w as usize * 4]);
+                            for &d in px {
+                                if d > 0.0 {
+                                    hit += 1;
+                                    maxd = maxd.max(d);
+                                }
+                            }
+                        }
+                        let tot = w as u64 * h as u64;
+                        eprintln!(
+                            "[cull-debug] prepass depth {w}x{h}: {hit} of {tot} texels written                              ({:.1}%), max depth {maxd:.6}",
+                            100.0 * hit as f64 / tot as f64
+                        );
+                    }
+                    dst.unmap();
+                }
+            }
+            _ => eprintln!(
+                "[cull-debug] prepass inactive (needs EFT_SSAO=1) - no depth to read back"
+            ),
+        }
+    }
+}
+
+/// Blocking copy-and-map of `count` u32s at `offset` bytes. Debug path only: it submits its own
+/// encoder and waits on the device, which would be unacceptable in a frame but is exactly what a
+/// one-shot diagnostic wants.
+fn debug_read_u32s(
+    device: &RenderDevice,
+    queue: &RenderQueue,
+    src: &Buffer,
+    offset: u64,
+    count: u64,
+) -> Vec<u32> {
+    let size = count * 4;
+    let staging = device.create_buffer(&BufferDescriptor {
+        label: Some("eft_cull_debug_window"),
+        size,
+        usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("eft_cull_debug_window_copy"),
+    });
+    enc.copy_buffer_to_buffer(src, offset, &staging, 0, size);
+    queue.submit(Some(enc.finish()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    if device.poll(wgpu::PollType::Wait).is_err() || !matches!(rx.recv(), Ok(Ok(()))) {
+        return Vec::new();
+    }
+    let out = {
+        let data = staging.slice(..).get_mapped_range();
+        bytemuck::cast_slice::<u8, u32>(&data).to_vec()
+    };
+    staging.unmap();
+    out
+}
+
 // Compute node: cs_reset then cs_cull, before the main pass.
 // ===========================================================================
 #[derive(RenderLabel, Debug, Clone, Hash, PartialEq, Eq)]
@@ -8149,7 +8798,9 @@ fn prepare_prepass(
             sample_count: 1,
             dimension: TextureDimension::D2,
             format: TextureFormat::Depth32Float,
-            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+            usage: TextureUsages::RENDER_ATTACHMENT
+                | TextureUsages::TEXTURE_BINDING
+                | TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         res.normal_view = Some(normal.create_view(&TextureViewDescriptor::default()));
