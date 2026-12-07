@@ -33,6 +33,12 @@ Do not push to `upstream`.
 4. **Run-to-run differences.** 0.0012% of pixels differ between runs (see
    [findings](findings.md#determinism)).
 
+**Later:**
+- **Dirty chunks only.** Periscope's pipeline should batch only the chunks whose inputs changed.
+  That also keeps unchanged tiles byte-stable despite the run-to-run differences.
+- **Load one chunk only.** A one-job batch could load just that chunk's geometry, as a single
+  tile does, cutting a Customs preview from about 7 s to a few seconds.
+
 ## Results
 
 | | Atlas | Blender |
