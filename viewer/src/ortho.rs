@@ -711,10 +711,20 @@ fn save_tile(
     }
 }
 
+/// Overlay lines (zone outlines, routes) draw outside the cut field and would land in every tile.
+fn hide_gizmos(mut store: ResMut<GizmoConfigStore>) {
+    for (_, config, _) in store.iter_mut() {
+        config.enabled = false;
+    }
+}
+
 pub struct OrthoBatchPlugin;
 
 impl Plugin for OrthoBatchPlugin {
     fn build(&self, app: &mut App) {
+        if capturing() {
+            app.add_systems(First, hide_gizmos);
+        }
         if batch().is_none() {
             return;
         }
