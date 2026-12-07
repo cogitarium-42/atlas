@@ -163,15 +163,19 @@ def is_geometry(path):
     return not (set(_basename_tokens(path)) & SERVICE_TOKENS)
 
 
-def derive_levels(scenes, folder):
+def derive_levels(scenes, folder, night=False):
     """Geometry level indices (== scene index) whose location folder == folder. PATH-DEDUPED:
     BuildSettings can list the same scene twice (Terminal ships its ENTIRE 35-scene set at
     600-637 AND again at 651-689) — without the dedupe every derived consumer extracts the map
-    twice (double geometry, z-fighting twins, double lights). First index per unique path wins."""
+    twice (double geometry, z-fighting twins, double lights). First index per unique path wins.
+    Of a day/night-split location's `*_Light` scenes only the selected variant is geometry: each
+    holds its own copy of the same vehicles, fixtures and decals."""
+    light = derive_light_scenes(scenes, folder)
+    other = {i for i, _ in light} - set(select_light_levels(light, night=night))
     out, seen = [], set()
     for i, s in enumerate(scenes):
         p = s.replace("\\", "/")
-        if folder_of(s) == folder and is_geometry(s) and p not in seen:
+        if folder_of(s) == folder and is_geometry(s) and p not in seen and i not in other:
             seen.add(p)
             out.append(i)
     return out
@@ -297,7 +301,7 @@ def main():
     # extracted and anything resting on them floated. JSON list on stdout.
     if "--levels-for" in argv:
         folder = argv[argv.index("--levels-for") + 1]
-        print(json.dumps(derive_levels(load_scenes(), folder)))
+        print(json.dumps(derive_levels(load_scenes(), folder, night="--night" in argv)))
         return
 
     write = "--check" not in argv
@@ -334,7 +338,7 @@ def main():
         if not e.playable:
             continue
         en, ru = name_for(e, api_names)
-        derived = derive_levels(scenes, e.folder)
+        derived = derive_levels(scenes, e.folder, night=e.night)
         light = select_light_levels(derive_light_scenes(scenes, e.folder), night=e.night)
         maps.append({"id": e.id, "en": en, "ru": ru, "folder": e.folder, "dev": e.dev,
                      "light_levels": light, "derived_levels": derived,

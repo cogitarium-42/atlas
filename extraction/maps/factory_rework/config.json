@@ -11,5 +11,6 @@
     "mesh_dir": "meshes",
     "texture_dir": "tex"
   },
-  "coordinates": { "flip_winding_on_negative_determinant": true }
+  "coordinates": { "flip_winding_on_negative_determinant": true },
+  "cull": { "keep_root_prefix": "SBG" }
 }
