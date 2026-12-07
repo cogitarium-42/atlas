@@ -218,6 +218,15 @@ struct VpGpu {
 // clamped at the edge, and hidden above the cut, below the floor or under one half coverage.
 @group(2) @binding(6) var<storage, read> cut_field: array<f32>;
 
+// Diffuse irradiance (over pi) on the capture light rig, as the generic `lit` path uses it, or
+// `fallback` (the pack's GI) when no rig is active.
+fn capture_irradiance(n: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    if (lgrid.cap_sun.w <= 0.0) {
+        return fallback;
+    }
+    return lgrid.cap_sun.w * max(dot(n, lgrid.cap_sun.xyz), 0.0) * 0.31830989 + lgrid.cap_env.rgb;
+}
+
 fn cut_field_texel(plane: u32, x: u32, y: u32, w: u32, h: u32) -> f32 {
     return cut_field[16u + plane * w * h + y * w + x];
 }
@@ -1599,11 +1608,8 @@ fn fragment(o: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
         // Deep water in the blend pass only during a capture with `waterOpacity`: Periscope draws
         // it as the importer's `deep` body at that opacity, so a shallow flood shows its floor.
         let deep = vec3<f32>(0.0275, 0.1418, 0.1323);
-        // Lit like any capture surface: the rig's sun and ambient (see `lit` above).
-        let irr = select(gi, lgrid.cap_sun.w * max(dot(N, lgrid.cap_sun.xyz), 0.0) * 0.31830989
-                             + lgrid.cap_env.rgb, lgrid.cap_sun.w > 0.0);
         let a = 1.0 - cut_field[11];
-        return vec4<f32>((deep * irr + spec_rgb) * a, a);
+        return vec4<f32>((deep * capture_irradiance(N, gi) + spec_rgb) * a, a);
     }
     if (is_water) {
         // PUDDLE — the game's `Decal/Water Deferred Decal`, RE'd from its DX11 fragment and
@@ -1636,8 +1642,11 @@ fn fragment(o: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
         let ndv = max(NdotV, 1e-3);
         let fr = pow(1.0 - ndv * 0.354, 2.0);              // game _Fresnel
         let refl = max(sh_env, sky_env) * (fr * 0.88);     // _ReflectionStrength, sharp sky mirror
-        let refl_mix = select(clamp(ndv * ndv * 2.0 * max(coverage - 0.5, 0.0), 0.0, 1.0) * fr, 0.0, matte);
-        let wet = m.tint.rgb * gi;                          // dark wet asphalt (grey _Color), GI-lit
+        // A capture lights the film like Periscope's importer does: a diffuse of tint.rgb under the
+        // rig, with no sky mirror (its uniform world reflects next to nothing at F0 0.02).
+        let rig = lgrid.cap_sun.w > 0.0;
+        let refl_mix = select(clamp(ndv * ndv * 2.0 * max(coverage - 0.5, 0.0), 0.0, 1.0) * fr, 0.0, matte || rig);
+        let wet = m.tint.rgb * capture_irradiance(N, gi);   // dark wet asphalt (grey _Color)
         let col = mix(wet, refl, refl_mix) + select(spec_rgb, vec3<f32>(0.0), matte);
         // _Color.a = overall puddle strength; a capture's `puddleOpacity` scales it as Periscope does.
         let a = coverage * m.tint.a * (1.0 - cut_field[10]);

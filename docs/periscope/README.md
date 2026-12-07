@@ -22,8 +22,11 @@ Do not push to `upstream`.
 
 **Missing before it can replace Blender:**
 
-1. **Water overlays.** Moss and dirt overlays on water render dark and opaque; Blender draws
-   them as translucent, textured surfaces.
+1. **Moss over water.** In Factory's collector tunnel a moss cutout (`city_moss_atlas`) draws
+   above the water in Atlas; in Blender the water covers it, which tints the moss teal. Even with
+   opaque water the moss stays on top. Blender lifts water 6 mm; Atlas's water depth push comes
+   to about 9 cm under this camera, so the cause is not yet known. Translucent water there is
+   also about 25% darker than Blender's.
 2. **Remaining colour gap.** Average brightness on Factory is now 50 against Blender's 53 on the
    ground floor and 55 against 63 in the basement. Atlas is darker in the darkest tones (dirt and
    rubble decals) and slightly less blue in the basement.
