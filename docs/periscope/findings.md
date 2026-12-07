@@ -22,6 +22,35 @@ Atlas keeps the whole map on the GPU and already reproduces the game's materials
 which are the larger part of a renderer. Upstream has been inactive since 2026-08-10, so this
 extends the fork.
 
+## Cost
+
+Medians of six batch runs each, 2026-12-07. The spread is warm runs; the first run after a
+reboot or another pack is slower.
+
+| phase | Factory, 64 tiles at 2256 px | Customs, 98 tiles at 2152 px |
+|---|---|---|
+| process start | 0.22 s | 0.22 s |
+| pack read and selection | 0.38 s | 0.65 s |
+| GPU upload (textures, geometry, bind groups) | 1.73 s | 5.68 s |
+| settle and pipeline compiles | 0.38 s | 0.50 s |
+| tiles | 4.60 s | 14.40 s |
+| PNG drain and exit | 0.12 s | 0.22 s |
+| **total** | **7.44 s**, warm range 7.43–7.52 | **21.81 s**, warm range 21.54–22.04 |
+| first run | 14.3 s | 27.7 s |
+| per tile, median (p10–p90) | 52 ms (51–117) | 133 ms (66–191) |
+| peak RAM, working set | 1.1 GiB | 2.0 GiB |
+| peak VRAM, above idle | 1.6 GiB | 3.0 GiB |
+
+- **Variation.** Per-tile time follows how much geometry a chunk holds. The total varies under
+  1% between warm runs.
+- **First runs.** The extra time is all in pack read and GPU upload. That fits a cold OS file
+  cache; inferred, not tested.
+- **Where Customs' time goes.** Tiles are two thirds of it and GPU upload a quarter. Those are
+  the levers if it must get faster.
+- **GPU contention.** With Escape from Tarkov holding 3.5 GiB of the 8 GiB card, Customs' upload
+  took 16 s. The driver then lost the device and the process exited 0xC0000409 before the first
+  tile, which is loud, not a bad tile. Close the game before a batch.
+
 ## GPU-driven path
 
 - **It renders Factory and Customs correctly.** `EFT_RENDER=std` is a textured correctness

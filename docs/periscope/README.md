@@ -37,11 +37,12 @@ Do not push to `upstream`.
 
 | | Atlas | Blender |
 |---|---|---|
-| Factory, all layers | 7.6 s, 64 tiles | 6.5–9 min, 16 chunks |
-| Customs, level 0 | 20 s, 98 tiles, one layer | 29 min, 98 chunks, five layers |
+| Factory, all layers | 7.4 s, 64 tiles | 6.5–9 min, 16 chunks |
+| Customs, level 0 | 21.8 s, 98 tiles, one layer | 29 min, 98 chunks, five layers |
 
-- **Cost per tile.** 50–130 ms, plus about 2.9 s once per process for load, upload and pipeline
-  compiles.
+- **Cost.** About 2.7 s (Factory) or 7 s (Customs) once per process, then 50–250 ms per
+  tile. Peak 2.0 GiB of RAM and 3.0 GiB of VRAM on Customs. Breakdown in
+  [findings](findings.md#cost).
 - **Not like for like.** Blender's figures include the cut field.
 
 ## Conclusions
