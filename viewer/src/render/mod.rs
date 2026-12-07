@@ -296,7 +296,8 @@ impl Default for GfxSettings {
             // NO-OP on the lean LOD0-only packs the pipeline builds today -- those carry one shell
             // per group, so there is nothing to switch to -- but costs nothing to leave on and takes
             // effect the moment an `--alllod` pack is loaded. EFT_LOD=0 forces it off.
-            lod_distance: std::env::var("EFT_LOD").map(|v| v.trim() != "0").unwrap_or(true),
+            lod_distance: !crate::ortho::capturing()
+                && std::env::var("EFT_LOD").map(|v| v.trim() != "0").unwrap_or(true),
             lod_bias: std::env::var("EFT_LOD_BIAS").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(1.0),
             lod_force: std::env::var("EFT_LOD_FORCE").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(-1),
         }

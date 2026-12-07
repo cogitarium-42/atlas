@@ -42,6 +42,9 @@ input is refused rather than approximated: a wrong frame would be compared as if
 - `transparent` is `--transparent`: clear to nothing, write RGBA. Periscope passes it for every
   layer except the ground floor.
 - `field` is the job's per-pixel cut field, replacing `minY`/`cutY`. See *Cut field*.
+- `puddleOpacity` and `waterOpacity` (top level, default 1) are `render.puddleOpacity` and
+  `render.waterOpacity`. Untextured water joins the blend pass as the importer's `deep` colour at
+  that opacity.
 - One malformed job refuses the whole file, so no tile is silently skipped.
 - Compositing stays in Periscope.
 - A batch forces `EFT_UNCAPPED`. A hidden window is never focused, so the unfocused redraw clock
@@ -90,7 +93,7 @@ A job's `field` is what `render_cut_chunks.py::chunk_fields` hands Blender for o
 - **Upload.** The batch reads the file when the job arms and uploads it to group(2)
   binding(6). A field that fails to read stops the batch.
 - **Checked against Factory's accepted tiles.** Shown-pixel IoU is 0.99 on Ground and Basement
-  and 0.85–0.89 on the upper floors. The upper-floor gap is anti-aliasing: Blender averages 16
+  and 0.87–0.91 on the upper floors. The upper-floor gap is anti-aliasing: Blender averages 16
   samples per pixel, so sub-pixel grating is partly covered. Rendered at 4× and box-filtered,
   Second Floor reaches 0.94.
 
@@ -99,8 +102,9 @@ A job's `field` is what `render_cut_chunks.py::chunk_fields` hands Blender for o
 - **Frustum.** Gribb-Hartmann extraction works on an orthographic matrix unchanged.
 - **Screen-size cull.** It is perspective-only: it rejects when `radius < k · distance`. Disable
   it with `EFT_CULL_PX=0,0`.
-- **Distance LOD.** Mode 0, the default, draws the finest shell, matching the importer's
-  `lod=0`.
+- **Distance LOD.** On by default, and under an orthographic camera it drops instances. In
+  Factory's collector tunnel it dropped whole pipes and a walkway. A capture forces it off, which
+  leaves the finest shell, matching the importer's `lod=0`.
 - **Hi-Z.** It is temporal, so it costs determinism. `EFT_HIZ=0`.
 
 ## Lighting
@@ -129,6 +133,7 @@ Each item is right for the viewer and wrong for a tile:
 | procedural skybox | filled ~90% of an upper-floor tile (luma 143 vs 15) | clears to the rig's `env`; kept for `pack` |
 | vignette | darkens each tile's own edges, so the chunk grid shows in a mosaic | off |
 | auto-exposure | neighbouring tiles disagree on the same ground | off |
+| distance LOD | drops instances under an orthographic camera | off |
 | egui side panel | drawn into the tile and lens-shifts the camera half its width | withheld, `EFT_CLEAN` |
 | window target | logical-pixel size rescales on scaled desktops; UI lands in the swapchain | offscreen image, 0.006/255 mean diff vs window |
 

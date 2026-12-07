@@ -148,6 +148,10 @@ pub struct CaptureBatch {
     pub pixels: u32,
     /// The largest job field, in floats, so one GPU buffer holds any of them.
     pub field_floats: usize,
+    /// `render.puddleOpacity` / `render.waterOpacity`: puddle coverage and untextured water
+    /// opacity, so shallow water shows the floor under it.
+    pub puddle_opacity: f32,
+    pub water_opacity: f32,
 }
 
 /// Parsed once: the batch file is read from disk, and these accessors are called from several
@@ -179,6 +183,17 @@ fn parse_batch() -> Option<CaptureBatch> {
             error!("EFT_ORTHO_BATCH='{path}': want \"pixels\": a square size in 1..=16384");
             return None;
         }
+    };
+    let opacity = |key: &str| -> Option<f32> {
+        match root.get(key) {
+            None => Some(1.0),
+            Some(v) => v.as_f64().filter(|o| (0.0..=1.0).contains(o)).map(|o| o as f32),
+        }
+    };
+    let (Some(puddle_opacity), Some(water_opacity)) = (opacity("puddleOpacity"), opacity("waterOpacity"))
+    else {
+        error!("EFT_ORTHO_BATCH='{path}': \"puddleOpacity\"/\"waterOpacity\" must be in 0..=1");
+        return None;
     };
     let Some(raw_jobs) = root.get("jobs").and_then(|v| v.as_array()) else {
         error!("EFT_ORTHO_BATCH='{path}': want \"jobs\": an array of tiles");
@@ -256,7 +271,7 @@ fn parse_batch() -> Option<CaptureBatch> {
         return None;
     }
     info!("ortho batch: {} tile(s) at {pixels}px from '{path}'", jobs.len());
-    Some(CaptureBatch { jobs, pixels, field_floats })
+    Some(CaptureBatch { jobs, pixels, field_floats, puddle_opacity, water_opacity })
 }
 
 /// Floats before the texels in the cut-field GPU buffer: `[enabled, width, height, span,
@@ -285,9 +300,12 @@ fn field_size(path: &Path) -> Result<(usize, usize), String> {
     Ok((w, h))
 }
 
-/// The GPU buffer's contents for one job: the header, then the field's planes.
-fn field_buffer(frame: &OrthoCapture, path: Option<&Path>) -> Result<Vec<f32>, String> {
+/// The GPU buffer's contents for one job: the header, then the field's planes. The opacities
+/// are stored as `1 - opacity`, so the zeroed buffer of an ordinary launch changes nothing.
+fn field_buffer(b: &CaptureBatch, frame: &OrthoCapture, path: Option<&Path>) -> Result<Vec<f32>, String> {
     let mut data = vec![0.0f32; CUT_FIELD_HEADER];
+    data[10] = 1.0 - b.puddle_opacity;
+    data[11] = 1.0 - b.water_opacity;
     let Some(path) = path else { return Ok(data) };
     let (w, h) = field_size(path)?;
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
@@ -319,6 +337,11 @@ impl ExtractResource for CutField {
     fn extract_resource(s: &Self) -> Self {
         s.clone()
     }
+}
+
+/// Untextured water's opacity when a batch draws it translucent, so it must join the blend pass.
+pub fn capture_water_opacity() -> Option<f32> {
+    batch().map(|b| b.water_opacity).filter(|o| *o < 1.0)
 }
 
 /// Floats the cut-field GPU buffer must hold: the header plus the batch's largest field.
@@ -575,7 +598,7 @@ fn drive_batch(
                 let Ok((mut tf, mut proj)) = cam.single_mut() else { return };
                 let frame = b.jobs[st.job].frame;
                 // A tile that silently lost its field would render uncut and look plausible.
-                match field_buffer(&frame, b.jobs[st.job].field.as_deref()) {
+                match field_buffer(b, &frame, b.jobs[st.job].field.as_deref()) {
                     Ok(data) => *field = CutField { data: Arc::new(data), gen: field.gen + 1 },
                     Err(e) => {
                         error!("ortho batch: job {} field: {e}", st.job);

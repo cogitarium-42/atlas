@@ -14,6 +14,7 @@ Do not push to `upstream`.
 - frame and instance selection, verified against Periscope's importer;
 - the light rig;
 - scalar cuts (`minY`, `cutY`) and the per-pixel cut field;
+- puddle and water opacity;
 - transparent layers;
 - offscreen target;
 - batch mode.
@@ -23,7 +24,8 @@ Do not push to `upstream`.
 1. **Anti-aliasing.** Blender averages 16 samples per pixel; Atlas takes one. Grating and edges
    lose partial coverage, which costs 10–15% of upper-floor coverage. A 4× render box-filtered
    down matches.
-2. **Water opacity.** `render.puddleOpacity` and `render.waterOpacity` are not applied.
+2. **Water overlays.** Moss and dirt overlays on water render dark and opaque; Blender draws
+   them as translucent, textured surfaces.
 3. **The look.** Atlas's grade has not been reviewed against Blender's "Medium High Contrast"
    view transform. Preset luma figures from before the sky and vignette were removed are void.
 4. **Run-to-run differences.** 0.0012% of pixels differ between runs (see
@@ -56,5 +58,5 @@ Do not push to `upstream`.
   mostly an exposure knob.
 - **One whole-map blob serves every chunk.** The per-chunk box test changes nothing the camera
   does not.
-- **Viewer effects break tiles.** The clock, sky, vignette and auto-exposure each broke them, so
-  check any new display effect the same way.
+- **Viewer effects break tiles.** The clock, sky, vignette, auto-exposure and distance LOD each
+  broke them, so check any new display effect the same way.

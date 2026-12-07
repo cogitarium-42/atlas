@@ -2479,6 +2479,9 @@ fn compute_cpu_blob(pack: &Pack, lod: i32, show_disabled: bool) -> Option<CpuDat
             // Untextured water = DEEP water (sea / basins): OPAQUE pass — depth-write on, so
             // glass composites over it correctly and no pale clear-color bleeds through, and
             // the surface can't z-fight with the unsorted blend pass.
+            if albedo_index == NO_ALBEDO && crate::ortho::capture_water_opacity().is_some() {
+                flags |= MAT_FLAG_BLEND;
+            }
             if albedo_index != NO_ALBEDO {
                 flags |= MAT_FLAG_BLEND;
                 // Route the puddle shape mask to luma when its alpha is constant (atlas puddles).

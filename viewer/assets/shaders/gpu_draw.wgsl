@@ -211,7 +211,8 @@ struct VpGpu {
 @group(2) @binding(5) var<storage, read> vp_table: array<VpGpu>;
 
 // Periscope tile capture: the current job's cut field (`ortho::CutField`). Header `[enabled, width,
-// height, span, centre.xz, right.xz, down.xz]` in GAME XZ, padded to 16 floats, then cut, floor and
+// height, span, centre.xz, right.xz, down.xz, 1 - puddle opacity, 1 - water opacity]` in GAME XZ,
+// padded to 16 floats, then cut, floor and
 // coverage planes of `height` rows along `down` by `width` columns along `right`. Mirrors the node
 // group `render_cut_field.py` adds to every material: linear interpolation between texel centres,
 // clamped at the edge, and hidden above the cut, below the floor or under one half coverage.
@@ -1594,6 +1595,16 @@ fn fragment(o: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     //  * Water/mirror (role=water): untextured water had albedo=tint=WHITE -> a flat white slab.
     //    Emit a translucent dark wet sheen instead (animated flow deferred).
     //  * Other blend (glass / plain decal): keep the tex.a*tint.a coverage.
+    if (is_water && !has_albedo) {
+        // Deep water in the blend pass only during a capture with `waterOpacity`: Periscope draws
+        // it as the importer's `deep` body at that opacity, so a shallow flood shows its floor.
+        let deep = vec3<f32>(0.0275, 0.1418, 0.1323);
+        // Lit like any capture surface: the rig's sun and ambient (see `lit` above).
+        let irr = select(gi, lgrid.cap_sun.w * max(dot(N, lgrid.cap_sun.xyz), 0.0) * 0.31830989
+                             + lgrid.cap_env.rgb, lgrid.cap_sun.w > 0.0);
+        let a = 1.0 - cut_field[11];
+        return vec4<f32>((deep * irr + spec_rgb) * a, a);
+    }
     if (is_water) {
         // PUDDLE — the game's `Decal/Water Deferred Decal`, RE'd from its DX11 fragment and
         // reproduced in the forward BLEND pass. The hardware SrcAlpha/OneMinusSrcAlpha blend gives
@@ -1628,7 +1639,8 @@ fn fragment(o: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
         let refl_mix = select(clamp(ndv * ndv * 2.0 * max(coverage - 0.5, 0.0), 0.0, 1.0) * fr, 0.0, matte);
         let wet = m.tint.rgb * gi;                          // dark wet asphalt (grey _Color), GI-lit
         let col = mix(wet, refl, refl_mix) + select(spec_rgb, vec3<f32>(0.0), matte);
-        let a = coverage * m.tint.a;                        // _Color.a = overall puddle strength
+        // _Color.a = overall puddle strength; a capture's `puddleOpacity` scales it as Periscope does.
+        let a = coverage * m.tint.a * (1.0 - cut_field[10]);
         // PREMULTIPLIED output: rgb = col*a preserves the puddle's intended lerp(road, col, a) —
         // the reflection is DELIBERATELY weighted by coverage here (it wets the road), unlike glass.
         return vec4<f32>(apply_fog(col, o.world_pos, dom.directionality) * a, a);
