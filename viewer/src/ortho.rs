@@ -1,7 +1,7 @@
 //! Orthographic raster-tile capture: the deterministic top-down frame, the offscreen render
 //! target, and the batch driver that renders every chunk and layer from one pack load.
 //!
-//! See `docs/ortho-capture.md`. The accepted Periscope tiles are the contract, so every quantity
+//! See `docs/periscope/ortho-capture.md`. The accepted Periscope tiles are the contract, so every quantity
 //! here is taken from `tool/raster_maps/blender/render_chunk.py` and the scripts around it rather
 //! than chosen, and malformed input is refused rather than approximated: a capture that quietly
 //! framed the wrong square would be compared against those tiles as if it were valid.
