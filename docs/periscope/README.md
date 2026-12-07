@@ -21,17 +21,19 @@ Do not push to `upstream`.
 
 **Missing before it can replace Blender:**
 
-1. **Anti-aliasing.** Blender averages 16 samples per pixel; Atlas takes one. Grating and edges
-   lose partial coverage, which costs 10–15% of upper-floor coverage. A 4× render box-filtered
-   down matches.
-2. **Water overlays.** Moss and dirt overlays on water render dark and opaque; Blender draws
+1. **Water overlays.** Moss and dirt overlays on water render dark and opaque; Blender draws
    them as translucent, textured surfaces.
-3. **The look.** Atlas's grade has not been reviewed against Blender's "Medium High Contrast"
+2. **The look.** Atlas's grade has not been reviewed against Blender's "Medium High Contrast"
    view transform. Preset luma figures from before the sky and vignette were removed are void.
-4. **Run-to-run differences.** 0.0012% of pixels differ between runs (see
+3. **Run-to-run differences.** 0.0012% of pixels differ between runs (see
    [findings](findings.md#determinism)).
 
 **Later:**
+- **Anti-aliasing.** Deferred by choice; do it only for a real reason. Blender averages 16
+  samples per pixel and Atlas takes one, so at full zoom grating, fences, cables and diagonal
+  edges look grainy and stair-stepped, and upper floors lose 10–13% coverage. A test render at
+  4× box-filtered down matched Blender (Second Floor IoU 0.87 → 0.94). Shrinking on the GPU
+  before the PNG keeps it cheap; done offline it cost 4 s per tile.
 - **Dirty chunks only.** Periscope's pipeline should batch only the chunks whose inputs changed.
   That also keeps unchanged tiles byte-stable despite the run-to-run differences.
 - **Load one chunk only.** A one-job batch could load just that chunk's geometry, as a single
