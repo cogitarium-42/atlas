@@ -41,6 +41,7 @@ input is refused rather than approximated: a wrong frame would be compared as if
   come together or not at all.
 - `transparent` is `--transparent`: clear to nothing, write RGBA. Periscope passes it for every
   layer except the ground floor.
+- `field` is the job's per-pixel cut field, replacing `minY`/`cutY`. See *Cut field*.
 - One malformed job refuses the whole file, so no tile is silently skipped.
 - Compositing stays in Periscope.
 - A batch forces `EFT_UNCAPPED`. A hidden window is never focused, so the unfocused redraw clock
@@ -73,9 +74,25 @@ input is refused rather than approximated: a wrong frame would be compared as if
   - its Y range strictly contains the clip range (0.1 m relaxation against `_camera`'s 0.05 m).
 
   Measured: 7 of 5.1M pixels differ, by at most 3 levels.
-- **Cuts are scalar per pass.** Periscope's production renderer clips every pixel by the cut
-  field instead (`blender/render_cut_field.py`); that is not implemented here. See the
-  [README](README.md).
+- **Selection cuts whole instances.** `minY`/`cutY` cut whole instances and the camera's clip
+  planes. A `field` cuts per pixel.
+
+## Cut field
+
+A job's `field` is what `render_cut_chunks.py::chunk_fields` hands Blender for one layer.
+
+- **File format.** `PCF1`, then width and height as little-endian u32, then three
+  little-endian f32 planes: cut, floor, coverage. Rows run along `down`, columns along `right`.
+  Texel centres sit at `(i + 0.5) / n` of the render square; Periscope uses 4 per metre.
+- **Rule.** Both `gpu_draw.wgsl` and `gpu_prepass.wgsl` sample the field bilinearly, clamped at
+  the edge. A fragment is discarded above the cut, below the floor or under 0.5 coverage, which
+  is the node group `blender/render_cut_field.py` adds to every material.
+- **Upload.** The batch reads the file when the job arms and uploads it to group(2)
+  binding(6). A field that fails to read stops the batch.
+- **Checked against Factory's accepted tiles.** Shown-pixel IoU is 0.99 on Ground and Basement
+  and 0.85–0.89 on the upper floors. The upper-floor gap is anti-aliasing: Blender averages 16
+  samples per pixel, so sub-pixel grating is partly covered. Rendered at 4× and box-filtered,
+  Second Floor reaches 0.94.
 
 ## Culling
 

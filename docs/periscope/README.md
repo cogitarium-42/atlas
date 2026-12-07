@@ -13,20 +13,16 @@ Do not push to `upstream`.
 **Done:**
 - frame and instance selection, verified against Periscope's importer;
 - the light rig;
-- scalar cuts (`minY`, `cutY`);
+- scalar cuts (`minY`, `cutY`) and the per-pixel cut field;
 - transparent layers;
 - offscreen target;
 - batch mode.
 
 **Missing before it can replace Blender:**
 
-1. **The per-pixel cut field.** Periscope's production tiles come from
-   `render_cut_chunks.py` → `blender/render_cut_field.py`. That renderer:
-   - discards fragments above the field's cut, below its floor, or where coverage is under 0.5;
-   - samples at world `(x, z)` with linear interpolation;
-   - renders ground opaque and other layers transparent.
-
-   Atlas only cuts at a scalar height, which matches the older `render_floor_chunk.py`.
+1. **Anti-aliasing.** Blender averages 16 samples per pixel; Atlas takes one. Grating and edges
+   lose partial coverage, which costs 10–15% of upper-floor coverage. A 4× render box-filtered
+   down matches.
 2. **Water opacity.** `render.puddleOpacity` and `render.waterOpacity` are not applied.
 3. **The look.** Atlas's grade has not been reviewed against Blender's "Medium High Contrast"
    view transform. Preset luma figures from before the sky and vignette were removed are void.

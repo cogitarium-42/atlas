@@ -71,6 +71,46 @@ struct MaterialGpu {
 @group(2) @binding(1) var albedo_tex: binding_array<texture_2d<f32>>;
 @group(2) @binding(2) var albedo_samp: sampler;
 
+// Periscope tile capture: the current job's cut field (`ortho::CutField`). Header `[enabled, width,
+// height, span, centre.xz, right.xz, down.xz]` in GAME XZ, padded to 16 floats, then cut, floor and
+// coverage planes of `height` rows along `down` by `width` columns along `right`. Mirrors the node
+// group `render_cut_field.py` adds to every material: linear interpolation between texel centres,
+// clamped at the edge, and hidden above the cut, below the floor or under one half coverage.
+@group(2) @binding(6) var<storage, read> cut_field: array<f32>;
+
+fn cut_field_texel(plane: u32, x: u32, y: u32, w: u32, h: u32) -> f32 {
+    return cut_field[16u + plane * w * h + y * w + x];
+}
+
+fn cut_field_sample(plane: u32, x0: u32, y0: u32, x1: u32, y1: u32, t: vec2<f32>, w: u32, h: u32) -> f32 {
+    let top = mix(cut_field_texel(plane, x0, y0, w, h), cut_field_texel(plane, x1, y0, w, h), t.x);
+    let bottom = mix(cut_field_texel(plane, x0, y1, w, h), cut_field_texel(plane, x1, y1, w, h), t.x);
+    return mix(top, bottom, t.y);
+}
+
+fn cut_field_hidden(world_pos: vec3<f32>) -> bool {
+    if (cut_field[0] < 0.5) {
+        return false;
+    }
+    let w = u32(cut_field[1]);
+    let h = u32(cut_field[2]);
+    let span = cut_field[3];
+    // Pack space is game space with X negated (`detect_floors.py::pack_to_game_xz`).
+    let g = vec2<f32>(-world_pos.x, world_pos.z) - vec2<f32>(cut_field[4], cut_field[5]);
+    let u = dot(g, vec2<f32>(cut_field[6], cut_field[7])) / span + 0.5;
+    let v = dot(g, vec2<f32>(cut_field[8], cut_field[9])) / span + 0.5;
+    let f = clamp(vec2<f32>(u * f32(w), v * f32(h)) - 0.5, vec2<f32>(0.0), vec2<f32>(f32(w - 1u), f32(h - 1u)));
+    let x0 = u32(f.x);
+    let y0 = u32(f.y);
+    let x1 = min(x0 + 1u, w - 1u);
+    let y1 = min(y0 + 1u, h - 1u);
+    let t = f - vec2<f32>(f32(x0), f32(y0));
+    let cut = cut_field_sample(0u, x0, y0, x1, y1, t, w, h);
+    let floor_y = cut_field_sample(1u, x0, y0, x1, y1, t, w, h);
+    let coverage = cut_field_sample(2u, x0, y0, x1, y1, t, w, h);
+    return world_pos.y > cut || world_pos.y < floor_y || coverage < 0.5;
+}
+
 const MAT_ALBEDO_NONE: u32 = 0xFFFFFFFFu;
 const MAT_FLAG_CUTOUT: u32 = 1u;
 const MAT_FLAG_BLEND: u32 = 2u;
@@ -99,6 +139,7 @@ struct PrepassVOut {
     @location(0) uv: vec2<f32>,
     @location(1) @interpolate(flat) material_index: u32,
     @location(2) world_normal: vec3<f32>,
+    @location(3) world_pos: vec3<f32>,
 };
 
 @vertex
@@ -119,6 +160,7 @@ fn vertex(
         g.uv = vec2<f32>(0.0);
         g.material_index = 0u;
         g.world_normal = vec3<f32>(0.0, 1.0, 0.0);
+        g.world_pos = vec3<f32>(0.0);
         return g;
     }
     let col0 = vec3<f32>(inst.m0.x, inst.m1.x, inst.m2.x);
@@ -132,6 +174,7 @@ fn vertex(
     o.uv = uv;
     o.material_index = material_index;
     o.world_normal = normalize(cofactor(col0, col1, col2) * oct_decode(normal_oct));
+    o.world_pos = world;
     return o;
 }
 
@@ -151,6 +194,9 @@ fn fragment(o: PrepassVOut, @builtin(front_facing) front: bool) -> PrepassOut {
     // BLEND surfaces (decals/water/glass) are not part of the opaque normal buffer: their normals
     // belong to whatever opaque surface is BEHIND them, which is what SSAO/SSR should see.
     if ((m.flags & MAT_FLAG_BLEND) != 0u) {
+        discard;
+    }
+    if (cut_field_hidden(o.world_pos)) {
         discard;
     }
     // CUTOUT alpha test, or foliage/fences write solid card normals (same rule as the shadow pass).

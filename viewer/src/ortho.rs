@@ -10,8 +10,9 @@ use bevy::camera::{OrthographicProjection, Projection, RenderTarget};
 use bevy::prelude::*;
 use bevy::render::render_resource::{TextureFormat, TextureUsages};
 use bevy::tasks::{block_on, futures_lite::future, IoTaskPool, Task};
-use std::path::PathBuf;
-use std::sync::OnceLock;
+use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 /// A deterministic top-down orthographic chunk frame, mirroring the Blender raster renderer's
@@ -135,6 +136,8 @@ pub struct CaptureJob {
     /// for every layer above the ground floor: the tile is RGBA and the backdrop is absent rather
     /// than dark, so Periscope can alpha-composite the floor over the ones below it.
     pub transparent: bool,
+    /// The chunk's per-pixel cut field, as `render_cut_field.py` reads it (see [`CutField`]).
+    pub field: Option<PathBuf>,
 }
 
 /// `EFT_ORTHO_BATCH=<file.json>`: every chunk of every layer, rendered from ONE pack load.
@@ -143,6 +146,8 @@ pub struct CaptureBatch {
     pub jobs: Vec<CaptureJob>,
     /// Square output size in pixels, shared by every job -- one render target serves them all.
     pub pixels: u32,
+    /// The largest job field, in floats, so one GPU buffer holds any of them.
+    pub field_floats: usize,
 }
 
 /// Parsed once: the batch file is read from disk, and these accessors are called from several
@@ -187,6 +192,7 @@ fn parse_batch() -> Option<CaptureBatch> {
         Some(Vec2::new(a[0].as_f64()? as f32, a[1].as_f64()? as f32))
     };
     let mut jobs = Vec::with_capacity(raw_jobs.len());
+    let mut field_floats = 0;
     for (i, job) in raw_jobs.iter().enumerate() {
         let bad = |what: &str| -> Option<CaptureBatch> {
             error!("EFT_ORTHO_BATCH='{path}' job {i}: {what}");
@@ -225,8 +231,23 @@ fn parse_batch() -> Option<CaptureBatch> {
             Some(serde_json::Value::Bool(b)) => *b,
             Some(_) => return bad("\"transparent\" must be true or false"),
         };
+        let field = match job.get("field") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(f)) => {
+                let f = PathBuf::from(f);
+                match field_size(&f) {
+                    Ok((w, h)) => field_floats = field_floats.max(3 * w * h),
+                    Err(e) => return bad(&format!("field '{}': {e}", f.display())),
+                }
+                Some(f)
+            }
+            Some(_) => return bad("\"field\" must be a path"),
+        };
+        if field.is_some() && (min_y.is_some() || cut_y.is_some()) {
+            return bad("a job with a \"field\" takes its heights from it; drop \"minY\"/\"cutY\"");
+        }
         match OrthoCapture::new(center, span as f32, right, down, min_y, cut_y) {
-            Ok(frame) => jobs.push(CaptureJob { out: PathBuf::from(out), frame, transparent }),
+            Ok(frame) => jobs.push(CaptureJob { out: PathBuf::from(out), frame, transparent, field }),
             Err(e) => return bad(&e),
         }
     }
@@ -235,7 +256,74 @@ fn parse_batch() -> Option<CaptureBatch> {
         return None;
     }
     info!("ortho batch: {} tile(s) at {pixels}px from '{path}'", jobs.len());
-    Some(CaptureBatch { jobs, pixels })
+    Some(CaptureBatch { jobs, pixels, field_floats })
+}
+
+/// Floats before the texels in the cut-field GPU buffer: `[enabled, width, height, span,
+/// centre.xz, right.xz, down.xz]` in GAME XZ, padded to 16.
+pub const CUT_FIELD_HEADER: usize = 16;
+const FIELD_MAGIC: &[u8; 4] = b"PCF1";
+
+/// A cut-field file: `PCF1`, then `width` and `height` as little-endian u32, then three
+/// `height x width` little-endian f32 planes -- cut, floor, coverage. Rows run along the frame's
+/// `down`, columns along its `right`, and texel centres sit at `(i + 0.5) / n` of the render
+/// square: the arrays `render_cut_chunks.py::chunk_fields` hands Blender for one layer.
+fn field_size(path: &Path) -> Result<(usize, usize), String> {
+    let mut head = [0u8; 12];
+    let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    std::io::Read::read_exact(&mut f, &mut head).map_err(|e| e.to_string())?;
+    if &head[..4] != FIELD_MAGIC {
+        return Err("not a PCF1 cut-field file".into());
+    }
+    let w = u32::from_le_bytes(head[4..8].try_into().unwrap()) as usize;
+    let h = u32::from_le_bytes(head[8..12].try_into().unwrap()) as usize;
+    let want = 12 + 12 * w as u64 * h as u64;
+    let len = f.metadata().map_err(|e| e.to_string())?.len();
+    if w < 2 || h < 2 || len != want {
+        return Err(format!("{w}x{h} needs {want} bytes, file has {len}"));
+    }
+    Ok((w, h))
+}
+
+/// The GPU buffer's contents for one job: the header, then the field's planes.
+fn field_buffer(frame: &OrthoCapture, path: Option<&Path>) -> Result<Vec<f32>, String> {
+    let mut data = vec![0.0f32; CUT_FIELD_HEADER];
+    let Some(path) = path else { return Ok(data) };
+    let (w, h) = field_size(path)?;
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    data[..10].copy_from_slice(&[
+        1.0, w as f32, h as f32, frame.span,
+        frame.center.x, frame.center.y, frame.right.x, frame.right.y, frame.down.x, frame.down.y,
+    ]);
+    data.extend(bytes[12..].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())));
+    Ok(data)
+}
+
+/// The current job's cut field, crossing to the render world (`gpu_driven::prepare_cut_field`).
+/// Fragments above its cut, below its floor or under one half coverage are discarded, as the
+/// node group `render_cut_field.py` adds to every material does.
+#[derive(Resource, Clone)]
+pub struct CutField {
+    pub data: Arc<Vec<f32>>,
+    pub gen: u64,
+}
+
+impl Default for CutField {
+    fn default() -> Self {
+        Self { data: Arc::new(vec![0.0; CUT_FIELD_HEADER]), gen: 0 }
+    }
+}
+
+impl ExtractResource for CutField {
+    type Source = CutField;
+    fn extract_resource(s: &Self) -> Self {
+        s.clone()
+    }
+}
+
+/// Floats the cut-field GPU buffer must hold: the header plus the batch's largest field.
+pub fn cut_field_floats() -> usize {
+    CUT_FIELD_HEADER + batch().map_or(0, |b| b.field_floats)
 }
 
 /// The frame the camera is BUILT with: the single `EFT_ORTHO` square, or a batch's first tile.
@@ -449,6 +537,7 @@ fn drive_batch(
     render_path: Res<crate::render::RenderPath>,
     mut cam: Query<(&mut Transform, &mut Projection), With<crate::render::CullCamera>>,
     mut clear: ResMut<ClearColor>,
+    mut field: ResMut<CutField>,
     mut exit: MessageWriter<bevy::app::AppExit>,
 ) {
     let Some(b) = batch() else { return };
@@ -485,6 +574,15 @@ fn drive_batch(
             if n == 0 {
                 let Ok((mut tf, mut proj)) = cam.single_mut() else { return };
                 let frame = b.jobs[st.job].frame;
+                // A tile that silently lost its field would render uncut and look plausible.
+                match field_buffer(&frame, b.jobs[st.job].field.as_deref()) {
+                    Ok(data) => *field = CutField { data: Arc::new(data), gen: field.gen + 1 },
+                    Err(e) => {
+                        error!("ortho batch: job {} field: {e}", st.job);
+                        exit.write(bevy::app::AppExit::error());
+                        return;
+                    }
+                }
                 let bounds = pack.0.manifest.bounds;
                 let (otf, oproj) = frame.camera(bounds[1], bounds[4]);
                 *tf = otf;
@@ -597,6 +695,9 @@ impl Plugin for OrthoBatchPlugin {
         if batch().is_none() {
             return;
         }
-        app.init_resource::<BatchState>().add_systems(Update, drive_batch);
+        app.init_resource::<BatchState>()
+            .init_resource::<CutField>()
+            .add_plugins(ExtractResourcePlugin::<CutField>::default())
+            .add_systems(Update, drive_batch);
     }
 }

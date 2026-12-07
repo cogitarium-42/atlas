@@ -1777,6 +1777,9 @@ impl Plugin for EftGpuDrivenPlugin {
                     prepare_loot_glow
                         .in_set(RenderSystems::PrepareResources)
                         .after(prepare_gpu_buffers),
+                    prepare_cut_field
+                        .in_set(RenderSystems::PrepareResources)
+                        .after(prepare_gpu_buffers),
                     // SSAO AO lane: (re)create the target, then swap the draw bind group's AO
                     // binding between it and the white fallback. Registered HERE (not in
                     // SsaoPlugin) so the ordering can name the private `prepare_gpu_buffers`.
@@ -5464,6 +5467,21 @@ pub(crate) fn prepare_gpu_buffers(
         ..default()
     });
 
+    // Periscope tile capture: the current job's cut field (`ortho::CutField`), rewritten per job
+    // by `prepare_cut_field`. Zeroed means disabled, so every other launch draws unchanged.
+    let cut_field_buf = render_device.create_buffer(&BufferDescriptor {
+        label: Some("eft_cut_field"),
+        size: (crate::ortho::cut_field_floats() * 4) as u64,
+        usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    render_queue.write_buffer(
+        &cut_field_buf,
+        0,
+        bytemuck::cast_slice(&vec![0.0f32; crate::ortho::CUT_FIELD_HEADER]),
+    );
+    commands.insert_resource(EftCutField { buffer: cut_field_buf.clone(), last_gen: 0 });
+
     // group(2): material-table SSBO (0) + albedo binding_array size tex_count (1) + sampler (2)
     // + Phase 2b normal-map binding_array size normal_count (3). The normal array reuses the
     // albedo sampler and the same non-uniform-indexing device feature.
@@ -5495,6 +5513,7 @@ pub(crate) fn prepare_gpu_buffers(
                 ),
                 (4, storage_buffer_read_only_sized(false, None)), // #1 terrain splat table
                 (5, storage_buffer_read_only_sized(false, None)), // vert-paint 3-layer splat table
+                (6, storage_buffer_read_only_sized(false, None)), // Periscope cut field
             ),
         ),
     );
@@ -5512,6 +5531,7 @@ pub(crate) fn prepare_gpu_buffers(
             (3, &normal_view_refs[..]),
             (4, terrain_buf.as_entire_binding()),
             (5, vp_buf.as_entire_binding()),
+            (6, cut_field_buf.as_entire_binding()),
         )),
     );
 
@@ -7437,6 +7457,29 @@ pub(crate) fn sync_draw_bg_ao(
     );
     inputs.bound_ao = want;
     commands.insert_resource(EftDrawBindGroup(bg));
+}
+
+/// The cut-field buffer bound at group(2) binding(6), and the `ortho::CutField` generation in it.
+#[derive(Resource)]
+struct EftCutField {
+    buffer: Buffer,
+    last_gen: u64,
+}
+
+/// Upload the current capture job's cut field when the batch moves to a new job.
+fn prepare_cut_field(
+    field: Option<Res<crate::ortho::CutField>>,
+    res: Option<ResMut<EftCutField>>,
+    queue: Res<RenderQueue>,
+) {
+    let (Some(field), Some(mut res)) = (field, res) else {
+        return;
+    };
+    if field.gen == res.last_gen {
+        return;
+    }
+    res.last_gen = field.gen;
+    queue.write_buffer(&res.buffer, 0, bytemuck::cast_slice(&field.data));
 }
 
 /// Scatter the visible loot set into the highlight lane. Full-buffer rewrite (u32 per instance,
