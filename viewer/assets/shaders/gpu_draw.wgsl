@@ -1475,7 +1475,10 @@ fn fragment(o: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     // N is the Phase-2b normal-mapped shading normal computed at the top (back-face-flipped
     // geometric normal, perturbed by the tangent-space normal map when the material has one).
     // Shared view + mirror-reflection direction (used by the GGX lobe AND the env reflection below).
-    let V = normalize(view.world_position.xyz - o.world_pos);
+    // An orthographic capture views every point along the camera's axis, as Blender's ortho
+    // camera does; a direction from the camera position would shift the reflections across a tile.
+    let V = select(normalize(view.world_position.xyz - o.world_pos),
+                   normalize(view.world_from_view[2].xyz), lgrid.cap_sun.w > 0.0);
     let NdotV = max(dot(N, V), 1e-3);
     let R = reflect(-V, N);
     let fresnel_v = 0.04 + 0.96 * pow(1.0 - NdotV, 5.0); // Schlick view-fresnel, dielectric F0=0.04
@@ -1555,10 +1558,26 @@ fn fragment(o: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     // The realtime-light GGX (rt.spec) is added AFTER the sun-shadow attenuation — it's lit by the
     // practicals, not the sun, so the sun-shadow term must not darken it.
     spec_rgb = spec_rgb * (1.0 - shadow_event) + rt.spec;
-    // Both the GGX lobe and the environment reflection below are aimed by the SH volume's dominant
-    // light. The capture rig has no such light, so they would be reflecting a sun that is not in
-    // the frame; the contract's own render has neither.
-    spec_rgb = select(spec_rgb, vec3<f32>(0.0), lgrid.cap_sun.w > 0.0);
+    // The capture rig replaces that lobe with its own sun's, as Blender's Principled BSDF reflects
+    // it: dielectric F0 0.04 at the material's roughness, physical strength (no SPEC_STRENGTH).
+    // Even rough surfaces return about 0.008 of the sun's 2.0 straight up, which is most of what
+    // separated dark surfaces from the accepted tiles.
+    if (lgrid.cap_sun.w > 0.0) {
+        spec_rgb = vec3<f32>(0.0);
+        let Ls = lgrid.cap_sun.xyz;
+        let NdotLs = max(dot(N, Ls), 0.0);
+        if (NdotLs > 0.0) {
+            let Hs = normalize(V + Ls);
+            let NdotHs = max(dot(N, Hs), 0.0);
+            let a2 = rough * rough * rough * rough;
+            let dd = NdotHs * NdotHs * (a2 - 1.0) + 1.0;
+            let D = a2 / (3.14159265 * dd * dd);
+            let sk = (rough + 1.0) * (rough + 1.0) / 8.0;
+            let G = (NdotV / (NdotV * (1.0 - sk) + sk)) * (NdotLs / (NdotLs * (1.0 - sk) + sk));
+            let F = 0.04 + 0.96 * pow(1.0 - max(dot(V, Hs), 0.0), 5.0);
+            spec_rgb = vec3<f32>(lgrid.cap_sun.w * D * G * F / (4.0 * NdotV));
+        }
+    }
 
     // --- Environment reflection (analytic sky + sun, anchored to the baked SH) --------------------
     // Two environments: the SH volume (scene-accurate color, but a dull ground-level probe) and an

@@ -118,8 +118,14 @@ A job's `field` is what `render_cut_chunks.py::chunk_fields` hands Blender for o
   pack's bake is irrelevant.
 - **Radiance.** Sun irradiance `E` gives `albedo · E · cos / π`; uniform ambient `L` gives
   `albedo · L`.
-- **Specular.** The GGX lobe and the environment reflection are aimed by the SH volume's
-  dominant light. The rig has none, so both are dropped while capturing.
+- **Specular.** The viewer's GGX lobe and environment reflection are aimed by the SH volume's
+  dominant light, so a capture drops them. It adds the rig sun's GGX lobe instead, as Blender's
+  Principled BSDF reflects it: dielectric F0 0.04 at the material's roughness. Even rough
+  surfaces return about 0.008 of the sun straight up. Without it every surface was darker by
+  that constant, which nearly halved the darkest tones.
+- **View direction.** A capture uses the camera's axis as the view direction everywhere, as
+  Blender's orthographic camera does. A direction from the camera position would shift
+  reflections across a tile.
 - **View transform.** The accepted tiles use AgX Base, display sRGB, no look, exposure 0.
   `render_chunk.py` asks for the look "Medium High Contrast", but Blender 5.2 names it
   "AgX - Medium High Contrast", and the script's `try/except TypeError` swallows the rejection.

@@ -15,16 +15,17 @@ Do not push to `upstream`.
 - the light rig;
 - scalar cuts (`minY`, `cutY`) and the per-pixel cut field;
 - puddle and water opacity;
-- Blender's AgX Base view transform;
+- Blender's AgX Base view transform and its sun specular;
 - transparent layers;
 - offscreen target;
 - batch mode.
 
 **Missing before it can replace Blender:**
 
-1. **Remaining colour gap.** Average brightness on Factory is now 50 against Blender's 53 on the
-   ground floor and 55 against 63 in the basement. Atlas is darker in the darkest tones (dirt and
-   rubble decals) and slightly less blue in the basement.
+1. **Basement darks and water.** Factory's colours now match Blender within 1–3% of linear
+   brightness at every level except the basement's darkest tones (its translucent water, about
+   25% darker than Blender's). Average luma on Factory's ground floor is 53.8 against Blender's
+   53.2.
 2. **Run-to-run differences.** 0.0012% of pixels differ between runs (see
    [findings](findings.md#determinism)).
 
