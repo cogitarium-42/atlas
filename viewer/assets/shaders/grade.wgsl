@@ -28,6 +28,8 @@ struct GradeParams {
     // vignette tuning (PRISM): aspect divisors + smoothstep edges + strength.
     // xy = (1.15, 0.95) axis divisors; z,w = smoothstep(0.55, 1.25).
     vig: vec4<f32>,
+    // w = 1 when the LUT is Blender's AgX Base (tile capture): index it through the log2 shaper
+    // `tools/blender/bake_agx_lut.py` baked it with, instead of the game LUT's sqrt shaper.
     // x = vignette strength (0.488). y = exposure-armed flag. z = PASS SCENE ALPHA (1 on a
     // transparent launch, else 0): grade is a colour transform with no opinion about coverage,
     // but its hardcoded 1.0 was the one line that made a transparent window opaque whenever grade
@@ -70,7 +72,11 @@ fn vs_fullscreen(@builtin(vertex_index) vid: u32) -> FsIn {
 // p -> texel CENTER (p*(N-1)+0.5)/N = p*(63/64)+0.5/64. Feeding raw p (as if p*N-0.5) skewed the
 // whole transfer curve by up to half a texel (shadows too dark, highlights clamped ~1 texel early).
 fn lut_sample(c: vec3<f32>) -> vec3<f32> {
-    let p = sqrt(clamp(c / 4.0, vec3<f32>(0.0), vec3<f32>(1.0)));
+    var p = sqrt(clamp(c / 4.0, vec3<f32>(0.0), vec3<f32>(1.0)));
+    if (grade.vig_strength.w > 0.5) {
+        // LOG2_MIN / LOG2_MAX of bake_agx_lut.py.
+        p = clamp((log2(max(c, vec3<f32>(1e-12))) + 12.47393) / (4.0 + 12.47393), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
     let uvw = p * (63.0 / 64.0) + (0.5 / 64.0);
     return textureSampleLevel(lut3d, lut_samp, uvw, 0.0).rgb;
 }

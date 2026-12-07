@@ -53,10 +53,45 @@ pub struct GradeLutCpu {
     pub exposure: f32,
     /// PRISM vignette strength (0 = off).
     pub vignette: f32,
+    /// Blender's AgX Base (`tools/blender/bake_agx_lut.py`) instead of the game grade: a tile
+    /// capture on Periscope's light rig, whose accepted tiles went through that view transform.
+    /// The LUT is then indexed through a log2 shaper and the exposure is 1.
+    pub agx: bool,
+}
+
+/// Bytes in a 64³ RGBA float16 LUT.
+const LUT_BYTES: usize = 64 * 64 * 64 * 8;
+
+/// The AgX Base LUT for a capture, or the process exits: a tile graded with the game LUT would
+/// look plausible and be compared against Blender's as if it were valid.
+fn load_agx_lut() -> GradeLutCpu {
+    let path = std::env::var("EFT_ORTHO_LUT")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| crate::paths::shared_dir().join("agx_base_srgb.bin"));
+    match std::fs::read(&path) {
+        Ok(texels) if texels.len() == LUT_BYTES => {
+            info!("grade: capture uses Blender's AgX Base from {}", path.display());
+            GradeLutCpu { texels, exposure: 1.0, vignette: 0.0, agx: true }
+        }
+        Ok(b) => {
+            error!("grade: {} is {} bytes, want {LUT_BYTES}", path.display(), b.len());
+            std::process::exit(2);
+        }
+        Err(e) => {
+            error!(
+                "grade: {}: {e}. Bake it with `blender --background --factory-startup --python                  tools/blender/bake_agx_lut.py -- <path>`",
+                path.display()
+            );
+            std::process::exit(2);
+        }
+    }
 }
 
 /// Resolve + load + repack the LUT. `None` when disabled (EFT_GRADE=0) or unresolvable.
 pub fn load_grade_lut(pack_root: Option<&std::path::Path>) -> Option<GradeLutCpu> {
+    if crate::ortho::capturing() && super::gpu_driven::capture_background().is_some() {
+        return Some(load_agx_lut());
+    }
     if std::env::var("EFT_GRADE").map(|v| v.trim() == "0").unwrap_or(false) {
         info!("grade: EFT_GRADE=0 — game grade LUT disabled (TonyMcMapface fallback)");
         return None;
@@ -123,7 +158,7 @@ pub fn load_grade_lut(pack_root: Option<&std::path::Path>) -> Option<GradeLutCpu
         "grade: game grade LUT active from {} (exposure {exposure}, vignette {vignette})",
         path.display()
     );
-    Some(GradeLutCpu { texels, exposure, vignette })
+    Some(GradeLutCpu { texels, exposure, vignette, agx: false })
 }
 
 /// GradeParams uniform — byte-identical to grade.wgsl's struct (48 bytes).
@@ -160,6 +195,8 @@ struct GradePipeline {
     #[allow(dead_code)]
     lut_tex: Texture,
     params: Buffer,
+    /// [`GradeLutCpu::agx`]: fixed exposure 1 and the log2 shaper.
+    agx: bool,
     /// Auto-exposure: the reduction's own layout/pipeline, plus the 16-byte state buffer that carries
     /// the smoothed log-luminance ACROSS frames. It lives on the GPU and is never read back — a
     /// readback would either stall the frame or make adaptation land a frame late.
@@ -229,7 +266,7 @@ fn init_grade_pipeline(
             aa: 0.0,      // ditto
             dt: 0.0,      // 0 => autoexposure snaps on the first frame instead of fading in
             vig: [1.15, 0.95, 0.55, 1.25], // PRISM defaults (see grade.wgsl header)
-            vig_strength: [lut.vignette, 0.0, pass_alpha_lane(), 0.0],
+            vig_strength: [lut.vignette, 0.0, pass_alpha_lane(), if lut.agx { 1.0 } else { 0.0 }],
         }),
         usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
     });
@@ -324,6 +361,7 @@ fn init_grade_pipeline(
         lut_view,
         lut_tex,
         params,
+        agx: lut.agx,
         ae_layout,
         ae_pipeline_id,
         ae_state,
@@ -479,7 +517,7 @@ fn update_grade_params(
         &gp.params,
         0,
         bytemuck::bytes_of(&GradeParamsGpu {
-            exposure: s.grade_exposure,
+            exposure: if gp.agx { 1.0 } else { s.grade_exposure },
             sharpen: s.sharpen,
             aa: if s.aa { s.aa_strength } else { 0.0 },
             dt: dt_secs,
@@ -488,7 +526,7 @@ fn update_grade_params(
                 if s.vignette { 0.488 } else { 0.0 },
                 if s.exposure_armed { 1.0 } else { 0.0 },
                 pass_alpha_lane(),
-                0.0,
+                if gp.agx { 1.0 } else { 0.0 },
             ],
         }),
     );

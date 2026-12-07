@@ -120,6 +120,13 @@ A job's `field` is what `render_cut_chunks.py::chunk_fields` hands Blender for o
   `albedo · L`.
 - **Specular.** The GGX lobe and the environment reflection are aimed by the SH volume's
   dominant light. The rig has none, so both are dropped while capturing.
+- **View transform.** The accepted tiles use AgX Base, display sRGB, no look, exposure 0.
+  `render_chunk.py` asks for the look "Medium High Contrast", but Blender 5.2 names it
+  "AgX - Medium High Contrast", and the script's `try/except TypeError` swallows the rejection.
+  A capture on the contract rig grades with that exact transform: `tools/blender/bake_agx_lut.py`
+  evaluates it through Blender's own OpenColorIO into `packs/shared/agx_base_srgb.bin` (override
+  with `EFT_ORTHO_LUT`), and the grade pass reads it through a log2 shaper at exposure 1. A
+  missing LUT stops the capture. `EFT_ORTHO_LIGHT=pack` keeps the game grade.
 - **Why `flat` ≈ `contract`.** Top-down, almost every visible surface faces up, so the sun's
   `N·L` barely varies and the rig is mostly an exposure knob. Tile contrast is albedo.
 
@@ -134,6 +141,7 @@ Each item is right for the viewer and wrong for a tile:
 | vignette | darkens each tile's own edges, so the chunk grid shows in a mosaic | off |
 | auto-exposure | neighbouring tiles disagree on the same ground | off |
 | distance LOD | drops instances under an orthographic camera | off |
+| game grade LUT, exposure 1.35 | not Blender's view transform | AgX Base LUT, exposure 1 |
 | egui side panel | drawn into the tile and lens-shifts the camera half its width | withheld, `EFT_CLEAN` |
 | window target | logical-pixel size rescales on scaled desktops; UI lands in the swapchain | offscreen image, 0.006/255 mean diff vs window |
 

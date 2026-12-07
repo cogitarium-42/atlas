@@ -15,6 +15,7 @@ Do not push to `upstream`.
 - the light rig;
 - scalar cuts (`minY`, `cutY`) and the per-pixel cut field;
 - puddle and water opacity;
+- Blender's AgX Base view transform;
 - transparent layers;
 - offscreen target;
 - batch mode.
@@ -23,8 +24,9 @@ Do not push to `upstream`.
 
 1. **Water overlays.** Moss and dirt overlays on water render dark and opaque; Blender draws
    them as translucent, textured surfaces.
-2. **The look.** Atlas's grade has not been reviewed against Blender's "Medium High Contrast"
-   view transform. Preset luma figures from before the sky and vignette were removed are void.
+2. **Remaining colour gap.** Average brightness on Factory is now 50 against Blender's 53 on the
+   ground floor and 55 against 63 in the basement. Atlas is darker in the darkest tones (dirt and
+   rubble decals) and slightly less blue in the basement.
 3. **Run-to-run differences.** 0.0012% of pixels differ between runs (see
    [findings](findings.md#determinism)).
 
