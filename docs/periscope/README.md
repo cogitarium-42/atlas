@@ -39,6 +39,11 @@ Do not push to `upstream`.
   cutout grating, now fixed (see ortho-capture *Cut field*). Supersampling cannot be done by
   rendering bigger: Customs at 4× (8608 px) lost the 8 GiB device. Shrinking on the GPU per
   sub-tile would be needed.
+- **Mud decals (decide in game).** Customs' `Ground_MudWashed_decal_d` projected decals have no
+  mask: the texture is opaque and vertex alpha only fades by surface angle, so Atlas paints each
+  box as a solid mud rectangle. Blender draws them almost black, likely from reading their
+  AG-packed normal map as RGB. Check the spots in game (e.g. world x 60.1, z 22.3); if the game
+  shows no rectangle, exclude the texture as Factory excludes `Ground_SoilMuddy_decal_d`.
 - **Dirty chunks only.** Periscope's pipeline should batch only the chunks whose inputs changed.
   That also keeps unchanged tiles byte-stable despite the run-to-run differences.
 - **Load one chunk only.** A one-job batch could load just that chunk's geometry, as a single

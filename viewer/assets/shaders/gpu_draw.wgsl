@@ -1632,6 +1632,10 @@ fn fragment(o: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     // pipeline. The extra ×color.a keeps feather tails soft where _AlphaStrength would re-saturate.
     //   coverage = clamp(color.a*_AlphaStrength - (_Cutoff - _AlphaHeight), 0, 1) * color.a
     let coverage = clamp(o.color.a * m.vp.x - (m.vp.y - m.vp.z), 0.0, 1.0) * o.color.a;
+    // Captures draw this first, so the highest road surface owns each pixel (see the queue).
+    if (cut_field[12] > 0.5 && coverage < 0.5) {
+        discard;
+    }
     return vec4<f32>(0.0, 0.0, 0.0, coverage);
 #else
 #ifdef DECAL_COLOR_PASS

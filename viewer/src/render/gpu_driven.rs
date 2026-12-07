@@ -8006,8 +8006,12 @@ fn queue_gpu_driven(
                 Vec::with_capacity(_buffers.blend_items as usize);
             for (mesh_idx, centers, pass_mask) in &_buffers.blend_meshes {
                 if pass_mask & BLEND_MESH_SOFTCUTOUT != 0 {
+                    // Mesh order paints a lower road over a higher one (Customs' gravel tracks sit
+                    // 1-2 cm above the slab and asphalt they cross). Captures lay the road depth
+                    // down first, so each road's colour pass only lands where it is the top surface.
+                    let depth_key = if crate::ortho::capturing() { -2.5e6 } else { -1.5e6 };
                     entries.push((-2.0e6 - (*mesh_idx as f32), *mesh_idx, DrawPass::DecalColor));
-                    entries.push((-1.5e6, *mesh_idx, DrawPass::DecalDepth));
+                    entries.push((depth_key, *mesh_idx, DrawPass::DecalDepth));
                 }
                 if pass_mask & (BLEND_MESH_OVERLAY | BLEND_MESH_TRANSPARENT) != 0 {
                     let d = centers

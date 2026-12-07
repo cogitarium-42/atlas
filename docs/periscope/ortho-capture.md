@@ -155,6 +155,7 @@ Each item is right for the viewer and wrong for a tile:
 | auto-exposure | neighbouring tiles disagree on the same ground | off |
 | distance LOD | drops instances under an orthographic camera | off |
 | gizmo overlays (zone outlines, routes) | drawn past the cut field into every layer | off |
+| road-decal order (SoftCutout) | composited by mesh index, so a lower road paints over a higher one: Customs' gravel tracks vanished under slab and asphalt | road depth first (coverage ≥ 0.5), then colour against it: the highest road wins |
 | game grade LUT, exposure 1.35 | not Blender's view transform | AgX Base LUT, exposure 1 |
 | egui side panel | drawn into the tile and lens-shifts the camera half its width | withheld, `EFT_CLEAN` |
 | window target | logical-pixel size rescales on scaled desktops; UI lands in the swapchain | offscreen image, 0.006/255 mean diff vs window |
