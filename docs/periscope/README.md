@@ -22,18 +22,16 @@ Do not push to `upstream`.
 
 **Missing before it can replace Blender:**
 
-1. **Moss over water.** In Factory's collector tunnel a moss cutout (`city_moss_atlas`) draws
-   above the water in Atlas; in Blender the water covers it, which tints the moss teal. Even with
-   opaque water the moss stays on top. Blender lifts water 6 mm; Atlas's water depth push comes
-   to about 9 cm under this camera, so the cause is not yet known. Translucent water there is
-   also about 25% darker than Blender's.
-2. **Remaining colour gap.** Average brightness on Factory is now 50 against Blender's 53 on the
+1. **Remaining colour gap.** Average brightness on Factory is now 50 against Blender's 53 on the
    ground floor and 55 against 63 in the basement. Atlas is darker in the darkest tones (dirt and
    rubble decals) and slightly less blue in the basement.
-3. **Run-to-run differences.** 0.0012% of pixels differ between runs (see
+2. **Run-to-run differences.** 0.0012% of pixels differ between runs (see
    [findings](findings.md#determinism)).
 
 **Later:**
+- **Moss over water (polish, maybe never).** In Factory's collector tunnel the `city_moss_atlas`
+  cutout draws above the water in Atlas and below it in Blender. The game is believed to draw it
+  on top, so Blender may be the one that is wrong.
 - **Anti-aliasing.** Deferred by choice; do it only for a real reason. Blender averages 16
   samples per pixel and Atlas takes one, so at full zoom grating, fences, cables and diagonal
   edges look grainy and stair-stepped, and upper floors lose 10–13% coverage. A test render at
