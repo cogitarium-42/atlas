@@ -2299,6 +2299,11 @@ fn compute_cpu_blob(pack: &Pack, lod: i32, show_disabled: bool) -> Option<CpuDat
         let mut flags = 0u32;
         if mat.role == "cutout" || mat.alpha_mode == "MASK" {
             flags |= MAT_FLAG_CUTOUT;
+            // Captures alpha-test the top mip as Blender tests the source texture; a halved one
+            // loses thin wires under a high cutoff.
+            if crate::ortho::capturing() && albedo_index != NO_ALBEDO {
+                no_downscale.insert(albedo_index);
+            }
         }
         // NOTE: water is EXCLUDED here (its alphaMode is BLEND in the pack) — the water block
         // below decides blend vs opaque by whether it's a textured puddle or deep water.

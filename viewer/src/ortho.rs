@@ -302,11 +302,14 @@ fn field_size(path: &Path) -> Result<(usize, usize), String> {
 
 /// The GPU buffer's contents for one job: the header, then the field's planes. The opacities
 /// are stored as `1 - opacity`, so the zeroed buffer of an ordinary launch changes nothing.
-fn field_buffer(b: &CaptureBatch, frame: &OrthoCapture, path: Option<&Path>) -> Result<Vec<f32>, String> {
+/// Slot 12 is the tile kind for the cutout test: 1 opaque, 2 transparent.
+fn field_buffer(b: &CaptureBatch, job: &CaptureJob) -> Result<Vec<f32>, String> {
+    let frame = &job.frame;
     let mut data = vec![0.0f32; CUT_FIELD_HEADER];
     data[10] = 1.0 - b.puddle_opacity;
     data[11] = 1.0 - b.water_opacity;
-    let Some(path) = path else { return Ok(data) };
+    data[12] = if job.transparent { 2.0 } else { 1.0 };
+    let Some(path) = job.field.as_deref() else { return Ok(data) };
     let (w, h) = field_size(path)?;
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     data[..10].copy_from_slice(&[
@@ -598,7 +601,7 @@ fn drive_batch(
                 let Ok((mut tf, mut proj)) = cam.single_mut() else { return };
                 let frame = b.jobs[st.job].frame;
                 // A tile that silently lost its field would render uncut and look plausible.
-                match field_buffer(b, &frame, b.jobs[st.job].field.as_deref()) {
+                match field_buffer(b, &b.jobs[st.job]) {
                     Ok(data) => *field = CutField { data: Arc::new(data), gen: field.gen + 1 },
                     Err(e) => {
                         error!("ortho batch: job {} field: {e}", st.job);

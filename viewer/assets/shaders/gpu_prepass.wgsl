@@ -111,6 +111,25 @@ fn cut_field_hidden(world_pos: vec3<f32>) -> bool {
     return world_pos.y > cut || world_pos.y < floor_y || coverage < 0.5;
 }
 
+// Fraction of a 4x4 grid over the pixel's UV footprint whose full-resolution alpha passes the
+// cutoff. Blender tests the unfiltered texture at every sample, so a fine grating keeps its
+// coverage there instead of averaging below the cutoff in the mips.
+fn capture_cutout_coverage(idx: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, tint_a: f32, cutoff: f32) -> f32 {
+    var n = 0.0;
+    for (var i = 0u; i < 16u; i++) {
+        let s = (vec2<f32>(f32(i % 4u), f32(i / 4u)) + 0.5) * 0.25 - 0.5;
+        let a = textureSampleLevel(albedo_tex[idx], albedo_samp, uv + dx * s.x + dy * s.y, 0.0).a * tint_a;
+        n += select(0.0, 1.0, a > cutoff);
+    }
+    return n / 16.0;
+}
+
+// Opaque capture tiles keep a cutout pixel when most of it is covered; transparent ones keep any
+// coverage and store it as alpha, as Blender's film does.
+fn capture_cutout_kept(coverage: f32) -> bool {
+    return coverage >= select(0.5, 1.0 / 32.0, cut_field[12] > 1.5);
+}
+
 const MAT_ALBEDO_NONE: u32 = 0xFFFFFFFFu;
 const MAT_FLAG_CUTOUT: u32 = 1u;
 const MAT_FLAG_BLEND: u32 = 2u;
@@ -205,7 +224,11 @@ fn fragment(o: PrepassVOut, @builtin(front_facing) front: bool) -> PrepassOut {
         // CLAMP the bindless descriptor index — an OOB binding_array index faults AMD outright.
         let idx = min(m.albedo_index, n_tex - 1u);
         let a = textureSampleGrad(albedo_tex[idx], albedo_samp, o.uv, duv_dx, duv_dy).a * m.tint.a;
-        if (a < m.alpha_cutoff) {
+        if (cut_field[12] > 0.5) {
+            if (!capture_cutout_kept(capture_cutout_coverage(idx, o.uv, duv_dx, duv_dy, m.tint.a, m.alpha_cutoff))) {
+                discard;
+            }
+        } else if (a < m.alpha_cutoff) {
             discard;
         }
     }

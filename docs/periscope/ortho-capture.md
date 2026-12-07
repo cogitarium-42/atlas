@@ -91,11 +91,18 @@ A job's `field` is what `render_cut_chunks.py::chunk_fields` hands Blender for o
   the edge. A fragment is discarded above the cut, below the floor or under 0.5 coverage, which
   is the node group `blender/render_cut_field.py` adds to every material.
 - **Upload.** The batch reads the file when the job arms and uploads it to group(2)
-  binding(6). A field that fails to read stops the batch.
-- **Checked against Factory's accepted tiles.** Shown-pixel IoU is 0.99 on Ground and Basement
-  and 0.87–0.91 on the upper floors. The upper-floor gap is anti-aliasing: Blender averages 16
-  samples per pixel, so sub-pixel grating is partly covered. Rendered at 4× and box-filtered,
-  Second Floor reaches 0.94.
+  binding(6). A field that fails to read stops the batch. Header slot 12 tells the shaders the
+  tile kind (1 opaque, 2 transparent) for the cutout test.
+- **Cutouts.** Blender alpha-tests the unfiltered texture at each of its 16 samples, so a fine
+  grating keeps its coverage (Customs' `Floor_metal_grate_rust` passes 75% of its texels at
+  cutoff 0.8). A mip averages that below the cutoff, which emptied whole grating roofs. A
+  capture tests the top mip at a 4×4 grid over the pixel: opaque tiles keep a pixel at half
+  coverage, transparent tiles keep any and store the fraction as alpha. Cutout textures load at
+  full resolution in a capture, whatever the viewer's texture quality.
+- **Checked against the accepted tiles.** Shown-pixel IoU, Factory: Ground and Basement 0.997,
+  Second 0.957, Third 0.970. Customs: Ground 0.996, Underground 0.999, Second 0.980, Third 0.921,
+  Fourth 0.939. What remains is mostly edge anti-aliasing, a few hundred thousand pixels
+  concentrated in the dorms' grating.
 
 ## Culling
 
@@ -147,6 +154,7 @@ Each item is right for the viewer and wrong for a tile:
 | vignette | darkens each tile's own edges, so the chunk grid shows in a mosaic | off |
 | auto-exposure | neighbouring tiles disagree on the same ground | off |
 | distance LOD | drops instances under an orthographic camera | off |
+| gizmo overlays (zone outlines, routes) | drawn past the cut field into every layer | off |
 | game grade LUT, exposure 1.35 | not Blender's view transform | AgX Base LUT, exposure 1 |
 | egui side panel | drawn into the tile and lens-shifts the camera half its width | withheld, `EFT_CLEAN` |
 | window target | logical-pixel size rescales on scaled desktops; UI lands in the swapchain | offscreen image, 0.006/255 mean diff vs window |
