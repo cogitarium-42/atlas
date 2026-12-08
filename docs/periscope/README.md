@@ -8,6 +8,16 @@ Do not push to `upstream`.
 - [ortho-capture.md](ortho-capture.md): how to run it, the contract it reproduces, traps.
 - [findings.md](findings.md): why it exists, what was measured and ruled out.
 
+## Coverage probe
+
+`atlas bake-coverage <pack> --surfaces <npz> --output <coverage.npz>` replaces Periscope's
+Blender coverage probe: one ray straight up from 1.8 m above every retained nav surface, against
+the scene Periscope's importer builds (`viewer/src/render_bvh.rs`: LOD-0 render geometry, no
+textures, so cutout foliage and glass are solid, placed the way Blender's object matrices place
+it). Factory, 2026-12-08: every covered flag and clearance within 0.12 mm of Blender's, in 4.5 s
+against 107 s. Customs: 3 of 872,467 flags and 4 clearances differ where a ray grazes a
+triangle edge, and clearances elsewhere differ by float noise of about 1e-5 m.
+
 ## Status, 2026-12-07
 
 **Done:**
