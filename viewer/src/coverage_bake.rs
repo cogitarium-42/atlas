@@ -3,8 +3,8 @@
 //! `atlas bake-coverage <pack_dir> --surfaces <surfaces.npz> --output <coverage.npz>
 //!  [--minimum-clearance 1.8]`
 //!
-//! Replaces Periscope's Blender coverage probe (`tool/raster_maps/blender/probe_coverage.py`)
-//! over the same scene ([`RenderBvh::blender_lod0`]). From `minimum-clearance` above every
+//! Replaces Periscope's Blender coverage probe, over LOD-0 render geometry
+//! ([`RenderBvh::lod0`]). From `minimum-clearance` above every
 //! surface it casts one ray straight up, ending 1 m above the manifest's bounds; a surface is
 //! covered when the ray hits, and its clearance is the hit height above the surface.
 //!
@@ -100,7 +100,7 @@ fn bake(pack_dir: &Path, surfaces: &Path, output: &Path, clearance: f32) -> Resu
     let max_y = pack.manifest.bounds[4];
     let t_load = t0.elapsed().as_secs_f32();
     let t_bvh = Instant::now();
-    let scene = RenderBvh::blender_lod0(&pack);
+    let scene = RenderBvh::lod0(&pack);
     drop(pack);
     let bvh_seconds = t_bvh.elapsed().as_secs_f32();
 

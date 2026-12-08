@@ -12,11 +12,11 @@ Do not push to `upstream`.
 
 `atlas bake-coverage <pack> --surfaces <npz> --output <coverage.npz>` replaces Periscope's
 Blender coverage probe: one ray straight up from 1.8 m above every retained nav surface, against
-the scene Periscope's importer builds (`viewer/src/render_bvh.rs`: LOD-0 render geometry, no
-textures, so cutout foliage and glass are solid, placed the way Blender's object matrices place
-it). Factory, 2026-12-08: every covered flag and clearance within 0.12 mm of Blender's, in 4.5 s
-against 107 s. Customs: 3 of 872,467 flags and 4 clearances differ where a ray grazes a
-triangle edge, and clearances elsewhere differ by float noise of about 1e-5 m.
+LOD-0 render geometry with no textures, so cutout foliage and glass are solid
+(`viewer/src/render_bvh.rs`). Instances are placed by their exact affine, as `ortho.rs` places
+them; Blender's importer dropped their shear and lifted decals and water 6 mm. Customs takes 20 s
+against Blender's 10.7 min. Parity and the remaining open questions are in Periscope's
+`docs/raster-pipeline-performance.md`, item 1.
 
 ## Status, 2026-12-07
 
