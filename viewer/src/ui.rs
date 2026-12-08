@@ -83,7 +83,8 @@ impl Default for LayerToggles {
             .unwrap_or_default();
         let has = |k: &str| on.contains(k);
         Self {
-            loot: !has("noloot"),
+            // A capture is map geometry only: no marker boxes, no container glow.
+            loot: !has("noloot") && !crate::ortho::capturing(),
             cluster_dense: !has("nocluster"),
             loot_classes: LOOT_CLASSES.iter().map(|c| (c.to_string(), true)).collect(),
             min_value: 0,

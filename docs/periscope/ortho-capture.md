@@ -86,8 +86,10 @@ input is refused rather than approximated: a wrong frame would be compared as if
   For a few tiles of one place, such as Periscope's cut preview, a pack loads in seconds
   however large the map: a 40 m preview of every layer took Factory 2.3 s, Customs 2.5 s and
   Woods 1.8 s, against 2.8, 6.8–10.9 and 12.2 s whole-map. Woods' tiles came out identical to
-  whole-map ones. On Factory and Customs the differences matched run-to-run noise, apart from one
-  loot-glow highlight the whole-map batch drew (see the README).
+  whole-map ones. On Factory and Customs the differences matched run-to-run noise.
+- **No loot overlay.** A capture starts with the loot layer off (`ui.rs` `LayerToggles`). The
+  overlay tints each container's model orange; a whole-map batch matched all 553 of Customs'
+  and drew one in a dorm preview (33 pixels) that Blender does not.
 - **Selection cuts whole instances.** `minY`/`cutY` cut whole instances and the camera's clip
   planes. A `field` cuts per pixel.
 
