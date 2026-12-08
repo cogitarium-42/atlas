@@ -160,6 +160,9 @@ pub struct CaptureBatch {
     /// opacity, so shallow water shows the floor under it.
     pub puddle_opacity: f32,
     pub water_opacity: f32,
+    /// Load only the instances under the jobs' squares, as a single tile does, instead of the
+    /// whole map. For a few tiles of one place, such as a preview of every layer of a square.
+    pub region: bool,
 }
 
 /// Parsed once: the batch file is read from disk, and these accessors are called from several
@@ -202,6 +205,14 @@ fn parse_batch() -> Option<CaptureBatch> {
     else {
         error!("EFT_ORTHO_BATCH='{path}': \"puddleOpacity\"/\"waterOpacity\" must be in 0..=1");
         return None;
+    };
+    let region = match root.get("region") {
+        None => false,
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(_) => {
+            error!("EFT_ORTHO_BATCH='{path}': \"region\" must be true or false");
+            return None;
+        }
     };
     let Some(raw_jobs) = root.get("jobs").and_then(|v| v.as_array()) else {
         error!("EFT_ORTHO_BATCH='{path}': want \"jobs\": an array of tiles");
@@ -286,7 +297,7 @@ fn parse_batch() -> Option<CaptureBatch> {
         return None;
     }
     info!("ortho batch: {} tile(s) at {pixels}px from '{path}'", jobs.len());
-    Some(CaptureBatch { jobs, pixels, field_floats, puddle_opacity, water_opacity })
+    Some(CaptureBatch { jobs, pixels, field_floats, puddle_opacity, water_opacity, region })
 }
 
 /// Floats before the texels in the cut-field GPU buffer: `[enabled, width, height, span,
@@ -434,10 +445,15 @@ pub enum CaptureSelection {
     Chunk(OrthoCapture),
     /// A batch: every tile draws from one resident blob, so only the chunk-independent steps run.
     WholeMap,
+    /// A batch with `"region": true`: the box test against the union of its jobs' squares.
+    Region(Vec<OrthoCapture>),
 }
 
 pub fn capture_selection() -> CaptureSelection {
-    if batch().is_some() {
+    if let Some(b) = batch() {
+        if b.region {
+            return CaptureSelection::Region(b.jobs.iter().map(|j| j.frame).collect());
+        }
         return CaptureSelection::WholeMap;
     }
     match ortho_capture() {

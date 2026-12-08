@@ -46,6 +46,9 @@ input is refused rather than approximated: a wrong frame would be compared as if
 - `puddleOpacity` and `waterOpacity` (top level, default 1) are `render.puddleOpacity` and
   `render.waterOpacity`. Untextured water joins the blend pass as the importer's `deep` colour at
   that opacity.
+- `region` (top level, default false) loads only what the jobs' squares can show, as a single
+  tile does: the instances the box test keeps, against the squares joined, their materials'
+  textures and the grass clumps that reach the box. See *Selection*.
 - One malformed job refuses the whole file, so no tile is silently skipped.
 - Compositing stays in Periscope.
 - A batch forces `EFT_UNCAPPED`. A hidden window is never focused, so the unfocused redraw clock
@@ -78,6 +81,13 @@ input is refused rather than approximated: a wrong frame would be compared as if
   - its Y range strictly contains the clip range (0.1 m relaxation against `_camera`'s 0.05 m).
 
   Measured: 7 of 5.1M pixels differ, by at most 3 levels.
+- **Region batch.** `"region": true` applies the box test to the jobs' squares joined, and then
+  loads only the kept instances' textures and the grass whose bounding sphere reaches the box.
+  For a few tiles of one place, such as Periscope's cut preview, a pack loads in seconds
+  however large the map: a 40 m preview of every layer took Factory 2.3 s, Customs 2.5 s and
+  Woods 1.8 s, against 2.8, 6.8–10.9 and 12.2 s whole-map. Woods' tiles came out identical to
+  whole-map ones. On Factory and Customs the differences matched run-to-run noise, apart from one
+  loot-glow highlight the whole-map batch drew (see the README).
 - **Selection cuts whole instances.** `minY`/`cutY` cut whole instances and the camera's clip
   planes. A `field` cuts per pixel.
 

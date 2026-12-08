@@ -39,7 +39,9 @@ only the instances whose world AABB contains a point, so it costs the pack load:
 - transparent layers;
 - offscreen target;
 - batch mode;
-- per-tile heights from the depth buffer.
+- per-tile heights from the depth buffer;
+- region batches: a few tiles of one place load only what they show (ortho-capture
+  *Selection*).
 
 **Missing before it can replace Blender:**
 
@@ -70,8 +72,9 @@ only the instances whose world AABB contains a point, so it costs the pack load:
   shows no rectangle, exclude the texture as Factory excludes `Ground_SoilMuddy_decal_d`.
 - **Dirty chunks only.** Periscope's pipeline should batch only the chunks whose inputs changed.
   That also keeps unchanged tiles byte-stable despite the run-to-run differences.
-- **Load one chunk only.** A one-job batch could load just that chunk's geometry, as a single
-  tile does, cutting a Customs preview from about 7 s to a few seconds.
+- **Loot glow in tiles (fix).** The loot overlay's model highlight is not disabled in a capture.
+  A whole-map batch matched all 553 of Customs' containers to models and drew one of them orange
+  in a dorm preview, where Blender draws none; a region batch matched only 42.
 
 ## Results
 
