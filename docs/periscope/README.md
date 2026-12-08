@@ -18,6 +18,15 @@ them; Blender's importer dropped their shear and lifted decals and water 6 mm. C
 against Blender's 10.7 min. Parity and the remaining open questions are in Periscope's
 `docs/raster-pipeline-performance.md`, item 1.
 
+## Geometry probe
+
+`atlas probe-geometry <pack> --points <json> --output <json> [--exclude <prefix>]...` replaces
+Periscope's Blender `probe_geometry.py`: every render surface along vertical lines through a few
+game-space points, with object, root, material and height (`viewer/src/probe_geometry.rs`). It
+builds the coverage scene and adds the tile renderer's texture exclusion and dedupe, but places
+only the instances whose world AABB contains a point, so it costs the pack load: 0.1 s on Factory,
+0.3 s on Customs, 1.4 s on Woods.
+
 ## Status, 2026-12-07
 
 **Done:**

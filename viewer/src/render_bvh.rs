@@ -45,12 +45,12 @@ pub(crate) fn lod0_instances(pack: &Pack) -> Vec<usize> {
 
 /// One mesh as the importer builds it: mesh-space positions and its non-degenerate faces with
 /// their material ids.
-struct ImportedMesh {
+pub(crate) struct ImportedMesh {
     positions: Vec<Vec3>,
     faces: Vec<([u32; 3], u32)>,
 }
 
-fn import_mesh(pack: &Pack, mid: usize) -> Option<ImportedMesh> {
+pub(crate) fn import_mesh(pack: &Pack, mid: usize) -> Option<ImportedMesh> {
     let mesh = &pack.manifest.meshes[mid];
     if mesh.vtx_count == 0 || mesh.idx_count < 3 {
         return None;
@@ -110,23 +110,27 @@ pub(crate) fn render_tris(pack: &Pack, instances: &[usize]) -> Vec<Tri> {
             continue;
         };
         for &i in members {
-            let inst = &pack.instances[i];
-            let world = place(&mesh, inst);
-            for &(t, mat) in &mesh.faces {
-                let (a, b, c) = (world[t[0] as usize], world[t[1] as usize], world[t[2] as usize]);
-                let n = (b - a).cross(c - a);
-                if n.y.abs() < MIN_XZ_AREA2 {
-                    continue;
-                }
-                let mut ny = n.y / n.length();
-                if inst.is_mirror() {
-                    ny = -ny;
-                }
-                tris.push(Tri { a, b, c, ny, door: false, mat });
-            }
+            instance_tris(&mesh, &pack.instances[i], |t| tris.push(t));
         }
     }
     tris
+}
+
+/// Hands each world-space triangle of one instance of `mesh` to `emit`, in face order.
+pub(crate) fn instance_tris(mesh: &ImportedMesh, inst: &GpuInstance, mut emit: impl FnMut(Tri)) {
+    let world = place(mesh, inst);
+    for &(t, mat) in &mesh.faces {
+        let (a, b, c) = (world[t[0] as usize], world[t[1] as usize], world[t[2] as usize]);
+        let n = (b - a).cross(c - a);
+        if n.y.abs() < MIN_XZ_AREA2 {
+            continue;
+        }
+        let mut ny = n.y / n.length();
+        if inst.is_mirror() {
+            ny = -ny;
+        }
+        emit(Tri { a, b, c, ny, door: false, mat });
+    }
 }
 
 /// LOD-0 render geometry, no textures.
@@ -182,7 +186,7 @@ impl RenderBvh {
 
 /// Y where the vertical line through (x, z) crosses `t`, edges included, or None.
 #[inline]
-fn vertical_crossing(t: &Tri, x: f32, z: f32) -> Option<f32> {
+pub(crate) fn vertical_crossing(t: &Tri, x: f32, z: f32) -> Option<f32> {
     let v0x = t.b.x - t.a.x;
     let v0z = t.b.z - t.a.z;
     let v1x = t.c.x - t.a.x;
