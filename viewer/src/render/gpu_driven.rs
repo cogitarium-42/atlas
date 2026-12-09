@@ -1908,6 +1908,28 @@ fn softcutout_params(vp: &Option<crate::eftpack::VertPaint>) -> Option<[f32; 4]>
     ])
 }
 
+/// The selection box of capture squares, joined: each square's XZ extent with its cut faces relaxed
+/// by 0.1 m, or the pack's vertical bounds where it has none.
+fn capture_clip(pack: &Pack, caps: &[crate::OrthoCapture]) -> (Vec3, Vec3) {
+    let b = &pack.manifest.bounds;
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    for cap in caps {
+        let (center, right, down) = cap.pack_frame();
+        let half = 0.5 * cap.span;
+        for sx in [-1.0f32, 1.0] {
+            for sy in [-1.0f32, 1.0] {
+                let p = center + sx * right * half + sy * down * half;
+                lo = lo.min(Vec3::new(p.x, f32::INFINITY, p.y));
+                hi = hi.max(Vec3::new(p.x, f32::NEG_INFINITY, p.y));
+            }
+        }
+        lo.y = lo.y.min(cap.min_y.map_or(b[1], |y| y - 0.1));
+        hi.y = hi.y.max(cap.cut_y.map_or(b[4], |y| y + 0.1));
+    }
+    (lo, hi)
+}
+
 /// Pure CPU staging build (NO ECS/Bevy access) so it can run on the `AsyncComputeTaskPool` off
 /// the main thread (Step 3). Parses the pack + selected LOD into the GPU-ready `CpuData` blob.
 /// Returns `None` when there is nothing to draw (empty pack, or a failed bounding-sphere pass);
@@ -1923,16 +1945,13 @@ fn softcutout_params(vp: &Option<crate::eftpack::VertPaint>) -> Option<[f32; 4]>
 /// AABB overlapping that box. An instance straddling the cut is kept WHOLE -- the cut selects
 /// objects, it never slices geometry, which is why no fragment discard is needed here.
 ///
-/// `chunk` is the square to clip to, or `None` to apply only the two CHUNK-INDEPENDENT steps (the
-/// texture exclusion and the dedupe) and keep the whole map. A batch takes that form: the box test
-/// is pixel-redundant with the capture camera -- its XZ extent IS the ortho frustum's square and
-/// its Y range strictly contains the camera's clip range -- so one resident blob serves every tile
-/// and a tile costs a frame instead of a pack load. See `crate::ortho::CaptureSelection`.
-fn capture_select(
-    pack: &Pack,
-    by_mesh: Vec<Vec<u32>>,
-    chunk: Option<&crate::OrthoCapture>,
-) -> Vec<Vec<u32>> {
+/// `clip` is the box from [`capture_clip`], or `None` to apply only the two CHUNK-INDEPENDENT
+/// steps (the texture exclusion and the dedupe) and keep the whole map. A batch takes that form
+/// unless it asks for `region`: the box test is pixel-redundant with the capture camera -- its XZ
+/// extent IS the ortho frustum's square and its Y range strictly contains the camera's clip range
+/// -- so one resident blob serves every tile and a tile costs a frame instead of a pack load. See
+/// `crate::ortho::CaptureSelection`.
+fn capture_select(pack: &Pack, by_mesh: Vec<Vec<u32>>, clip: Option<(Vec3, Vec3)>) -> Vec<Vec<u32>> {
     let aabbs = match pack.mesh_local_aabbs() {
         Ok(v) => v,
         Err(e) => {
@@ -1942,25 +1961,6 @@ fn capture_select(
             return vec![Vec::new(); by_mesh.len()];
         }
     };
-    let clip = chunk.map(|cap| {
-        let (center, right, down) = cap.pack_frame();
-        let half = 0.5 * cap.span;
-        let mut lo2 = Vec2::splat(f32::INFINITY);
-        let mut hi2 = Vec2::splat(f32::NEG_INFINITY);
-        for sx in [-1.0f32, 1.0] {
-            for sy in [-1.0f32, 1.0] {
-                let p = center + sx * right * half + sy * down * half;
-                lo2 = lo2.min(p);
-                hi2 = hi2.max(p);
-            }
-        }
-        let b = &pack.manifest.bounds;
-        (
-            Vec3::new(lo2.x, cap.min_y.map_or(b[1], |y| y - 0.1), lo2.y),
-            Vec3::new(hi2.x, cap.cut_y.map_or(b[4], |y| y + 0.1), hi2.y),
-        )
-    });
-
     // `render.excludeTextures`: drop every instance with a submesh whose albedo FILE NAME starts
     // with one of these prefixes (the periscope definition's own semantics -- basename, not path).
     let excl: Vec<String> = std::env::var("EFT_ORTHO_EXCLUDE")
@@ -2081,10 +2081,16 @@ fn compute_cpu_blob(pack: &Pack, lod: i32, show_disabled: bool) -> Option<CpuDat
     // of its cut -- an AABB test against the chunk's clip bounds, an albedo-prefix exclusion, then a
     // dedupe of identical placements -- and all three are instance-level, so they belong here and
     // not in the cull shader. The realtime path sets no EFT_ORTHO and is untouched.
-    let by_mesh = match crate::ortho::capture_selection() {
+    let selection = crate::ortho::capture_selection();
+    let clip = match &selection {
+        crate::ortho::CaptureSelection::Chunk(cap) => Some(capture_clip(pack, std::slice::from_ref(cap))),
+        crate::ortho::CaptureSelection::Region(caps) => Some(capture_clip(pack, caps)),
+        _ => None,
+    };
+    let clipped = clip.is_some();
+    let by_mesh = match selection {
         crate::ortho::CaptureSelection::Off => by_mesh,
-        crate::ortho::CaptureSelection::Chunk(cap) => capture_select(pack, by_mesh, Some(&cap)),
-        crate::ortho::CaptureSelection::WholeMap => capture_select(pack, by_mesh, None),
+        _ => capture_select(pack, by_mesh, clip),
     };
     let t_bymesh = build_t0.elapsed(); // phase: instance-by-mesh grouping
     // Per-instance LOD encode (multi-LOD only): (ids.z extra bits, ids.w f16 window). `ids.z` bit8 =
@@ -2263,10 +2269,31 @@ fn compute_cpu_blob(pack: &Pack, lod: i32, show_disabled: bool) -> Option<CpuDat
         }
     }
 
+    // A capture clipped to a region draws only the instances it kept, so only their materials load
+    // textures; the rest stay untextured placeholders that keep the table indexed by material id.
+    let used_materials: Option<Vec<bool>> = clipped.then(|| {
+        let mut used = vec![false; pack.materials.len()];
+        for (mi, ids) in by_mesh.iter().enumerate() {
+            if ids.is_empty() {
+                continue;
+            }
+            for sm in pack.manifest.meshes.get(mi).map_or(&[][..], |m| &m.submeshes[..]) {
+                if let Some(u) = used.get_mut(sm.material_id as usize) {
+                    *u = true;
+                }
+            }
+        }
+        used
+    });
+
     // Per-albedo memo for the glass alpha-semantics probe below: glass shares atlas textures
     // heavily (streets: 489 glass materials over a handful of atlases), so each PNG is probed once.
     let mut glass_mask_memo: std::collections::HashMap<String, bool> = Default::default();
     for mat in &pack.materials {
+        if used_materials.as_ref().is_some_and(|u| !u[materials_gpu.len()]) {
+            materials_gpu.push(GpuMaterial { albedo_index: NO_ALBEDO, normal_index: NO_NORMAL, ..Default::default() });
+            continue;
+        }
         let albedo_index = match mat.albedo.as_deref() {
             Some(p) if !p.is_empty() => *path_to_index.entry(p.to_string()).or_insert_with(|| {
                 let idx = albedo_paths.len() as u32;
@@ -3603,6 +3630,13 @@ fn compute_cpu_blob(pack: &Pack, lod: i32, show_disabled: bool) -> Option<CpuDat
             } else {
                 0
             };
+            // A clipped capture keeps only the clumps whose bounding sphere reaches its box.
+            if let Some((lo, hi)) = clip {
+                let (x, z, r) = (f(0), f(8), 1.3 * f(16));
+                if x + r < lo.x || x - r > hi.x || z + r < lo.z || z - r > hi.z {
+                    continue;
+                }
+            }
             match kind_bins.get_mut(kind) {
                 Some(b) if kind_mesh.get(kind).copied().flatten().is_some() => {
                     b.push([f(0), f(4), f(8), f(12), f(16)])

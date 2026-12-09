@@ -8,6 +8,25 @@ Do not push to `upstream`.
 - [ortho-capture.md](ortho-capture.md): how to run it, the contract it reproduces, traps.
 - [findings.md](findings.md): why it exists, what was measured and ruled out.
 
+## Coverage probe
+
+`atlas bake-coverage <pack> --surfaces <npz> --output <coverage.npz>` replaces Periscope's
+Blender coverage probe: one ray straight up from 1.8 m above every retained nav surface, against
+LOD-0 render geometry with no textures, so cutout foliage and glass are solid
+(`viewer/src/render_bvh.rs`). Instances are placed by their exact affine, as `ortho.rs` places
+them; Blender's importer dropped their shear and lifted decals and water 6 mm. Customs takes 20 s
+against Blender's 10.7 min. Parity and the remaining open questions are in Periscope's
+`docs/raster-pipeline-performance.md`, item 1.
+
+## Geometry probe
+
+`atlas probe-geometry <pack> --points <json> --output <json> [--exclude <prefix>]...` replaces
+Periscope's Blender `probe_geometry.py`: every render surface along vertical lines through a few
+game-space points, with object, root, material and height (`viewer/src/probe_geometry.rs`). It
+builds the coverage scene and adds the tile renderer's texture exclusion and dedupe, but places
+only the instances whose world AABB contains a point, so it costs the pack load: 0.1 s on Factory,
+0.3 s on Customs, 1.4 s on Woods.
+
 ## Status, 2026-12-07
 
 **Done:**
@@ -19,7 +38,11 @@ Do not push to `upstream`.
 - Blender's AgX Base view transform and its sun specular;
 - transparent layers;
 - offscreen target;
-- batch mode.
+- batch mode;
+- per-tile heights from the depth buffer;
+- region batches: a few tiles of one place load only what they show (ortho-capture
+  *Selection*);
+- no loot overlay: a capture starts with it off, so container glow and marker boxes stay out.
 
 **Missing before it can replace Blender:**
 
@@ -30,6 +53,10 @@ Do not push to `upstream`.
    [findings](findings.md#determinism)).
 
 **Later:**
+- **Heights cost (measure first).** A capture with `heights` waits for the depth readback of
+  each tile. Customs took 55 s with heights against 43–45 s recorded before, from runs that
+  may not compare. Time one batch with and without `heights` paths; if the wait is the cost,
+  map the readback a frame later instead of blocking.
 - **Moss over water (polish, maybe never).** In Factory's collector tunnel the `city_moss_atlas`
   cutout draws above the water in Atlas and below it in Blender. The game is believed to draw it
   on top, so Blender may be the one that is wrong.
@@ -46,8 +73,6 @@ Do not push to `upstream`.
   shows no rectangle, exclude the texture as Factory excludes `Ground_SoilMuddy_decal_d`.
 - **Dirty chunks only.** Periscope's pipeline should batch only the chunks whose inputs changed.
   That also keeps unchanged tiles byte-stable despite the run-to-run differences.
-- **Load one chunk only.** A one-job batch could load just that chunk's geometry, as a single
-  tile does, cutting a Customs preview from about 7 s to a few seconds.
 
 ## Results
 

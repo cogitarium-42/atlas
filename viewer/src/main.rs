@@ -12,6 +12,7 @@
 mod agent_link;
 mod assets;
 mod character;
+mod coverage_bake;
 mod drone;
 mod esp_labels;
 mod eftpack;
@@ -20,6 +21,7 @@ mod gpu_lease;
 mod insights;
 mod import_packs;
 mod ortho;
+mod ortho_heights;
 mod overlay;
 mod i18n;
 mod inspect;
@@ -33,6 +35,7 @@ mod menu;
 mod menu_fx;
 mod nav;
 mod nav_bake;
+mod npz;
 mod sh_bake;
 mod sh_bake_gpu;
 mod terrain_bake;
@@ -40,10 +43,12 @@ mod navigate_panel;
 mod pathfind;
 mod paths;
 mod pick;
+mod probe_geometry;
 mod planner;
 mod poi;
 mod progress;
 mod render;
+mod render_bvh;
 mod tasks_panel;
 mod ui;
 mod ui_theme;
@@ -865,6 +870,17 @@ fn main() {
         if argv.get(1).map(String::as_str) == Some("check-nav") {
             std::process::exit(nav_bake::run_check_cli(&argv[2..]));
         }
+        // Headless coverage probe for Periscope's raster maps — `atlas bake-coverage <pack_dir>
+        // --surfaces <npz> --output <npz>`: one upward ray per surface against LOD-0 render
+        // geometry, the scene Periscope's Blender probe loaded (coverage_bake.rs).
+        if argv.get(1).map(String::as_str) == Some("bake-coverage") {
+            std::process::exit(coverage_bake::run_cli(&argv[2..]));
+        }
+        // Every render surface along vertical lines through a few points, for Periscope's probe
+        // (probe_geometry.rs).
+        if argv.get(1).map(String::as_str) == Some("probe-geometry") {
+            std::process::exit(probe_geometry::run_cli(&argv[2..]));
+        }
     }
     // --version/--help fast path BEFORE any Bevy/GPU init: CI runners have no usable GPU, so
     // this is the only smoke test a workflow can run (redistribution PR5).
@@ -877,6 +893,8 @@ fn main() {
             println!(
                 "atlas [<pack-dir>] [m0|gpu]\n\
                  atlas bake-nav <pack-dir> [--res 1.0] [--layers 8]  (headless CPU nav baker)\n\
+                 atlas bake-coverage <pack-dir> --surfaces <npz> --output <npz>  (Periscope coverage)\n\
+                 atlas probe-geometry <pack-dir> --points <json> --output <json>  (Periscope probe)\n\
                  no args: start menu (scans <exe>/packs).  env: EFT_PACK, EFT_RENDER, EFT_SHADOWS,\n\
                  EFT_GRADE/EFT_GRADE_EXPOSURE, EFT_FOG, EFT_UNCAPPED, EFT_HIDDEN, EFT_SHOT,\n\
                  EFT_GAME_DATA, EFT_LOOT_JSON, EFT_TEX_BC=0, EFT_REMOTE_MODE=1,\n\
