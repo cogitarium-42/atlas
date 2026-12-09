@@ -4,14 +4,15 @@
 //!  [--minimum-clearance 1.8]`
 //!
 //! Replaces Periscope's Blender coverage probe, over LOD-0 render geometry
-//! ([`RenderBvh::lod0`]). From `minimum-clearance` above every
-//! surface it casts one ray straight up, ending 1 m above the manifest's bounds; a surface is
-//! covered when the ray hits, and its clearance is the hit height above the surface.
+//! ([`RenderBvh::lod0`]) without the materials Periscope ignores. From `minimum-clearance` above
+//! every surface it casts one ray straight up, ending 1 m above the manifest's bounds; a surface
+//! is covered when the ray hits, and its clearance is the hit height above the surface.
 //!
 //! Input, as written by Periscope's `classify_coverage.py`:
 //!   nodes      int64[N]    flat index of each surface in the output grid
 //!   positions  float32[N,3] pack-space (x, y, z) of each surface
 //!   shape      int64[3]    output grid shape (nz, nx, layers)
+//!   ignoredMaterials int64[M] material ids rays pass through; optional
 //! Output, `np.savez_compressed`-compatible:
 //!   covered          bool[shape]
 //!   clearanceMetres  float32[shape], NaN where not covered
@@ -85,6 +86,10 @@ fn bake(pack_dir: &Path, surfaces: &Path, output: &Path, clearance: f32) -> Resu
     let positions_array = take("positions")?;
     let positions = positions_array.f32().context("positions")?;
     let shape: Vec<usize> = take("shape")?.i64().context("shape")?.iter().map(|&v| v as usize).collect();
+    let ignored = match take("ignoredMaterials") {
+        Ok(array) => array.i64().context("ignoredMaterials")?,
+        Err(_) => Vec::new(),
+    };
     if positions_array.shape != [nodes.len(), 3] {
         bail!("positions are {:?}, expected [{}, 3]", positions_array.shape, nodes.len());
     }
@@ -98,9 +103,14 @@ fn bake(pack_dir: &Path, surfaces: &Path, output: &Path, clearance: f32) -> Resu
 
     let pack = Pack::load(pack_dir).with_context(|| format!("loading pack {}", pack_dir.display()))?;
     let max_y = pack.manifest.bounds[4];
+    let materials = pack.manifest.material_count as i64;
+    if let Some(&bad) = ignored.iter().find(|&&m| m < 0 || m >= materials) {
+        bail!("ignored material {bad} is not one of the pack's {materials}");
+    }
+    let ignored: Vec<u32> = ignored.iter().map(|&m| m as u32).collect();
     let t_load = t0.elapsed().as_secs_f32();
     let t_bvh = Instant::now();
-    let scene = RenderBvh::lod0(&pack);
+    let scene = RenderBvh::lod0(&pack, &ignored);
     drop(pack);
     let bvh_seconds = t_bvh.elapsed().as_secs_f32();
 

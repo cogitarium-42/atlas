@@ -5,8 +5,9 @@
 //!
 //!   * the instance selection of `_Importer._select` with `lod=0`: finite affine, valid mesh id,
 //!     active, and LOD 0, ungrouped, or the finest shell its LOD group ships;
-//!   * every face of every submesh, whatever its material role. Without textures nothing is cut
-//!     out, so foliage cards and glass are as solid as walls;
+//!   * every face of every submesh, whatever its material role, except materials the caller
+//!     ignores. Without textures nothing is cut out, so foliage cards and glass are as solid as
+//!     walls;
 //!   * each instance placed by its exact pack affine, shear included, as the tile renderer
 //!     places it. Blender's object matrices drop shear and its importer lifts decals and water
 //!     6 mm; neither is reproduced;
@@ -18,7 +19,7 @@
 use crate::eftpack::{GpuInstance, Pack};
 use crate::nav_bake::{Bvh, Tri};
 use glam::Vec3;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Smallest doubled XZ-projected triangle area kept (the nav bake's `MIN_XZ_AREA2`).
 const MIN_XZ_AREA2: f32 = 1.0e-6;
@@ -139,10 +140,22 @@ pub(crate) struct RenderBvh {
 }
 
 impl RenderBvh {
-    pub(crate) fn lod0(pack: &Pack) -> RenderBvh {
+    /// The scene without the faces of `ignored` materials.
+    pub(crate) fn lod0(pack: &Pack, ignored: &[u32]) -> RenderBvh {
         let instances = lod0_instances(pack);
-        let tris = render_tris(pack, &instances);
-        eprintln!("  render-bvh: {} instances, {} triangles", instances.len(), tris.len());
+        let mut tris = render_tris(pack, &instances);
+        let before = tris.len();
+        if !ignored.is_empty() {
+            let ignored: HashSet<u32> = ignored.iter().copied().collect();
+            tris.retain(|t| !ignored.contains(&t.mat));
+        }
+        eprintln!(
+            "  render-bvh: {} instances, {} triangles; {} dropped with {} ignored materials",
+            instances.len(),
+            tris.len(),
+            before - tris.len(),
+            ignored.len()
+        );
         RenderBvh { bvh: Bvh::build(tris) }
     }
 
