@@ -139,9 +139,233 @@ def _tri_box_overlap(bx, by, bz, F, hx, hy, hz):
     return ok
 
 
+def _local_bbox(path):
+    """Local AABB (min, max) of an OBJ's vertices, or None. Only needs the extremes, so most OBJs
+    are never fully parsed."""
+    mn = np.full(3, np.inf, np.float64)
+    mx = np.full(3, -np.inf, np.float64)
+    try:
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                if line.startswith("v "):
+                    a = line.split()
+                    p = (float(a[1]), float(a[2]), float(a[3]))
+                    mn = np.minimum(mn, p)
+                    mx = np.maximum(mx, p)
+    except OSError:
+        return None
+    return None if not np.isfinite(mn).all() else (mn, mx)
+
+
+def _decal_workers():
+    """EFT_DECAL_WORKERS: projection processes. A digit sets it exactly (1 = in-process); anything
+    else = one per logical core."""
+    v = os.environ.get("EFT_DECAL_WORKERS", "").strip()
+    if v.isdigit():
+        return max(1, int(v))
+    return max(1, os.cpu_count() or 1)
+
+
+def _spatial_groups(points, idx, size):
+    """Split `idx` into groups of at most `size` by median cuts along the widest axis, so each
+    group's decals share receivers and a worker's mesh cache stays small."""
+    if len(idx) <= size:
+        return [idx]
+    p = points[idx]
+    order = idx[np.argsort(p[:, int(np.argmax(p.max(0) - p.min(0)))], kind="stable")]
+    h = len(order) // 2
+    return _spatial_groups(points, order[:h], size) + _spatial_groups(points, order[h:], size)
+
+
+# Receiver geometry of the projecting process: set once per worker by _init_receivers.
+_RECV = None
+
+
+def _init_receivers(recv):
+    global _RECV
+    _RECV = dict(recv, cache={})
+
+
+def _project_group(group):
+    return [(di, _project_one(di, dec, _RECV)) for di, dec in group]
+
+
+def _project_one(di, dec, recv):
+    """Bake one decal against `recv`. Returns None for an unusable box, "empty", "heavy", or
+    (face count, OBJ text, COLOR_0 array or None)."""
+    m = dec["m"]
+    # The projector lives in the same conjugated frame as the geometry it paints.
+    Md = G3 @ np.array([[m[0], m[1], m[2]], [m[4], m[5], m[6]], [m[8], m[9], m[10]]], np.float64) @ G3
+    C = G3 @ np.array([m[3], m[7], m[11]], np.float64)
+    ax = Md[:, 0]   # image across
+    ay = Md[:, 1]   # projection axis
+    az = Md[:, 2]   # image down
+    hx, hy, hz = np.linalg.norm(ax) / 2, np.linalg.norm(ay) / 2, np.linalg.norm(az) / 2
+    if min(hx, hy, hz) < 1e-4 or max(hx, hy, hz) > MAX_BOX_M:
+        return None
+    ux, uy, uz = ax / (hx * 2), ay / (hy * 2), az / (hz * 2)
+    reach = float(np.linalg.norm([hx, hy, hz]))
+
+    near = np.nonzero(np.linalg.norm(recv["centers"] - C, axis=1) <= (recv["radii"] + reach))[0]
+    verts_out = []
+    uvs_out = []
+    cov_out = []
+    # Only alpha-less decals need a synthesised coverage; the rest already have a real mask in
+    # their albedo and flagging them SoftCutout would DISCARD it (that path reads tex.a as
+    # smoothness). extract_decals decides this per material and marks it here.
+    _sub0 = (dec.get("subs") or [{}])[0]
+    feather = bool(_sub0.get("vp"))
+    feather_peak = float(_sub0.get("featherOpacity", 1.0) or 1.0)
+    feather_power = float(_sub0.get("normalPower", 1.0) or 1.0)
+    faces_out = []
+    for ii in near:
+        geo = _load_obj(recv["paths"][recv["mesh"][ii]], recv["cache"])
+        if geo is None:
+            continue
+        M3, T = recv["M3"][ii], recv["T"][ii]
+        V, F = geo
+        W = V.astype(np.float64) @ M3.T + T
+        rel = W - C
+        bx = rel @ ux
+        by = rel @ uy
+        bz = rel @ uz
+        # Cheap conservative reject before any per-triangle work: if EVERY vertex of this
+        # instance lies beyond one of the box's slabs, no triangle of it can reach the box.
+        if (bx.min() > hx or bx.max() < -hx or by.min() > hy or by.max() < -hy
+                or bz.min() > hz or bz.max() < -hz):
+            continue
+        # GATE: this instance is a receiver only if a TRIANGLE genuinely overlaps the authored
+        # box. The old test asked whether a VERTEX was inside it, which silently skipped every
+        # triangle that CONTAINS or straddles the projector with all three corners outside --
+        # the normal case for a small projector on a large plate. On Interchange that left 57
+        # of 1,737 projectors painting nothing at all and under-painted 948 more. The clip
+        # below was always able to handle those triangles; it was never handed them.
+        # A vertex inside the box implies its triangles overlap it, so this is a strict
+        # SUPERSET of the old gate: nothing that used to bake can stop baking.
+        touch = _tri_box_overlap(bx, by, bz, F, hx, hy, hz)
+        if not touch.any():
+            continue
+        cand_mask = touch
+        # The LOOSE slab stays tied to the ORIGINAL vertex condition, deliberately. Once a
+        # vertex is inside the authored box the clip may follow that same surface out to
+        # DEPTH_REACH (the slanted checkpoint plates). Extending that licence to every
+        # instance the new gate admits would let a large projector drag in everything within
+        # 2.5x its depth and blow the density guard. Old set UNION new set, nothing wider.
+        touches = (np.abs(bx) <= hx) & (np.abs(by) <= hy) & (np.abs(bz) <= hz)
+        if touches.any():
+            inside = ((np.abs(bx) <= hx * 1.2) & (np.abs(by) <= hy * DEPTH_REACH)
+                      & (np.abs(bz) <= hz * 1.2))
+            cand_mask = cand_mask | inside[F].any(axis=1)
+        cand = np.nonzero(cand_mask)[0]
+        for fi in cand:
+            tri = [W[F[fi, k]] for k in range(3)]
+            e1 = tri[1] - tri[0]
+            e2 = tri[2] - tri[0]
+            nrm = np.cross(e1, e2)
+            ln = float(np.linalg.norm(nrm))
+            if ln < 1e-12:
+                continue
+            nrm = nrm / ln
+            # FACING CULL, the same rule Unity's deferred decals apply: a decal paints the
+            # surfaces its box projects ONTO, not every polygon it happens to enclose. Without
+            # it a box sitting on dense terrain clipped thousands of ground triangles nobody
+            # can see (1.42 M for one level's decals), and back faces got painted through.
+            # SIDE: keep the faces the projector actually lands on. The sign follows the
+            # conjugated axis -- conjugating the projector flipped uy, which silently moved
+            # every decal to the far face of its surface ("its on the backside of the plate
+            # now"). Determined by observation, and the symptom is unmistakable if it ever
+            # flips again: the artwork disappears from the side you are standing on.
+            _facing = float(np.dot(nrm, uy))
+            # Backfaces never, and grazing faces never either -- for EVERY decal, feathered or
+            # not. This used to exempt feathered decals (`0.0 if feather else FACING_MIN`) on
+            # the assumption that the renderer applies the baked angle fade in COLOR_0.a for
+            # them. It does not, so the exemption shipped grazing faces at full opacity: the
+            # exact "streaks down grazing surfaces and their legs" that invariant #7 exists to
+            # forbid. One cutoff, unconditionally, as the docs always said.
+            if _facing < FACING_MIN:
+                continue
+            poly = [np.asarray(p, np.float64) - C for p in tri]
+            # Clip to the IMAGE rectangle (X and Z) exactly -- that is what frames the artwork.
+            # The DEPTH axis is deliberately generous: the authored box is often thinner than
+            # the surface it paints (the checkpoint plates' faces sweep 1.44 m through a 0.63 m
+            # box because they sit at an angle to it), and a hard slab cuts the lettering
+            # mid-glyph. Unity's runtime projection reaches the whole surface it lands on, so
+            # the depth bound here only has to stop the decal leaking onto DIFFERENT geometry
+            # further along the ray -- which the instance gate above already decided.
+            for axis, half in ((ux, hx), (uz, hz), (uy, hy * DEPTH_REACH)):
+                poly = _clip_poly(poly, axis, half)
+                if len(poly) < 3:
+                    break
+                poly = _clip_poly(poly, -axis, half)
+                if len(poly) < 3:
+                    break
+            if len(poly) < 3:
+                continue
+            # COVERAGE, the way the decal shader computes it. Unity's deferred decal does a
+            # HARD clip against the projector box -- there is no edge feather in it, and
+            # inventing one would paint something the game never draws. What it does have is
+            # an angle term: the decal fades as the receiving surface turns away from the
+            # projection axis, raised to _NormalPower, times the material's opacity
+            # (_Color.a * _AlphaMultiplier). Both are real values read off the material.
+            #
+            # Written per POLYGON, since the receiving triangle's normal is constant across
+            # it. The shader squares the vertex alpha (coverage = color.a^2), so store the
+            # square root and let it undo that.
+            _face = max(0.0, float(np.dot(nrm, uy)))
+            cov_tri = (_face ** feather_power) * feather_peak
+            cov_tri = max(0.0, min(1.0, cov_tri)) ** 0.5
+            base = len(verts_out)
+            for p in poly:
+                world = C + p + nrm * SURFACE_OFFSET_M
+                verts_out.append(world)
+                if feather:
+                    cov_out.append(cov_tri)
+                # UV from the box's own local frame: X across, Z down the image.
+                # U runs against the box's local X: conjugating the projector reversed that
+                # axis's handedness, so reading it directly rendered the artwork mirrored
+                # ("ЯATNU" instead of "UNTAR"). V is unaffected -- the flip is in X only.
+                uvs_out.append((0.5 - (float(np.dot(p, ux)) / (hx * 2)),
+                                (float(np.dot(p, uz)) / (hz * 2)) + 0.5))
+            # WINDING: order each fan triangle so its own normal agrees with the surface it
+            # was fitted to. Copying the source order is not enough (the clip can reverse a
+            # polygon) and hard-coding a flip is what left the plates blank -- back faces,
+            # culled. Deriving it from `nrm` is correct in either handedness.
+            for k in range(1, len(poly) - 1):
+                tri_n = np.cross(poly[k] - poly[0], poly[k + 1] - poly[0])
+                if float(np.dot(tri_n, nrm)) >= 0.0:
+                    faces_out.append((base, base + k, base + k + 1))
+                else:
+                    faces_out.append((base, base + k + 1, base + k))
+            # Past the guard the decal is discarded as too dense, so clipping the rest is wasted.
+            if len(faces_out) > MAX_TRIS_PER_DECAL:
+                return "heavy"
+
+    if len(faces_out) == 0:
+        return "empty"
+    if len(faces_out) > MAX_TRIS_PER_DECAL:
+        return "heavy"
+    lines = ["g decal_bake_%05d\n" % di]
+    # ALREADY in the assembler's final frame (the receiver was conjugated before clipping) and the
+    # instance matrix is identity, whose conjugation is identity. Negating X here would mirror the
+    # decal straight back off the surface it was just fitted to.
+    lines += ["v %.5f %.5f %.5f\n" % (v[0], v[1], v[2]) for v in verts_out]
+    lines += ["vt %.6f %.6f\n" % (u, vv) for u, vv in uvs_out]
+    lines += ["f %d/%d %d/%d %d/%d\n" % (a + 1, a + 1, b + 1, b + 1, c + 1, c + 1)
+              for a, b, c in faces_out]
+    vc = None
+    if feather and len(cov_out) == len(verts_out):
+        # COLOR_0 sidecar, the same <mesh>.vcol.npy the geometry extractor writes for the game's
+        # own vert-painted road decals. RGB stays white; only .a carries coverage.
+        cov = np.asarray(cov_out, np.float32)
+        vc = np.ones((len(cov), 4), np.float32)
+        vc[:, 3] = cov
+    return len(faces_out), "".join(lines), vc
+
+
 def project_decals(dataset, decals, log=print):
     """Bake every decal against the dataset's own geometry. Returns the surviving instances."""
     import json
+    import multiprocessing
 
     scene_p = os.path.join(dataset, "scene.json")
     if not os.path.isfile(scene_p):
@@ -149,41 +373,30 @@ def project_decals(dataset, decals, log=print):
         return decals
     scene = json.load(open(scene_p, encoding="utf-8"))
     inst = scene.get("instances") or []
-
-    # World AABB per instance, from the mesh's local AABB through its matrix. Cheap and only needs
-    # the OBJ's extremes, so the per-mesh bbox is cached and most OBJs are never fully parsed.
-    bbox_cache = {}
-
-    def local_bbox(mesh):
-        if mesh in bbox_cache:
-            return bbox_cache[mesh]
-        mn = np.full(3, np.inf, np.float64)
-        mx = np.full(3, -np.inf, np.float64)
-        try:
-            with open(os.path.join(dataset, "meshes", mesh), encoding="utf-8", errors="ignore") as f:
-                for line in f:
-                    if line.startswith("v "):
-                        a = line.split()
-                        p = (float(a[1]), float(a[2]), float(a[3]))
-                        mn = np.minimum(mn, p)
-                        mx = np.maximum(mx, p)
-        except OSError:
-            bbox_cache[mesh] = None
-            return None
-        r = None if not np.isfinite(mn).all() else (mn, mx)
-        bbox_cache[mesh] = r
-        return r
+    mesh_dir = os.path.join(dataset, "meshes")
+    workers = _decal_workers()
 
     log("  [decals] projecting %d decal(s) against %d instance(s)" % (len(decals), len(inst)))
+    used = [it for it in inst if it.get("mesh") and it.get("m") and not it.get("drop")]
+    names = list(dict.fromkeys(it["mesh"] for it in used))
+    paths = [os.path.join(mesh_dir, n) for n in names]
+    # World AABB per instance, from the mesh's local AABB through its matrix.
+    if workers > 1:
+        with multiprocessing.Pool(workers) as pool:
+            bbs = pool.map(_local_bbox, paths, chunksize=8)
+    else:
+        bbs = [_local_bbox(p) for p in paths]
+    bbox = dict(zip(names, bbs))
+    mesh_ix = {n: i for i, n in enumerate(names)}
     centers = []
     radii = []
-    keep_inst = []
-    for it in inst:
-        mesh = it.get("mesh")
-        m = it.get("m")
-        if not mesh or not m or it.get("drop"):
-            continue
-        bb = local_bbox(mesh)
+    keep_mesh = []
+    keep_M3 = []
+    keep_T = []
+    for it in used:
+        mesh = it["mesh"]
+        m = it["m"]
+        bb = bbox[mesh]
         if bb is None:
             continue
         # CONJUGATE, exactly as the assembler will when it places this instance: M' = G.M.G and
@@ -200,203 +413,72 @@ def project_decals(dataset, decals, log=print):
         c = (w.min(axis=0) + w.max(axis=0)) * 0.5
         centers.append(c)
         radii.append(float(np.linalg.norm(w.max(axis=0) - c)))
-        keep_inst.append((mesh, M3, T))
-    if not keep_inst:
+        keep_mesh.append(mesh_ix[mesh])
+        keep_M3.append(M3)
+        keep_T.append(T)
+    if not keep_mesh:
         log("  [decals] no usable instance geometry - keeping flat quads")
         return decals
-    centers = np.asarray(centers, np.float64)
-    radii = np.asarray(radii, np.float64)
+    recv = {"paths": paths, "mesh": np.asarray(keep_mesh, np.int64),
+            "M3": np.asarray(keep_M3, np.float64), "T": np.asarray(keep_T, np.float64),
+            "centers": np.asarray(centers, np.float64), "radii": np.asarray(radii, np.float64)}
 
-    obj_cache = {}
+    # Decals are independent and each writes its own file, so they are projected in spatial
+    # groups across processes; files are written as results arrive, the list in input order.
+    res = [None] * len(decals)
+
+    def write(di, r):
+        if not isinstance(r, tuple):
+            res[di] = r
+            return
+        n, text, vc = r
+        res[di] = n
+        name = "decal_bake_%05d__gen.obj" % di
+        with open(os.path.join(mesh_dir, name), "w", encoding="utf-8") as f:
+            f.write(text)
+        if vc is not None:
+            np.save(os.path.join(mesh_dir, name[:-4] + ".vcol.npy"), vc)
+
+    if workers > 1 and len(decals) > 1:
+        pos = np.asarray([G3 @ np.array([d["m"][3], d["m"][7], d["m"][11]], np.float64)
+                          for d in decals])
+        groups = _spatial_groups(pos, np.arange(len(decals)), -(-len(decals) // (workers * 8)))
+        tasks = [[(int(di), decals[di]) for di in g] for g in groups]
+        with multiprocessing.Pool(min(workers, len(tasks)), _init_receivers, (recv,)) as pool:
+            for part in pool.imap_unordered(_project_group, tasks):
+                for di, r in part:
+                    write(di, r)
+    else:
+        _init_receivers(recv)
+        for di, dec in enumerate(decals):
+            write(di, _project_one(di, dec, _RECV))
+
     out = []
     baked = 0
     empty = 0
     heavy = 0
     tri_total = 0
-    mesh_dir = os.path.join(dataset, "meshes")
-
     for di, dec in enumerate(decals):
-        m = dec["m"]
-        # The projector lives in the same conjugated frame as the geometry it paints.
-        Md = G3 @ np.array([[m[0], m[1], m[2]], [m[4], m[5], m[6]], [m[8], m[9], m[10]]], np.float64) @ G3
-        C = G3 @ np.array([m[3], m[7], m[11]], np.float64)
-        ax = Md[:, 0]   # image across
-        ay = Md[:, 1]   # projection axis
-        az = Md[:, 2]   # image down
-        hx, hy, hz = np.linalg.norm(ax) / 2, np.linalg.norm(ay) / 2, np.linalg.norm(az) / 2
-        if min(hx, hy, hz) < 1e-4 or max(hx, hy, hz) > MAX_BOX_M:
+        r = res[di]
+        if r is None:
             continue
-        ux, uy, uz = ax / (hx * 2), ay / (hy * 2), az / (hz * 2)
-        reach = float(np.linalg.norm([hx, hy, hz]))
-
-        near = np.nonzero(np.linalg.norm(centers - C, axis=1) <= (radii + reach))[0]
-        verts_out = []
-        uvs_out = []
-        cov_out = []
-        # Only alpha-less decals need a synthesised coverage; the rest already have a real mask in
-        # their albedo and flagging them SoftCutout would DISCARD it (that path reads tex.a as
-        # smoothness). extract_decals decides this per material and marks it here.
-        _sub0 = (dec.get("subs") or [{}])[0]
-        feather = bool(_sub0.get("vp"))
-        feather_peak = float(_sub0.get("featherOpacity", 1.0) or 1.0)
-        feather_power = float(_sub0.get("normalPower", 1.0) or 1.0)
-        faces_out = []
-        for ii in near:
-            mesh, M3, T = keep_inst[ii]
-            geo = _load_obj(os.path.join(mesh_dir, mesh), obj_cache)
-            if geo is None:
-                continue
-            V, F = geo
-            W = V.astype(np.float64) @ M3.T + T
-            rel = W - C
-            bx = rel @ ux
-            by = rel @ uy
-            bz = rel @ uz
-            # Cheap conservative reject before any per-triangle work: if EVERY vertex of this
-            # instance lies beyond one of the box's slabs, no triangle of it can reach the box.
-            if (bx.min() > hx or bx.max() < -hx or by.min() > hy or by.max() < -hy
-                    or bz.min() > hz or bz.max() < -hz):
-                continue
-            # GATE: this instance is a receiver only if a TRIANGLE genuinely overlaps the authored
-            # box. The old test asked whether a VERTEX was inside it, which silently skipped every
-            # triangle that CONTAINS or straddles the projector with all three corners outside --
-            # the normal case for a small projector on a large plate. On Interchange that left 57
-            # of 1,737 projectors painting nothing at all and under-painted 948 more. The clip
-            # below was always able to handle those triangles; it was never handed them.
-            # A vertex inside the box implies its triangles overlap it, so this is a strict
-            # SUPERSET of the old gate: nothing that used to bake can stop baking.
-            touch = _tri_box_overlap(bx, by, bz, F, hx, hy, hz)
-            if not touch.any():
-                continue
-            cand_mask = touch
-            # The LOOSE slab stays tied to the ORIGINAL vertex condition, deliberately. Once a
-            # vertex is inside the authored box the clip may follow that same surface out to
-            # DEPTH_REACH (the slanted checkpoint plates). Extending that licence to every
-            # instance the new gate admits would let a large projector drag in everything within
-            # 2.5x its depth and blow the density guard. Old set UNION new set, nothing wider.
-            touches = (np.abs(bx) <= hx) & (np.abs(by) <= hy) & (np.abs(bz) <= hz)
-            if touches.any():
-                inside = ((np.abs(bx) <= hx * 1.2) & (np.abs(by) <= hy * DEPTH_REACH)
-                          & (np.abs(bz) <= hz * 1.2))
-                cand_mask = cand_mask | inside[F].any(axis=1)
-            cand = np.nonzero(cand_mask)[0]
-            for fi in cand:
-                tri = [W[F[fi, k]] for k in range(3)]
-                e1 = tri[1] - tri[0]
-                e2 = tri[2] - tri[0]
-                nrm = np.cross(e1, e2)
-                ln = float(np.linalg.norm(nrm))
-                if ln < 1e-12:
-                    continue
-                nrm = nrm / ln
-                # FACING CULL, the same rule Unity's deferred decals apply: a decal paints the
-                # surfaces its box projects ONTO, not every polygon it happens to enclose. Without
-                # it a box sitting on dense terrain clipped thousands of ground triangles nobody
-                # can see (1.42 M for one level's decals), and back faces got painted through.
-                # SIDE: keep the faces the projector actually lands on. The sign follows the
-                # conjugated axis -- conjugating the projector flipped uy, which silently moved
-                # every decal to the far face of its surface ("its on the backside of the plate
-                # now"). Determined by observation, and the symptom is unmistakable if it ever
-                # flips again: the artwork disappears from the side you are standing on.
-                _facing = float(np.dot(nrm, uy))
-                # Backfaces never, and grazing faces never either -- for EVERY decal, feathered or
-                # not. This used to exempt feathered decals (`0.0 if feather else FACING_MIN`) on
-                # the assumption that the renderer applies the baked angle fade in COLOR_0.a for
-                # them. It does not, so the exemption shipped grazing faces at full opacity: the
-                # exact "streaks down grazing surfaces and their legs" that invariant #7 exists to
-                # forbid. One cutoff, unconditionally, as the docs always said.
-                if _facing < FACING_MIN:
-                    continue
-                poly = [np.asarray(p, np.float64) - C for p in tri]
-                # Clip to the IMAGE rectangle (X and Z) exactly -- that is what frames the artwork.
-                # The DEPTH axis is deliberately generous: the authored box is often thinner than
-                # the surface it paints (the checkpoint plates' faces sweep 1.44 m through a 0.63 m
-                # box because they sit at an angle to it), and a hard slab cuts the lettering
-                # mid-glyph. Unity's runtime projection reaches the whole surface it lands on, so
-                # the depth bound here only has to stop the decal leaking onto DIFFERENT geometry
-                # further along the ray -- which the instance gate above already decided.
-                for axis, half in ((ux, hx), (uz, hz), (uy, hy * DEPTH_REACH)):
-                    poly = _clip_poly(poly, axis, half)
-                    if len(poly) < 3:
-                        break
-                    poly = _clip_poly(poly, -axis, half)
-                    if len(poly) < 3:
-                        break
-                if len(poly) < 3:
-                    continue
-                # COVERAGE, the way the decal shader computes it. Unity's deferred decal does a
-                # HARD clip against the projector box -- there is no edge feather in it, and
-                # inventing one would paint something the game never draws. What it does have is
-                # an angle term: the decal fades as the receiving surface turns away from the
-                # projection axis, raised to _NormalPower, times the material's opacity
-                # (_Color.a * _AlphaMultiplier). Both are real values read off the material.
-                #
-                # Written per POLYGON, since the receiving triangle's normal is constant across
-                # it. The shader squares the vertex alpha (coverage = color.a^2), so store the
-                # square root and let it undo that.
-                _face = max(0.0, float(np.dot(nrm, uy)))
-                cov_tri = (_face ** feather_power) * feather_peak
-                cov_tri = max(0.0, min(1.0, cov_tri)) ** 0.5
-                base = len(verts_out)
-                for p in poly:
-                    world = C + p + nrm * SURFACE_OFFSET_M
-                    verts_out.append(world)
-                    if feather:
-                        cov_out.append(cov_tri)
-                    # UV from the box's own local frame: X across, Z down the image.
-                    # U runs against the box's local X: conjugating the projector reversed that
-                    # axis's handedness, so reading it directly rendered the artwork mirrored
-                    # ("ЯATNU" instead of "UNTAR"). V is unaffected -- the flip is in X only.
-                    uvs_out.append((0.5 - (float(np.dot(p, ux)) / (hx * 2)),
-                                    (float(np.dot(p, uz)) / (hz * 2)) + 0.5))
-                # WINDING: order each fan triangle so its own normal agrees with the surface it
-                # was fitted to. Copying the source order is not enough (the clip can reverse a
-                # polygon) and hard-coding a flip is what left the plates blank -- back faces,
-                # culled. Deriving it from `nrm` is correct in either handedness.
-                for k in range(1, len(poly) - 1):
-                    tri_n = np.cross(poly[k] - poly[0], poly[k + 1] - poly[0])
-                    if float(np.dot(tri_n, nrm)) >= 0.0:
-                        faces_out.append((base, base + k, base + k + 1))
-                    else:
-                        faces_out.append((base, base + k + 1, base + k))
-
-        if len(faces_out) == 0:
+        if r == "empty":
             empty += 1
             continue
-        if len(faces_out) > MAX_TRIS_PER_DECAL:
+        if r == "heavy":
             heavy += 1
             continue
-        name = "decal_bake_%05d__gen.obj" % di
-        with open(os.path.join(mesh_dir, name), "w", encoding="utf-8") as f:
-            f.write("g decal_bake_%05d\n" % di)
-            for v in verts_out:
-                # ALREADY in the assembler's final frame (the receiver was conjugated before
-                # clipping) and the instance matrix is identity, whose conjugation is identity.
-                # Negating X here would mirror the decal straight back off the surface it was
-                # just fitted to.
-                f.write("v %.5f %.5f %.5f\n" % (v[0], v[1], v[2]))
-            for u, vv in uvs_out:
-                f.write("vt %.6f %.6f\n" % (u, vv))
-            for a, b, c in faces_out:
-                f.write("f %d/%d %d/%d %d/%d\n" % (a + 1, a + 1, b + 1, b + 1, c + 1, c + 1))
-        if feather and len(cov_out) == len(verts_out):
-            # COLOR_0 sidecar, the same <mesh>.vcol.npy the geometry extractor writes for the
-            # game's own vert-painted road decals. RGB stays white; only .a carries coverage.
-            cov = np.asarray(cov_out, np.float32)
-            vc = np.ones((len(cov), 4), np.float32)
-            vc[:, 3] = cov
-            np.save(os.path.join(mesh_dir, name[:-4] + ".vcol.npy"), vc)
         sub = dict(dec["subs"][0])
         # The mesh carries WORLD positions and REAL uv coordinates now, so the instance is identity
         # and the sub's tiling only has to remap the unit square onto the atlas cell.
         dec = dict(dec)
-        dec["mesh"] = name
+        dec["mesh"] = "decal_bake_%05d__gen.obj" % di
         dec["m"] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
-        sub["n"] = len(faces_out)
+        sub["n"] = r
         dec["subs"] = [sub]
         out.append(dec)
         baked += 1
-        tri_total += len(faces_out)
+        tri_total += r
 
     log("  [decals] projected %d decal(s) onto %d triangle(s); %d had no geometry in range, "
         "%d skipped as too dense (> %d tris)" % (baked, tri_total, empty, heavy, MAX_TRIS_PER_DECAL))
