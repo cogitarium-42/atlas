@@ -98,6 +98,281 @@ def san(s):
     return "".join(c if (c.isalnum() or c in "._-") else "_" for c in str(s))[:96]
 
 
+def _collider_workers():
+    """EFT_COLLIDER_WORKERS: level processes. A digit sets it exactly (1 = in-process); anything
+    else = one per logical core."""
+    v = os.environ.get("EFT_COLLIDER_WORKERS", "").strip()
+    if v.isdigit():
+        return max(1, int(v))
+    return max(1, os.cpu_count() or 1)
+
+
+def _level_job(job):
+    lv, md = job
+    return lv, _extract_level(lv, md)
+
+
+def _extract_level(lv, md):
+    """One level's colliders -> (records, per-type counts, skipped, seconds), or None when the
+    level file is missing. Levels share nothing: mesh exports are keyed and named by level."""
+    import UnityPy
+
+    path = os.path.join(EFTDATA, f"level{lv}")
+    if not os.path.exists(path):
+        return None
+    t0 = time.time()
+    env = UnityPy.load(path)
+    sfile = list(env.files.values())[0]
+    externals = [e.path for e in sfile.externals]
+    objs = {o.path_id: o for o in env.objects}
+    tfm = {pid: o for pid, o in objs.items() if o.type.name == "Transform"}
+
+    # ---- transform machinery: identical semantics to eft_extract_v2 (memoised PER NODE, never
+    # per leaf -- a per-leaf memo is quadratic on deep hierarchies, see the skill's S7 entry).
+    _I4 = np.eye(4)
+    _tf = {}
+    wcache = {}
+    go2tf = {}
+    for pid, o in tfm.items():
+        try:
+            t = o.read()
+            fp = getattr(t, "m_Father", None)
+            fpid = getattr(fp, "path_id", 0) if fp is not None else 0
+            goptr = getattr(t, "m_GameObject", None)
+            _tf[pid] = (fpid if fpid in tfm else 0, trs(t), goptr)
+        except Exception:
+            continue
+        gp = getattr(goptr, "path_id", None) if goptr is not None else None
+        if gp is not None:
+            go2tf[gp] = pid
+
+    def world(tf_pid):
+        W = wcache.get(tf_pid)
+        if W is not None:
+            return W
+        stack, cur = [], tf_pid
+        while cur and cur not in wcache and len(stack) < 256:
+            stack.append(cur)
+            cur = _tf.get(cur, (0, _I4, None))[0]
+        W = wcache.get(cur) if cur else None
+        if W is None:
+            W = np.eye(4)
+        for p in reversed(stack):
+            W = W @ _tf.get(p, (0, _I4, None))[1]
+            wcache[p] = W
+        return W
+
+    _goc = {}
+
+    def _go_entry(tp):
+        """(name, activeSelf, layer) for Transform `tp`'s own GameObject, read at most once."""
+        v = _goc.get(tp)
+        if v is None:
+            nm, act, lyr = "", True, 0
+            goptr = _tf.get(tp, (0, _I4, None))[2]
+            if goptr is not None:
+                try:
+                    go = goptr.read()
+                except Exception:
+                    go = None
+                if go is not None:
+                    try:
+                        nm = go.m_Name
+                    except Exception:
+                        nm = ""
+                    try:
+                        act = bool(g(go, "m_IsActive", default=True))
+                    except Exception:
+                        act = True
+                    try:
+                        lyr = int(g(go, "m_Layer", default=0) or 0)
+                    except Exception:
+                        lyr = 0
+            v = _goc[tp] = (nm, act, lyr)
+        return v
+
+    rcache, ahcache = {}, {}
+
+    def root_of(go_pid):
+        if go_pid in rcache:
+            return rcache[go_pid]
+        tp, root, gd = go2tf.get(go_pid), "", 0
+        while tp and gd < 256:
+            gd += 1
+            nm = _go_entry(tp)[0]
+            if nm:
+                root = nm
+            tp = _tf.get(tp, (0, _I4, None))[0] or None
+        rcache[go_pid] = root
+        return root
+
+    def active_in_hierarchy(go_pid):
+        if go_pid in ahcache:
+            return ahcache[go_pid]
+        tp, ok, gd = go2tf.get(go_pid), True, 0
+        while tp and gd < 256:
+            gd += 1
+            if not _go_entry(tp)[1]:
+                ok = False
+                break
+            tp = _tf.get(tp, (0, _I4, None))[0] or None
+        ahcache[go_pid] = ok
+        return ok
+
+    # ---- pass 1: per-GameObject component index (renderer presence + NavMeshModifier flags).
+    # MonoScript is an ENGINE type with a hardcoded type tree, so the real C# class name is
+    # readable even though global-metadata.dat is encrypted -- that is how NavMeshModifier is
+    # identified without guessing at MonoBehaviour payload shapes.
+    _cls = {}
+
+    def script_class(raw):
+        fid, pid = struct.unpack_from("<iq", raw, 16)
+        key = (fid, pid)
+        if key in _cls:
+            return _cls[key]
+        n = None
+        try:
+            if fid == 0:
+                tbl = objs
+            else:
+                p = os.path.join(EFTDATA, os.path.basename(externals[fid - 1]))
+                if p not in _cls:
+                    _cls[p] = {x.path_id: x for x in UnityPy.load(p).objects}
+                tbl = _cls[p]
+            so = tbl.get(pid)
+            if so is not None and so.type.name == "MonoScript":
+                d = so.read_typetree()
+                n = f"{d.get('m_Namespace') or ''}.{d.get('m_ClassName')}".lstrip(".")
+        except Exception:
+            pass
+        _cls[key] = n
+        return n
+
+    has_renderer = set()
+    navmod = {}  # go_pid -> (ignore_from_build, area or None)
+    for o in env.objects:
+        tn = o.type.name
+        if tn in ("MeshRenderer", "SkinnedMeshRenderer"):
+            try:
+                r = o.read()
+                has_renderer.add(r.m_GameObject.path_id)
+            except Exception:
+                pass
+        elif tn == "MonoBehaviour":
+            try:
+                raw = bytes(o.get_raw_data())
+            except Exception:
+                continue
+            if script_class(raw) != "Unity.AI.Navigation.NavMeshModifier":
+                continue
+            if len(raw) < NAVMOD_FIELD_OFF + 32:
+                continue
+            f = struct.unpack_from("<8i", raw, NAVMOD_FIELD_OFF)
+            override_area, area, ignore = f[0], f[1], f[4]
+            gp = struct.unpack_from("<q", raw, 4)[0]
+            navmod[gp] = (ignore == 1, area if override_area == 1 else None)
+
+    def export_collider_mesh(mesh_pptr):
+        """Export a MeshCollider's mesh to OBJ (same dir/naming as the render meshes, so the
+        assembler resolves both from one place). Returns the filename or None."""
+        fid = g(mesh_pptr, "file_id", "m_FileID", default=0) or 0
+        key = (lv, fid, mesh_pptr.path_id)
+        if key in exported:
+            return exported[key]
+        fn = None
+        try:
+            mesh = mesh_pptr.read()
+            nm = g(mesh, "m_Name", default=f"m{mesh_pptr.path_id}") or f"m{mesh_pptr.path_id}"
+            fn = f"{san(nm)}__{key[0]}_{key[1]}_{key[2]}.obj"
+            fp = os.path.join(md, fn)
+            if not _obj_complete(fp):
+                _drop_incomplete(fp)
+                data = mesh.export()
+                if isinstance(data, str) and data:
+                    # Atomic, so a kill can never leave the half-written file the guard above
+                    # exists to detect.
+                    _atomic_write(fp, lambda t, _d=data: _write_text_utf8(t, _d))
+                else:
+                    fn = None
+        except Exception:
+            fn = None
+        exported[key] = fn
+        return fn
+
+    colliders = []
+    counts = {}
+    exported = {}
+    skipped = {"disabled": 0, "inactive": 0, "no_transform": 0, "no_mesh": 0}
+    for o in env.objects:
+        tn = o.type.name
+        if tn not in COLLIDER_TYPES:
+            continue
+        try:
+            d = o.read_typetree()
+        except Exception:
+            continue
+        gp = (d.get("m_GameObject") or {}).get("m_PathID", 0)
+        if not gp:
+            continue
+        # Triggers are KEPT (flagged `trig`) -- see the module docstring. A disabled or
+        # inactive collider genuinely is not in the physics world, so those are skipped.
+        if not d.get("m_Enabled", 1):
+            skipped["disabled"] += 1
+            continue
+        if not active_in_hierarchy(gp):
+            skipped["inactive"] += 1
+            continue
+        tp = go2tf.get(gp)
+        if tp is None:
+            skipped["no_transform"] += 1
+            continue
+        W = world(tp)
+
+        rec = {"m": [round(float(v), 5) for v in np.asarray(W).flatten()], "lv": lv}
+        if tn == "BoxCollider":
+            c, s = d.get("m_Center") or {}, d.get("m_Size") or {}
+            rec["t"] = "box"
+            rec["c"] = [float(c.get("x", 0)), float(c.get("y", 0)), float(c.get("z", 0))]
+            rec["s"] = [float(s.get("x", 1)), float(s.get("y", 1)), float(s.get("z", 1))]
+        elif tn == "SphereCollider":
+            c = d.get("m_Center") or {}
+            rec["t"] = "sphere"
+            rec["c"] = [float(c.get("x", 0)), float(c.get("y", 0)), float(c.get("z", 0))]
+            rec["r"] = float(d.get("m_Radius", 0.5))
+        elif tn == "CapsuleCollider":
+            c = d.get("m_Center") or {}
+            rec["t"] = "capsule"
+            rec["c"] = [float(c.get("x", 0)), float(c.get("y", 0)), float(c.get("z", 0))]
+            rec["r"] = float(d.get("m_Radius", 0.5))
+            rec["h"] = float(d.get("m_Height", 2.0))
+            rec["d"] = int(d.get("m_Direction", 1))
+        else:  # MeshCollider
+            mp = getattr(o.read(), "m_Mesh", None)
+            fn = export_collider_mesh(mp) if mp is not None else None
+            if not fn:
+                skipped["no_mesh"] += 1
+                continue
+            rec["t"] = "mesh"
+            rec["mesh"] = fn
+            rec["convex"] = bool(d.get("m_Convex", False))
+
+        ign, area = navmod.get(gp, (False, None))
+        nm, _act, lyr = _go_entry(tp)
+        rec["go"] = nm
+        rec["root"] = root_of(gp)
+        rec["lyr"] = lyr
+        rec["vis"] = gp in has_renderer
+        if d.get("m_IsTrigger"):
+            rec["trig"] = True
+        if ign:
+            rec["nav_ignore"] = True
+        if area is not None:
+            rec["nav_area"] = area
+        colliders.append(rec)
+        counts[tn] = counts.get(tn, 0) + 1
+    return colliders, counts, skipped, time.time() - t0
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--levels", required=True)
@@ -105,7 +380,7 @@ def main():
     ap.add_argument("--out", default=None, help="dataset dir (default <OUTROOT>/<name>)")
     args = ap.parse_args()
 
-    import UnityPy
+    import multiprocessing
 
     out = args.out or os.path.join(OUTROOT, args.name)
     md = os.path.join(out, "meshes")
@@ -113,7 +388,6 @@ def main():
 
     colliders = []
     counts = {}
-    exported = {}
     t_all = time.time()
 
     # [SUBPROGRESS] denominators, byte-weighted like the parallel extractor's: streets' heavy
@@ -130,268 +404,40 @@ def main():
             _lv_w[_lv] = 1
     _w_total, _w_done, _n_done = sum(_lv_w.values()), 0, 0
 
-    for lv in _levels:
-        path = os.path.join(EFTDATA, f"level{lv}")
-        if not os.path.exists(path):
+    # Levels are independent, so they run in parallel, largest first; the records are merged in
+    # the requested level order, so colliders.json does not depend on the worker count.
+    results = {}
+
+    def done(lv, r):
+        nonlocal _w_done, _n_done
+        results[lv] = r
+        if r is None:
             print(f"level{lv} missing", flush=True)
-            continue
-        t0 = time.time()
-        env = UnityPy.load(path)
-        sfile = list(env.files.values())[0]
-        externals = [e.path for e in sfile.externals]
-        objs = {o.path_id: o for o in env.objects}
-        tfm = {pid: o for pid, o in objs.items() if o.type.name == "Transform"}
-
-        # ---- transform machinery: identical semantics to eft_extract_v2 (memoised PER NODE, never
-        # per leaf -- a per-leaf memo is quadratic on deep hierarchies, see the skill's S7 entry).
-        _I4 = np.eye(4)
-        _tf = {}
-        wcache = {}
-        go2tf = {}
-        for pid, o in tfm.items():
-            try:
-                t = o.read()
-                fp = getattr(t, "m_Father", None)
-                fpid = getattr(fp, "path_id", 0) if fp is not None else 0
-                goptr = getattr(t, "m_GameObject", None)
-                _tf[pid] = (fpid if fpid in tfm else 0, trs(t), goptr)
-            except Exception:
-                continue
-            gp = getattr(goptr, "path_id", None) if goptr is not None else None
-            if gp is not None:
-                go2tf[gp] = pid
-
-        def world(tf_pid):
-            W = wcache.get(tf_pid)
-            if W is not None:
-                return W
-            stack, cur = [], tf_pid
-            while cur and cur not in wcache and len(stack) < 256:
-                stack.append(cur)
-                cur = _tf.get(cur, (0, _I4, None))[0]
-            W = wcache.get(cur) if cur else None
-            if W is None:
-                W = np.eye(4)
-            for p in reversed(stack):
-                W = W @ _tf.get(p, (0, _I4, None))[1]
-                wcache[p] = W
-            return W
-
-        _goc = {}
-
-        def _go_entry(tp):
-            """(name, activeSelf, layer) for Transform `tp`'s own GameObject, read at most once."""
-            v = _goc.get(tp)
-            if v is None:
-                nm, act, lyr = "", True, 0
-                goptr = _tf.get(tp, (0, _I4, None))[2]
-                if goptr is not None:
-                    try:
-                        go = goptr.read()
-                    except Exception:
-                        go = None
-                    if go is not None:
-                        try:
-                            nm = go.m_Name
-                        except Exception:
-                            nm = ""
-                        try:
-                            act = bool(g(go, "m_IsActive", default=True))
-                        except Exception:
-                            act = True
-                        try:
-                            lyr = int(g(go, "m_Layer", default=0) or 0)
-                        except Exception:
-                            lyr = 0
-                v = _goc[tp] = (nm, act, lyr)
-            return v
-
-        rcache, ahcache = {}, {}
-
-        def root_of(go_pid):
-            if go_pid in rcache:
-                return rcache[go_pid]
-            tp, root, gd = go2tf.get(go_pid), "", 0
-            while tp and gd < 256:
-                gd += 1
-                nm = _go_entry(tp)[0]
-                if nm:
-                    root = nm
-                tp = _tf.get(tp, (0, _I4, None))[0] or None
-            rcache[go_pid] = root
-            return root
-
-        def active_in_hierarchy(go_pid):
-            if go_pid in ahcache:
-                return ahcache[go_pid]
-            tp, ok, gd = go2tf.get(go_pid), True, 0
-            while tp and gd < 256:
-                gd += 1
-                if not _go_entry(tp)[1]:
-                    ok = False
-                    break
-                tp = _tf.get(tp, (0, _I4, None))[0] or None
-            ahcache[go_pid] = ok
-            return ok
-
-        # ---- pass 1: per-GameObject component index (renderer presence + NavMeshModifier flags).
-        # MonoScript is an ENGINE type with a hardcoded type tree, so the real C# class name is
-        # readable even though global-metadata.dat is encrypted -- that is how NavMeshModifier is
-        # identified without guessing at MonoBehaviour payload shapes.
-        _cls = {}
-
-        def script_class(raw):
-            fid, pid = struct.unpack_from("<iq", raw, 16)
-            key = (fid, pid)
-            if key in _cls:
-                return _cls[key]
-            n = None
-            try:
-                if fid == 0:
-                    tbl = objs
-                else:
-                    p = os.path.join(EFTDATA, os.path.basename(externals[fid - 1]))
-                    if p not in _cls:
-                        _cls[p] = {x.path_id: x for x in UnityPy.load(p).objects}
-                    tbl = _cls[p]
-                so = tbl.get(pid)
-                if so is not None and so.type.name == "MonoScript":
-                    d = so.read_typetree()
-                    n = f"{d.get('m_Namespace') or ''}.{d.get('m_ClassName')}".lstrip(".")
-            except Exception:
-                pass
-            _cls[key] = n
-            return n
-
-        has_renderer = set()
-        navmod = {}  # go_pid -> (ignore_from_build, area or None)
-        for o in env.objects:
-            tn = o.type.name
-            if tn in ("MeshRenderer", "SkinnedMeshRenderer"):
-                try:
-                    r = o.read()
-                    has_renderer.add(r.m_GameObject.path_id)
-                except Exception:
-                    pass
-            elif tn == "MonoBehaviour":
-                try:
-                    raw = bytes(o.get_raw_data())
-                except Exception:
-                    continue
-                if script_class(raw) != "Unity.AI.Navigation.NavMeshModifier":
-                    continue
-                if len(raw) < NAVMOD_FIELD_OFF + 32:
-                    continue
-                f = struct.unpack_from("<8i", raw, NAVMOD_FIELD_OFF)
-                override_area, area, ignore = f[0], f[1], f[4]
-                gp = struct.unpack_from("<q", raw, 4)[0]
-                navmod[gp] = (ignore == 1, area if override_area == 1 else None)
-
-        def export_collider_mesh(mesh_pptr):
-            """Export a MeshCollider's mesh to OBJ (same dir/naming as the render meshes, so the
-            assembler resolves both from one place). Returns the filename or None."""
-            fid = g(mesh_pptr, "file_id", "m_FileID", default=0) or 0
-            key = (lv, fid, mesh_pptr.path_id)
-            if key in exported:
-                return exported[key]
-            fn = None
-            try:
-                mesh = mesh_pptr.read()
-                nm = g(mesh, "m_Name", default=f"m{mesh_pptr.path_id}") or f"m{mesh_pptr.path_id}"
-                fn = f"{san(nm)}__{key[0]}_{key[1]}_{key[2]}.obj"
-                fp = os.path.join(md, fn)
-                if not _obj_complete(fp):
-                    _drop_incomplete(fp)
-                    data = mesh.export()
-                    if isinstance(data, str) and data:
-                        # Atomic, so a kill can never leave the half-written file the guard above
-                        # exists to detect.
-                        _atomic_write(fp, lambda t, _d=data: _write_text_utf8(t, _d))
-                    else:
-                        fn = None
-            except Exception:
-                fn = None
-            exported[key] = fn
-            return fn
-
-        n_lv = 0
-        skipped = {"disabled": 0, "inactive": 0, "no_transform": 0, "no_mesh": 0}
-        for o in env.objects:
-            tn = o.type.name
-            if tn not in COLLIDER_TYPES:
-                continue
-            try:
-                d = o.read_typetree()
-            except Exception:
-                continue
-            gp = (d.get("m_GameObject") or {}).get("m_PathID", 0)
-            if not gp:
-                continue
-            # Triggers are KEPT (flagged `trig`) -- see the module docstring. A disabled or
-            # inactive collider genuinely is not in the physics world, so those are skipped.
-            if not d.get("m_Enabled", 1):
-                skipped["disabled"] += 1
-                continue
-            if not active_in_hierarchy(gp):
-                skipped["inactive"] += 1
-                continue
-            tp = go2tf.get(gp)
-            if tp is None:
-                skipped["no_transform"] += 1
-                continue
-            W = world(tp)
-
-            rec = {"m": [round(float(v), 5) for v in np.asarray(W).flatten()], "lv": lv}
-            if tn == "BoxCollider":
-                c, s = d.get("m_Center") or {}, d.get("m_Size") or {}
-                rec["t"] = "box"
-                rec["c"] = [float(c.get("x", 0)), float(c.get("y", 0)), float(c.get("z", 0))]
-                rec["s"] = [float(s.get("x", 1)), float(s.get("y", 1)), float(s.get("z", 1))]
-            elif tn == "SphereCollider":
-                c = d.get("m_Center") or {}
-                rec["t"] = "sphere"
-                rec["c"] = [float(c.get("x", 0)), float(c.get("y", 0)), float(c.get("z", 0))]
-                rec["r"] = float(d.get("m_Radius", 0.5))
-            elif tn == "CapsuleCollider":
-                c = d.get("m_Center") or {}
-                rec["t"] = "capsule"
-                rec["c"] = [float(c.get("x", 0)), float(c.get("y", 0)), float(c.get("z", 0))]
-                rec["r"] = float(d.get("m_Radius", 0.5))
-                rec["h"] = float(d.get("m_Height", 2.0))
-                rec["d"] = int(d.get("m_Direction", 1))
-            else:  # MeshCollider
-                mp = getattr(o.read(), "m_Mesh", None)
-                fn = export_collider_mesh(mp) if mp is not None else None
-                if not fn:
-                    skipped["no_mesh"] += 1
-                    continue
-                rec["t"] = "mesh"
-                rec["mesh"] = fn
-                rec["convex"] = bool(d.get("m_Convex", False))
-
-            ign, area = navmod.get(gp, (False, None))
-            nm, _act, lyr = _go_entry(tp)
-            rec["go"] = nm
-            rec["root"] = root_of(gp)
-            rec["lyr"] = lyr
-            rec["vis"] = gp in has_renderer
-            if d.get("m_IsTrigger"):
-                rec["trig"] = True
-            if ign:
-                rec["nav_ignore"] = True
-            if area is not None:
-                rec["nav_area"] = area
-            colliders.append(rec)
-            counts[tn] = counts.get(tn, 0) + 1
-            n_lv += 1
-
-        print(f"  level{lv}: {n_lv} colliders in {time.time()-t0:.1f}s  skipped={skipped}", flush=True)
+            return
+        print(f"  level{lv}: {len(r[0])} colliders in {r[3]:.1f}s  skipped={r[2]}", flush=True)
         # Machine-readable ratio LAST on the line (the viewer parses the final whitespace token).
         # RAW bytes — a rounded MB collapses small totals to a degenerate 0.0/0.0.
         _w_done += _lv_w.get(lv, 1)
         _n_done += 1
         print(f"[SUBPROGRESS] colliders levels {_n_done}/{len(_levels)} "
               f"bytes {_w_done}/{_w_total}", flush=True)
+
+    workers = min(_collider_workers(), len(set(_levels)))
+    if workers > 1:
+        jobs = [(lv, md) for lv in sorted(set(_levels), key=lambda lv: -_lv_w[lv])]
+        with multiprocessing.Pool(workers) as pool:
+            for lv, r in pool.imap_unordered(_level_job, jobs):
+                done(lv, r)
+    else:
+        for lv in _levels:
+            done(lv, _extract_level(lv, md))
+    for lv in _levels:
+        r = results[lv]
+        if r is None:
+            continue
+        colliders.extend(r[0])
+        for tn, n in r[1].items():
+            counts[tn] = counts.get(tn, 0) + n
 
     # Unity layer names come from TagManager (an engine type -> readable despite the encrypted
     # il2cpp metadata). Shipped alongside the colliders so the consumer never hardcodes indices.
