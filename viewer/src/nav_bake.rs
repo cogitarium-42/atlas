@@ -3907,8 +3907,13 @@ pub fn run_cli(args: &[String]) -> i32 {
         t0.elapsed().as_secs_f32()
     );
 
-    // Headless proof the writer matches the runtime loader + the router routes on it.
-    self_check(&baked, dir_path);
+    // Headless proof the writer matches the runtime loader + the router routes on it. It writes
+    // nothing, so packs only Periscope renders skip it with EFT_NAV_VERIFY=0.
+    if std::env::var("EFT_NAV_VERIFY").as_deref() == Ok("0") {
+        eprintln!("  [verify] skipped (EFT_NAV_VERIFY=0)");
+    } else {
+        self_check(&baked, dir_path);
+    }
     0
 }
 
