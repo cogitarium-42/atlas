@@ -366,7 +366,7 @@ Copying the source triangle's order is **not** sufficient - the clip can reverse
 ### Step 7 - per-decal caps
 
 - **Empty** (`len(faces) == 0`) → the decal is dropped from the output entirely (`extraction/intel/decal_project.py:267-269`).
-- **Too dense** (`len(faces) > MAX_TRIS_PER_DECAL = 4000`) → reported and skipped rather than silently doubling the pack. A projector enclosing terrain or foliage contributes an unbounded triangle count (`extraction/intel/decal_project.py:33-36`, `:270-272`).
+- **Too dense** (`len(faces) > MAX_TRIS_PER_DECAL = 4000`) → reported and skipped rather than silently doubling the pack. A projector enclosing terrain or foliage contributes an unbounded triangle count (`extraction/intel/decal_project.py:44-47`, `:340-346`). Clipping stops as soon as a decal passes the cap, since nothing of it ships.
 
 ---
 
@@ -560,9 +560,11 @@ All in `extraction/intel/decal_project.py:20-42`:
 | `DEPTH_REACH` | `2.5` | multiplier on `hy` for the depth clip and the loose candidate slab |
 | loose slab X/Z margin | `1.2` | `extraction/intel/decal_project.py:205` |
 | degenerate-triangle epsilon | `1e-12` | `extraction/intel/decal_project.py:215` |
-| degenerate-box epsilon | `1e-4` | `extraction/intel/decal_project.py:176` |
+| degenerate-box epsilon | `1e-4` | `extraction/intel/decal_project.py:204` |
 
 Diagnostics: `EFT_DECAL_TRACE=<GameObject name substring>` follows a single projector through every gate (`extraction/intel/extract_decals.py:332-342`); `EFT_DECAL_DEBUG=1` prints rejection reasons; `EFT_DECAL_FLAT=1` skips the bake and keeps flat quads for comparison (`extraction/intel/extract_decals.py:447`).
+
+Performance: the mesh bounding-box scan and the projection run in process pools, decals in spatial groups so each worker's mesh cache stays local; the main process writes every file and keeps the decal list in input order, so the output does not depend on the worker count. `EFT_DECAL_WORKERS` sets the count (default one per logical core; `1` runs in-process). On 16 logical cores Woods projects in 105 s, Customs in 78 s, Factory in 58 s.
 
 Reported counters: emitted / seen / bad payloads / unresolved materials / inactive-kept (`extraction/intel/extract_decals.py:458-460`) and baked / triangles / empty / too-dense (`extraction/intel/decal_project.py:298-299`). A healthy run has `bad payloads` and `unresolved materials` both small relative to `seen`; a large `unresolved materials` count with zero exceptions is invariant #19.
 

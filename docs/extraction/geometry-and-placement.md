@@ -447,7 +447,7 @@ The right-hand column is *(runtime-observed)* throughout: the invariants and the
 
 There is no single default rule - read each knob's truth test before setting it, because the tests differ.
 
-**Extraction:** `EFT_GAME_DATA`, `EFT_ASSETS_ROOT`, `EFT_TARKMAP_ROOT`, `EFT_TEXCACHE`/`EFT_TEXCACHE_DIR` (content-addressed PNG cache keyed on blake2b of the resolved source bytes + `WxH|format|N/A|pil<ver>`), `EFT_TEX_WORKERS`, `EFT_TERRAIN_GPU`/`EFT_ATLAS_EXE`, `EFT_TERRAIN_TILE_JOBS`, `EFT_JOBS`, `EFT_KEEP_STAGING`.
+**Extraction:** `EFT_GAME_DATA`, `EFT_ASSETS_ROOT`, `EFT_TARKMAP_ROOT`, `EFT_TEXCACHE`/`EFT_TEXCACHE_DIR` (content-addressed PNG cache keyed on blake2b of the resolved source bytes + `WxH|format|N/A|pil<ver>`), `EFT_TEX_WORKERS`, `EFT_COLLIDER_WORKERS`, `EFT_DECAL_WORKERS`, `EFT_TERRAIN_GPU`/`EFT_ATLAS_EXE`, `EFT_TERRAIN_TILE_JOBS`, `EFT_JOBS`, `EFT_KEEP_STAGING`.
 
 - `EFT_PNG_FAST` - **opt-in, off by default** (`:133-137`, "OPT-IN speed knob, NOT default"). It is read as `bool(os.environ.get("EFT_PNG_FAST"))`, so *any non-empty value enables it*, including the string `0`. Enabled it uses zlib level 1: still lossless, ~15-40 % larger output. To disable, unset the variable.
 - `EFT_TERRAIN_HOLES` - set to `0` to stop cutting terrain hole quads (`:738`). This changes geometry (§8.1: tunnels fill with solid ground), it is not a speed knob.
