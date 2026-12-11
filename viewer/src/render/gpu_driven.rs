@@ -6461,6 +6461,25 @@ fn make_dummy_texture(device: &RenderDevice, queue: &RenderQueue) -> (Texture, T
 /// non-sRGB format (an sRGB view would gamma-decode the vectors and wash out the perturbation).
 /// On any read/decode failure returns a 1x1 flat tangent normal (128,128,255 -> +Z) so the
 /// bindless index stays aligned with materials.json (a shifted index would normal-map the map wrong).
+/// Cache tag for BC5 normals; changed whenever the bytes fed to the encoder change, so an older
+/// cache entry for the same source file is not reused.
+const NORMAL_CACHE_EXT: &str = "bc5u";
+
+/// Unity's DXT5nm layout keeps a normal's X in alpha and Y in green, with red at 1. Unity's
+/// `UnpackNormal` reads x = r * a, so the game sees either layout; BC5 keeps only red and green,
+/// and the shader reads X from red. Read raw, these maps tilt every normal along +X, and decals
+/// using them (dirt, dust, footprints, scorch marks) shade near black. Red at its maximum
+/// everywhere is the signature; no plain normal map points wholly along +X.
+fn unpack_ag_normal(rgba: &mut [u8]) {
+    if !rgba.chunks_exact(4).all(|p| p[0] >= 250) {
+        return;
+    }
+    for p in rgba.chunks_exact_mut(4) {
+        p[0] = p[3];
+        p[3] = 255;
+    }
+}
+
 fn load_normal_texture(
     device: &RenderDevice,
     queue: &RenderQueue,
@@ -6469,7 +6488,7 @@ fn load_normal_texture(
     // Normal maps compress to BC5 (Rg, LINEAR): tangent XY in two dedicated interpolated channels
     // (Z reconstructed in the shader). Unlike BC3 — whose BC1-quality RGB565 block crushes the small
     // X/Y relief to flat — BC5 preserves the relief, at 8 bpp (4x smaller than the raw Rgba8 normals
-    // used to upload as: ~6.3 GB -> ~1.6 GB on lighthouse). Cached under .bc5c (the .bc3c albedo cache
+    // used to upload as: ~6.3 GB -> ~1.6 GB on lighthouse). Cached under NORMAL_CACHE_EXT (the .bc3c albedo cache
     // stores a DIFFERENT format, so the extensions must not be shared). Sync mirror of prepare_tex_cpu.
     let flat = |d: &RenderDevice, q: &RenderQueue| {
         upload_rgba8_linear(d, q, 1, 1, &[128u8, 128, 255, 255], "eft_normal_missing")
@@ -6478,7 +6497,7 @@ fn load_normal_texture(
         Ok(bytes) => {
             let hash = fnv64(&bytes);
             if bc_enabled(device) {
-                if let Some((w, h, mips, payload)) = texcache_read(hash, "bc5c") {
+                if let Some((w, h, mips, payload)) = texcache_read(hash, NORMAL_CACHE_EXT) {
                     return upload_bc5(device, queue, w, h, mips, &payload, "eft_normal");
                 }
             }
@@ -6486,12 +6505,13 @@ fn load_normal_texture(
                 warn!("gpu-driven Phase2b: normal '{path}' failed to decode; flat placeholder");
                 return flat(device, queue);
             };
-            let rgba = img.to_rgba8();
+            let mut rgba = img.to_rgba8();
+            unpack_ag_normal(&mut rgba);
             let (w, h) = rgba.dimensions();
             if bc_wanted(device, w, h) {
                 let (mips, chain) = build_mip_chain(w, h, &rgba);
                 let payload = bc5_compress_chain(w, h, mips, &chain);
-                texcache_write(hash, "bc5c", w, h, mips, &payload);
+                texcache_write(hash, NORMAL_CACHE_EXT, w, h, mips, &payload);
                 return upload_bc5(device, queue, w, h, mips, &payload, "eft_normal");
             }
             upload_rgba8_linear(device, queue, w.max(1), h.max(1), &rgba, "eft_normal")
@@ -7025,7 +7045,7 @@ fn prepare_tex_cpu(
 
 fn prepare_tex_cpu_inner(path: String, bc: bool, data_linear: bool, is_normal: bool, placeholder: [u8; 4]) -> TexCpu {
     // Cache is keyed by format extension so BC5 (normal) and BC3 (albedo) entries never collide.
-    let cache_ext = if is_normal { "bc5c" } else { "bc3c" };
+    let cache_ext = if is_normal { NORMAL_CACHE_EXT } else { "bc3c" };
     // Build the RGBA8 mip chain OFF-THREAD (the render thread just copies it) — mirrors what
     // `upload_rgba8_srgb/linear` did inline, moved here so a big data map can't stall a frame.
     let raw = |w: u32, h: u32, rgba: &[u8]| {
@@ -7063,7 +7083,10 @@ fn prepare_tex_cpu_inner(path: String, bc: bool, data_linear: bool, is_normal: b
                 warn!("gpu-driven: texture '{path}' failed to decode; using placeholder");
                 return raw(1, 1, &placeholder);
             };
-            let rgba = img.to_rgba8();
+            let mut rgba = img.to_rgba8();
+            if is_normal {
+                unpack_ag_normal(&mut rgba);
+            }
             let (w, h) = rgba.dimensions();
             // Same threshold as `bc_wanted` (feature already folded into `bc`): >= 64px each axis.
             if bc && w >= 64 && h >= 64 {
