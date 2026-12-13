@@ -42,7 +42,7 @@ lights_*.json) INTO the pack, and write pack-RELATIVE paths everywhere. The Rust
 dir; absolute (legacy dev) paths pass through untouched, so default builds are unchanged.
 manifest.datasetPath stays ABSOLUTE for provenance; "selfContained": true marks the mode.
 """
-import sys, os, time, json, glob, shutil, functools, math
+import sys, os, time, json, glob, shutil, functools, math, multiprocessing
 import numpy as np
 
 print = functools.partial(print, flush=True)
@@ -692,6 +692,101 @@ def _relativize_tl_manifest(path):
         json.dump(d1, open(path, 'w'), separators=(',', ':'))
 
 
+def _asm_workers():
+    """EFT_ASM_WORKERS: geometry processes for STEP 6. A digit sets it exactly (1 = in-process);
+    anything else = one per logical core."""
+    v = os.environ.get("EFT_ASM_WORKERS", "").strip()
+    if v.isdigit():
+        return max(1, int(v))
+    return max(1, os.cpu_count() or 1)
+
+
+def _recover_roles(mname, subs, tex):
+    """STEP 6's role recovery, in place on the subs of a group the build emits."""
+    # WATER recovery (correctness, map-agnostic): material-less+untextured lake/pond/river/ocean meshes -> water;
+    # any sub whose shader names water -> water (drainage pools / puddle sheets the cull restored under Water).
+    mnl = (mname or '').lower()
+    if any(w in mnl for w in ('water', 'lake', 'pond', 'river', 'ocean')):
+        for sb in subs:
+            if not (sb.get('sh') or '').strip() and not sb.get('tex'):
+                sb['role'] = 'water'; sb['sh'] = 'water'
+    for sb in subs:
+        if 'water' in (sb.get('sh') or '').lower() and sb.get('role') != 'water':
+            sb['role'] = 'water'
+    for sb in subs:
+        # UNIVERSAL alpha-coverage recovery - no shader lists, the texture data decides.
+        # Unity's RenderType tag gives the extractor an authoritative role, but CUSTOM EFT
+        # shaders (SpeedTreeEFT foliage, Cloth ground overlays, deferred one-offs) don't tag
+        # TransparentCutout and fell through to 'opaque' -> solid black cards/sheets. For any
+        # opaque textured sub whose alpha is NOT smoothness (smA - the game's own flag), ask
+        # the albedo's alpha histogram whether it is authored hole-coverage (alpha_coverage:
+        # Otsu bimodality + true-zero holes + opaque solid mode). Cutoff priority: the
+        # material's own authored _Cutoff (game data) over the histogram's Otsu split.
+        if (sb.get('role', 'opaque') == 'opaque' and not sb.get('smA')):
+            _otsu = tex.alpha_coverage(sb.get('tex'))
+            if _otsu is not None:
+                sb['role'] = 'cutout'
+                # ASYMMETRIC vs _build(), on purpose: role was OPAQUE, so this material's
+                # _Cutoff is a leftover the shader never evaluated. An authored 0.0 here
+                # carries no information -- the histogram split is the only real signal and
+                # wins. Honouring a 0.0 would turn the whole Otsu recovery into a no-op.
+                _auth = sb.get('cut')
+                sb['cut'] = float(_auth) if (_auth is not None and float(_auth) > 0.0) else float(_otsu)
+
+
+def _group_geometry(task):
+    """STEP 6's per-submesh geometry for one (mesh, material) group, run in a worker process.
+
+    `task` is (dataset, mesh name, one (n, skip, uv tiling, vert-paint) per sub, as the main
+    process resolved them). Returns ('missing' | 'nofaces' | 'ok', [(sub index, pos, nrm, uv,
+    inv, col)] for the subs that emit geometry, warnings to print), the arrays exactly as the
+    serial loop built them."""
+    ds, mname, specs = task
+    lo = load_obj(ds, mname)
+    if not lo:
+        return 'missing', None, []
+    V, VT, F = lo
+    if len(F) == 0:
+        return 'nofaces', None, []
+    vcol = load_vcol(ds, mname)
+    emitted, notes, f0 = [], [], 0
+    for index, (n, skip, uv_st, vp) in enumerate(specs):
+        n = (len(F) - f0) if n < 0 else n
+        if n <= 0 or f0 + n > len(F):
+            if f0 + n > len(F):
+                notes.append(f"[bevy] WARNING: submesh span overruns OBJ tris "
+                             f"({f0}+{n} > {len(F)}) - geometry silently dropped for this sub")
+            f0 += max(n, 0); continue
+        if skip: f0 += n; continue
+        cor = F[f0:f0 + n]; f0 += n
+        vi = cor[:, :, 0].reshape(-1); ti = cor[:, :, 1].reshape(-1)
+        pos = V[vi]
+        uvr = np.where(ti[:, None] >= 0, VT[np.clip(ti, 0, len(VT) - 1)], 0).astype(np.float32)
+        sx, sy, ox, oy = uv_st; uvr = uvr * [sx, sy] + [ox, oy]   # BAKE Unity _ST tiling
+        # V-FLIP: Unity UV origin is bottom-left; PNG rows + wgpu sampler are top-left. Baked here (textures
+        # are referenced in place and can't be pre-flipped). manifest.conventions.uvVFlipBaked records it so
+        # the loader does NOT re-flip. Applied AFTER tiling (texture-space flip, matches Unity tex2D fetch).
+        uvr[:, 1] = 1.0 - uvr[:, 1]
+        fn = np.cross(pos[1::3] - pos[0::3], pos[2::3] - pos[0::3]); fnr = np.repeat(fn, 3, 0)
+        key = np.concatenate([np.round(pos, 3), np.round(uvr, 3)], 1)
+        idx0, inv = _unique_rows(key)                      # F4: structured-void 1-D unique (== np.unique axis=0)
+        nv = int(inv.max()) + 1
+        nrm = _accumulate_normals(inv, fnr, nv)            # F4: bincount per-axis (== np.add.at, byte-identical)
+        ln = np.linalg.norm(nrm, axis=1, keepdims=True); nrm = (nrm / np.where(ln > 0, ln, 1)).astype(np.float32)
+        # COLOR_0 = vert-paint blend weights (do NOT collapse white/unpainted). Non-vp -> opaque white.
+        if vp:
+            if vcol is not None and len(vcol) == len(V):
+                cc = vcol[vi][idx0].astype(np.float32)
+            else:
+                cc = np.zeros((len(idx0), 4), np.float32); cc[:, 0] = 1.0; cc[:, 3] = 1.0
+            col8 = np.clip(np.rint(np.clip(cc, 0.0, 1.0) * 255.0), 0, 255).astype(np.uint8)
+        else:
+            col8 = np.full((len(idx0), 4), 255, np.uint8)
+        emitted.append((index, pos[idx0].astype(np.float32), nrm, uvr[idx0].astype(np.float32),
+                        inv.astype(np.uint32), col8))
+    return 'ok', emitted, notes
+
+
 def main():
     argv = sys.argv[1:]
     MAP = argv[0] if argv and not argv[0].startswith('-') else 'interchange'
@@ -936,7 +1031,6 @@ def main():
 
     # ---- STEP 6: build geometry + instances ------------------------------------------------------------------
     MF = MaterialFactory(DS)
-    obj_cache = {}
     vbuf = bytearray(); ibuf = bytearray()                 # meshes.bin = all verts, then all u32 indices
     meshes_meta = []                                       # per-mesh manifest records (idxOffset patched later)
     inst_records = []                                      # (affine12, meshId, lodGroup, lodIndex, rootId, flags)
@@ -962,92 +1056,41 @@ def main():
     skip_missing = skip_nofaces = skip_nosubs = 0
     skip_inst = 0
     skipped_examples = []
-    for gi, mkey in enumerate(groups):
+    # Role recovery and the skip decisions run here, on copies, in group order; the geometry runs in
+    # worker processes; material ids are handed out below in the serial loop's order, so the pack
+    # is byte-identical to the one-process build. A group's recovered roles reach its subs only if
+    # it emits, as before.
+    recovered, tasks = [], []
+    for mkey in groups:
+        subs = [dict(sb) for sb in by_mesh[mkey][0]['subs']]
+        _recover_roles(mkey[0], subs, tex)
+        recovered.append(subs)
+        tasks.append((DS, mkey[0], [
+            (sb.get('n', -1), bool(sb.get('drop_nm_decal') or not CULLS.keep_submesh(sb)),
+             sb.get('uv', [1, 1, 0, 0]), bool(sb.get('vp')))
+            for sb in subs]))
+    workers = _asm_workers()
+    pool = multiprocessing.Pool(workers) if workers > 1 else None
+    geometry = pool.imap(_group_geometry, tasks, chunksize=8) if pool else map(_group_geometry, tasks)
+    for gi, (mkey, (status, emitted, notes)) in enumerate(zip(groups, geometry)):
         mname = mkey[0]
-        if mname not in obj_cache:
-            obj_cache[mname] = (load_obj(DS, mname), load_vcol(DS, mname))
-        lo, vcol = obj_cache[mname]
-        if not lo:
+        if status == 'missing':
             skip_missing += 1; skip_inst += len(by_mesh[mkey])
             if len(skipped_examples) < 5: skipped_examples.append(f"{mname} (missing)")
             continue
-        V, VT, F = lo
-        if len(F) == 0:
+        if status == 'nofaces':
             skip_nofaces += 1; skip_inst += len(by_mesh[mkey])
             if len(skipped_examples) < 5: skipped_examples.append(f"{mname} (0 faces)")
             continue
         subs = by_mesh[mkey][0]['subs']                    # consistent across the group (same material signature)
-
-        # WATER recovery (correctness, map-agnostic): material-less+untextured lake/pond/river/ocean meshes -> water;
-        # any sub whose shader names water -> water (drainage pools / puddle sheets the cull restored under Water).
-        mnl = (mname or '').lower()
-        if any(w in mnl for w in ('water', 'lake', 'pond', 'river', 'ocean')):
-            for sb in subs:
-                if not (sb.get('sh') or '').strip() and not sb.get('tex'):
-                    sb['role'] = 'water'; sb['sh'] = 'water'
-        for sb in subs:
-            if 'water' in (sb.get('sh') or '').lower() and sb.get('role') != 'water':
-                sb['role'] = 'water'
+        for sb, fixed in zip(subs, recovered[gi]):
+            sb.update(fixed)
         is_terrain = any((s.get('sh') or '') == 'terrain' for s in subs) or by_mesh[mkey][0].get('kind') == 'terrain'
-
-        # ---- per-submesh dedup / smooth-normal build (objio + the assemble geometry loop -- verbatim math) ----
-        pending = []; f0 = 0
-        for sb in subs:
-            # UNIVERSAL alpha-coverage recovery - no shader lists, the texture data decides.
-            # Unity's RenderType tag gives the extractor an authoritative role, but CUSTOM EFT
-            # shaders (SpeedTreeEFT foliage, Cloth ground overlays, deferred one-offs) don't tag
-            # TransparentCutout and fell through to 'opaque' -> solid black cards/sheets. For any
-            # opaque textured sub whose alpha is NOT smoothness (smA - the game's own flag), ask
-            # the albedo's alpha histogram whether it is authored hole-coverage (alpha_coverage:
-            # Otsu bimodality + true-zero holes + opaque solid mode). Cutoff priority: the
-            # material's own authored _Cutoff (game data) over the histogram's Otsu split.
-            if (sb.get('role', 'opaque') == 'opaque' and not sb.get('smA')):
-                _otsu = tex.alpha_coverage(sb.get('tex'))
-                if _otsu is not None:
-                    sb['role'] = 'cutout'
-                    # ASYMMETRIC vs _build(), on purpose: role was OPAQUE, so this material's
-                    # _Cutoff is a leftover the shader never evaluated. An authored 0.0 here
-                    # carries no information -- the histogram split is the only real signal and
-                    # wins. Honouring a 0.0 would turn the whole Otsu recovery into a no-op.
-                    _auth = sb.get('cut')
-                    sb['cut'] = float(_auth) if (_auth is not None and float(_auth) > 0.0) else float(_otsu)
-            n = sb.get('n', -1); n = (len(F) - f0) if n < 0 else n
-            if n <= 0 or f0 + n > len(F):
-                if f0 + n > len(F):
-                    print(f"[bevy] WARNING: submesh span overruns OBJ tris "
-                          f"({f0}+{n} > {len(F)}) - geometry silently dropped for this sub")
-                f0 += max(n, 0); continue
-            # Skip-but-consume: shadow / billboard-LOD / fog / proxy subs, plus the normal-map-albedo
-            # decals marked in STEP 2. `f0 += n` MUST happen for every skipped sub or the remaining
-            # subs read shifted face ranges (see STEP 2).
-            if sb.get('drop_nm_decal') or not CULLS.keep_submesh(sb): f0 += n; continue
-            cor = F[f0:f0 + n]; f0 += n
-            vi = cor[:, :, 0].reshape(-1); ti = cor[:, :, 1].reshape(-1)
-            pos = V[vi]
-            uvr = np.where(ti[:, None] >= 0, VT[np.clip(ti, 0, len(VT) - 1)], 0).astype(np.float32)
-            sx, sy, ox, oy = sb.get('uv', [1, 1, 0, 0]); uvr = uvr * [sx, sy] + [ox, oy]   # BAKE Unity _ST tiling
-            # V-FLIP: Unity UV origin is bottom-left; PNG rows + wgpu sampler are top-left. Baked here (textures
-            # are referenced in place and can't be pre-flipped). manifest.conventions.uvVFlipBaked records it so
-            # the loader does NOT re-flip. Applied AFTER tiling (texture-space flip, matches Unity tex2D fetch).
-            uvr[:, 1] = 1.0 - uvr[:, 1]
-            fn = np.cross(pos[1::3] - pos[0::3], pos[2::3] - pos[0::3]); fnr = np.repeat(fn, 3, 0)
-            key = np.concatenate([np.round(pos, 3), np.round(uvr, 3)], 1)
-            idx0, inv = _unique_rows(key)                      # F4: structured-void 1-D unique (== np.unique axis=0)
-            nv = int(inv.max()) + 1
-            nrm = _accumulate_normals(inv, fnr, nv)            # F4: bincount per-axis (== np.add.at, byte-identical)
-            ln = np.linalg.norm(nrm, axis=1, keepdims=True); nrm = (nrm / np.where(ln > 0, ln, 1)).astype(np.float32)
-            # COLOR_0 = vert-paint blend weights (do NOT collapse white/unpainted). Non-vp -> opaque white.
-            if sb.get('vp'):
-                if vcol is not None and len(vcol) == len(V):
-                    cc = vcol[vi][idx0].astype(np.float32)
-                else:
-                    cc = np.zeros((len(idx0), 4), np.float32); cc[:, 0] = 1.0; cc[:, 3] = 1.0
-                col8 = np.clip(np.rint(np.clip(cc, 0.0, 1.0) * 255.0), 0, 255).astype(np.uint8)
-            else:
-                col8 = np.full((len(idx0), 4), 255, np.uint8)
-            matId = MF.get(sb)
-            pending.append({"mat": matId, "pos": pos[idx0].astype(np.float32), "nrm": nrm,
-                            "uv": uvr[idx0].astype(np.float32), "inv": inv.astype(np.uint32), "col": col8})
+        for note in notes:
+            print(note)
+        pending = []
+        for index, pos, nrm, uv, inv, col8 in emitted:
+            pending.append({"mat": MF.get(subs[index]), "pos": pos, "nrm": nrm, "uv": uv, "inv": inv, "col": col8})
         if not pending:
             skip_nosubs += 1; skip_inst += len(by_mesh[mkey])
             if len(skipped_examples) < 5: skipped_examples.append(f"{mname} (no drawable submesh)")
@@ -1102,6 +1145,9 @@ def main():
         if gi % 2000 == 0:
             print(f"[bevy]   {gi}/{len(groups)} groups  utris={utris/1e6:.1f}M  "
                   f"vbuf={len(vbuf)/1e6:.0f}MB ({time.time()-t0:.0f}s)")
+
+    if pool:
+        pool.close(); pool.join()
 
     if skip_missing or skip_nofaces or skip_nosubs:
         print(f"[bevy] DREW NOTHING: {skip_inst:,} instance(s) over {skip_missing + skip_nofaces + skip_nosubs:,} "
