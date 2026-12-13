@@ -202,7 +202,10 @@ def _project_group(group):
 
 def _project_one(di, dec, recv):
     """Bake one decal against `recv`. Returns None for an unusable box, "empty", "heavy", or
-    (face count, OBJ text, COLOR_0 array or None)."""
+    (face count, OBJ text, COLOR_0 array or None).
+
+    `atlas project-decals` (viewer/src/decal_project.rs) ports this and the receiver setup in
+    `_project_here` to the same bytes, and is what the pack build runs: change both together."""
     m = dec["m"]
     # The projector lives in the same conjugated frame as the geometry it paints.
     Md = G3 @ np.array([[m[0], m[1], m[2]], [m[4], m[5], m[6]], [m[8], m[9], m[10]]], np.float64) @ G3
@@ -377,24 +380,64 @@ def _project_one(di, dec, recv):
     return len(faces_out), "".join(lines), vc
 
 
-def project_decals(dataset, decals, log=print):
-    """Bake every decal against the dataset's own geometry. Returns the surviving instances."""
+def _atlas_exe():
+    """The atlas binary hosting `project-decals`, or None. EFT_DECAL_RUST=0 keeps projection here."""
+    if os.environ.get("EFT_DECAL_RUST", "1").strip() == "0":
+        return None
+    p = os.environ.get("EFT_ATLAS_EXE", "").strip()
+    if p and os.path.isfile(p):
+        return p
+    p = os.path.join(_ROOT, "target", "release", "atlas.exe" if os.name == "nt" else "atlas")
+    return p if os.path.isfile(p) else None
+
+
+def _project_rust(exe, dataset, used, names, decals, log):
+    """Per-decal results from `atlas project-decals`, which writes the same files as
+    `_project_one` (byte-identical); None if it fails, so the caller projects here instead."""
     import json
+    import subprocess
+    import tempfile
+
+    mesh_ix = {n: i for i, n in enumerate(names)}
+    subs = [(d.get("subs") or [{}])[0] for d in decals]
+    try:
+        with tempfile.TemporaryDirectory(prefix="decals_") as tmp:
+            job = os.path.join(tmp, "job.npz")
+            names_p = os.path.join(tmp, "names.json")
+            out_p = os.path.join(tmp, "result.json")
+            np.savez(job,
+                     inst_mesh=np.asarray([mesh_ix[it["mesh"]] for it in used], np.int64),
+                     inst_m=np.asarray([it["m"] for it in used], np.float64).reshape(len(used), 16),
+                     dec_m=np.asarray([d["m"] for d in decals], np.float64).reshape(len(decals), 16),
+                     dec_feather=np.asarray([bool(s.get("vp")) for s in subs], np.int64),
+                     dec_peak=np.asarray([float(s.get("featherOpacity", 1.0) or 1.0) for s in subs],
+                                         np.float64),
+                     dec_power=np.asarray([float(s.get("normalPower", 1.0) or 1.0) for s in subs],
+                                          np.float64))
+            with open(names_p, "w", encoding="utf-8") as f:
+                json.dump(names, f)
+            proc = subprocess.run([exe, "project-decals", dataset, "--job", job, "--names", names_p,
+                                   "--output", out_p], capture_output=True, text=True,
+                                  encoding="utf-8", errors="replace")
+            for line in (proc.stderr or "").splitlines():
+                log(line)
+            if proc.returncode != 0:
+                log("  [decals] atlas project-decals exited %d - projecting in Python"
+                    % proc.returncode)
+                return None
+            with open(out_p, encoding="utf-8") as f:
+                res = json.load(f)["results"]
+    except Exception as e:
+        log("  [decals] atlas project-decals failed (%s) - projecting in Python" % e)
+        return None
+    return res if len(res) == len(decals) else None
+
+
+def _project_here(decals, used, names, paths, mesh_dir, workers):
+    """Per-decal results of projecting in this process and its pool; None without usable
+    receivers."""
     import multiprocessing
 
-    scene_p = os.path.join(dataset, "scene.json")
-    if not os.path.isfile(scene_p):
-        log("  [decals] no scene.json - cannot project; keeping flat quads")
-        return decals
-    scene = json.load(open(scene_p, encoding="utf-8"))
-    inst = scene.get("instances") or []
-    mesh_dir = os.path.join(dataset, "meshes")
-    workers = _decal_workers()
-
-    log("  [decals] projecting %d decal(s) against %d instance(s)" % (len(decals), len(inst)))
-    used = [it for it in inst if it.get("mesh") and it.get("m") and not it.get("drop")]
-    names = list(dict.fromkeys(it["mesh"] for it in used))
-    paths = [os.path.join(mesh_dir, n) for n in names]
     # World AABB per instance, from the mesh's local AABB through its matrix.
     if workers > 1:
         with multiprocessing.Pool(workers) as pool:
@@ -432,8 +475,7 @@ def project_decals(dataset, decals, log=print):
         keep_M3.append(M3)
         keep_T.append(T)
     if not keep_mesh:
-        log("  [decals] no usable instance geometry - keeping flat quads")
-        return decals
+        return None
     recv = {"paths": paths, "mesh": np.asarray(keep_mesh, np.int64),
             "M3": np.asarray(keep_M3, np.float64), "T": np.asarray(keep_T, np.float64),
             "centers": np.asarray(centers, np.float64), "radii": np.asarray(radii, np.float64)}
@@ -467,6 +509,33 @@ def project_decals(dataset, decals, log=print):
         _init_receivers(recv)
         for di, dec in enumerate(decals):
             write(di, _project_one(di, dec, _RECV))
+    return res
+
+
+def project_decals(dataset, decals, log=print):
+    """Bake every decal against the dataset's own geometry. Returns the surviving instances."""
+    import json
+
+    scene_p = os.path.join(dataset, "scene.json")
+    if not os.path.isfile(scene_p):
+        log("  [decals] no scene.json - cannot project; keeping flat quads")
+        return decals
+    scene = json.load(open(scene_p, encoding="utf-8"))
+    inst = scene.get("instances") or []
+    mesh_dir = os.path.join(dataset, "meshes")
+    workers = _decal_workers()
+
+    log("  [decals] projecting %d decal(s) against %d instance(s)" % (len(decals), len(inst)))
+    used = [it for it in inst if it.get("mesh") and it.get("m") and not it.get("drop")]
+    names = list(dict.fromkeys(it["mesh"] for it in used))
+    paths = [os.path.join(mesh_dir, n) for n in names]
+    exe = _atlas_exe()
+    res = _project_rust(exe, dataset, used, names, decals, log) if exe and decals else None
+    if res is None:
+        res = _project_here(decals, used, names, paths, mesh_dir, workers)
+    if res is None:
+        log("  [decals] no usable instance geometry - keeping flat quads")
+        return decals
 
     out = []
     baked = 0
