@@ -1109,62 +1109,101 @@ impl Bvh {
             };
         }
         // Per-triangle centroid XZ for split ordering.
-        let cx: Vec<f32> = tris.iter().map(|t| (t.a.x + t.b.x + t.c.x) / 3.0).collect();
-        let cz: Vec<f32> = tris.iter().map(|t| (t.a.z + t.b.z + t.c.z) / 3.0).collect();
-        let mut idx: Vec<u32> = (0..n as u32).collect();
+        let cx: Vec<f32> = tris.par_iter().map(|t| (t.a.x + t.b.x + t.c.x) / 3.0).collect();
+        let cz: Vec<f32> = tris.par_iter().map(|t| (t.a.z + t.b.z + t.c.z) / 3.0).collect();
+        let mut idx: Vec<u32> = (0..n as u32).into_par_iter().collect();
 
+        // Every split is at the midpoint of its range, so the tree's shape, and with it each
+        // node's index and range, depends only on `n`. Lay it out first in the order a serial
+        // depth-first build allocates nodes (children of a node at consecutive indices, right
+        // subtree visited first), then fill bounds and partition subtrees in parallel.
         let mut nodes: Vec<BvhNode> = Vec::with_capacity(2 * (n / LEAF_MAX).max(1) + 8);
-        nodes.push(BvhNode {
-            min: Vec3::ZERO,
-            max: Vec3::ZERO,
-            start: 0,
-            count: 0,
-        });
-        // Explicit work stack (no recursion → no stack-overflow risk under panic=abort).
+        nodes.push(BvhNode { min: Vec3::ZERO, max: Vec3::ZERO, start: 0, count: 0 });
         let mut stack: Vec<(usize, usize, usize)> = vec![(0usize, 0usize, n)];
         while let Some((node, lo, hi)) = stack.pop() {
-            let mut mn = Vec3::splat(f32::INFINITY);
-            let mut mx = Vec3::splat(f32::NEG_INFINITY);
-            for &ti in &idx[lo..hi] {
-                let t = &tris[ti as usize];
-                mn = mn.min(t.a).min(t.b).min(t.c);
-                mx = mx.max(t.a).max(t.b).max(t.c);
-            }
             let count = hi - lo;
             if count <= LEAF_MAX {
-                nodes[node] = BvhNode {
-                    min: mn,
-                    max: mx,
-                    start: lo as u32,
-                    count: count as u32,
-                };
+                nodes[node].start = lo as u32;
+                nodes[node].count = count as u32;
                 continue;
             }
-            // Split on the wider of X/Z (the axes that matter for vertical-ray XZ pruning).
-            let use_x = (mx.x - mn.x) >= (mx.z - mn.z);
-            let key = |ti: u32| -> f32 {
-                if use_x {
-                    cx[ti as usize]
-                } else {
-                    cz[ti as usize]
-                }
-            };
             let mid = (lo + hi) / 2;
-            idx[lo..hi].select_nth_unstable_by(mid - lo, |&x, &y| key(x).total_cmp(&key(y)));
             let l = nodes.len();
-            nodes.push(BvhNode { min: mn, max: mx, start: 0, count: 0 });
-            nodes.push(BvhNode { min: mn, max: mx, start: 0, count: 0 });
-            nodes[node] = BvhNode {
-                min: mn,
-                max: mx,
-                start: l as u32,
-                count: 0,
-            };
+            nodes.push(BvhNode { min: Vec3::ZERO, max: Vec3::ZERO, start: 0, count: 0 });
+            nodes.push(BvhNode { min: Vec3::ZERO, max: Vec3::ZERO, start: 0, count: 0 });
+            nodes[node].start = l as u32;
             stack.push((l, lo, mid));
             stack.push((l + 1, mid, hi));
         }
+
+        let shape_starts: Vec<u32> = nodes.iter().map(|n| n.start).collect();
+        let shape_leaf: Vec<bool> = nodes.iter().map(|n| n.count > 0).collect();
+        struct Out(*mut BvhNode);
+        unsafe impl Sync for Out {}
+        let out = Out(nodes.as_mut_ptr());
+
+        // Writes only nodes[node] and recurses into disjoint subtrees and disjoint idx ranges.
+        fn fill(
+            node: usize,
+            idx: &mut [u32],
+            tris: &[Tri],
+            cx: &[f32],
+            cz: &[f32],
+            starts: &[u32],
+            leaf: &[bool],
+            out: &Out,
+        ) {
+            let (mn, mx) = if idx.len() >= 1 << 16 {
+                idx.par_iter()
+                    .fold(
+                        || (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+                        |(mn, mx), &ti| {
+                            let t = &tris[ti as usize];
+                            (mn.min(t.a).min(t.b).min(t.c), mx.max(t.a).max(t.b).max(t.c))
+                        },
+                    )
+                    .reduce(
+                        || (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+                        |a, b| (a.0.min(b.0), a.1.max(b.1)),
+                    )
+            } else {
+                let mut mn = Vec3::splat(f32::INFINITY);
+                let mut mx = Vec3::splat(f32::NEG_INFINITY);
+                for &ti in idx.iter() {
+                    let t = &tris[ti as usize];
+                    mn = mn.min(t.a).min(t.b).min(t.c);
+                    mx = mx.max(t.a).max(t.b).max(t.c);
+                }
+                (mn, mx)
+            };
+            unsafe {
+                (*out.0.add(node)).min = mn;
+                (*out.0.add(node)).max = mx;
+            }
+            if leaf[node] {
+                return;
+            }
+            // Split on the wider of X/Z (the axes that matter for vertical-ray XZ pruning).
+            let use_x = (mx.x - mn.x) >= (mx.z - mn.z);
+            let key = |ti: u32| -> f32 { if use_x { cx[ti as usize] } else { cz[ti as usize] } };
+            let mid = idx.len() / 2;
+            idx.select_nth_unstable_by(mid, |&x, &y| key(x).total_cmp(&key(y)));
+            let (a, b) = idx.split_at_mut(mid);
+            let l = starts[node] as usize;
+            if a.len() + b.len() >= 1 << 12 {
+                rayon::join(
+                    || fill(l, a, tris, cx, cz, starts, leaf, out),
+                    || fill(l + 1, b, tris, cx, cz, starts, leaf, out),
+                );
+            } else {
+                fill(l, a, tris, cx, cz, starts, leaf, out);
+                fill(l + 1, b, tris, cx, cz, starts, leaf, out);
+            }
+        }
+        fill(0, &mut idx, &tris, &cx, &cz, &shape_starts, &shape_leaf, &out);
+
         // Reorder triangles into leaf (idx) order so leaf ranges index `tris` directly.
-        let tris_ordered: Vec<Tri> = idx.iter().map(|&i| tris[i as usize]).collect();
+        let tris_ordered: Vec<Tri> = idx.par_iter().map(|&i| tris[i as usize]).collect();
         Bvh {
             nodes,
             tris: tris_ordered,
@@ -2374,10 +2413,18 @@ pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
     let wc_half = res * 0.5 + PLAYER_RADIUS;
     // Runs over whatever `heights` currently holds. It has to be repeatable because pruning below
     // changes `heights`, and every bit in `blk` encodes a test against a SPECIFIC neighbour layer.
-    let capsule_pass = |heights: &[f32], blk: &mut [u8], wall_cell: &mut [u8]| {
+    // `only` limits it to the cells it marks; the others keep their values.
+    let capsule_pass = |heights: &[f32], blk: &mut [u8], wall_cell: &mut [u8], only: Option<&[bool]>| {
         blk.par_chunks_mut(k).zip(wall_cell.par_iter_mut()).enumerate().for_each_init(
             || Vec::<u32>::with_capacity(64),
             |wstack, (c, (bout, wc))| {
+                if let Some(only) = only {
+                    if !only[c] {
+                        return;
+                    }
+                    bout.fill(0);
+                    *wc = 0;
+                }
                 let ix = c % nx;
                 let iz = c / nx;
                 let cx = min_x + ix as f32 * res;
@@ -2451,7 +2498,7 @@ pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
         );
     };
     if blk_on && !wall_bvh.tris.is_empty() {
-        capsule_pass(&heights, &mut blk, &mut wall_cell);
+        capsule_pass(&heights, &mut blk, &mut wall_cell, None);
     }
     let blocked_edges = blk.iter().map(|b| b.count_ones() as usize).sum::<usize>();
     let wall_cells = wall_cell.iter().filter(|&&w| w != 0).count();
@@ -2474,6 +2521,7 @@ pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
     //
     // Run AFTER the capsule pass so connectivity is measured over the edges the ROUTER will
     // actually traverse (blocked edges included), not over raw floor adjacency.
+    let pre_prune = heights.clone();
     let n_pruned = prune_small_regions(&mut heights, &door, &mut blk, nx, nz, k, res);
     if n_pruned > 0 {
         let a = agent();
@@ -2492,16 +2540,33 @@ pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
         // through a wall from a pass that was meant to prevent them, and it is not hypothetical:
         // it is the single crossing that survived on streets at [-302.5, 3.4, 235.7].
         if blk_on && !wall_bvh.tris.is_empty() {
+            // A cell's bits and wall flag depend only on its own column and its 8 neighbours', so
+            // only cells next to a pruned column can change.
             let t_re = Instant::now();
-            for b in blk.iter_mut() {
-                *b = 0;
-            }
-            for w in wall_cell.iter_mut() {
-                *w = 0;
-            }
-            capsule_pass(&heights, &mut blk, &mut wall_cell);
+            let changed: Vec<bool> = (0..cells)
+                .into_par_iter()
+                .map(|c| {
+                    let r = c * k..(c + 1) * k;
+                    heights[r.clone()].iter().zip(&pre_prune[r]).any(|(a, b)| a.to_bits() != b.to_bits())
+                })
+                .collect();
+            let dirty: Vec<bool> = (0..cells)
+                .into_par_iter()
+                .map(|c| {
+                    let (ix, iz) = ((c % nx) as i64, (c / nx) as i64);
+                    (-1..=1i64).any(|dz| {
+                        (-1..=1i64).any(|dx| {
+                            let (jx, jz) = (ix + dx, iz + dz);
+                            jx >= 0 && jz >= 0 && jx < nx as i64 && jz < nz as i64
+                                && changed[jz as usize * nx + jx as usize]
+                        })
+                    })
+                })
+                .collect();
+            let n_dirty = dirty.iter().filter(|&&d| d).count();
+            capsule_pass(&heights, &mut blk, &mut wall_cell, Some(&dirty));
             eprintln!(
-                "  nav-bake: capsule pass re-run on the pruned grid: {} blocked edge-bits, {} wall cells in {:.2}s",
+                "  nav-bake: capsule pass re-run on {n_dirty} cell(s) around the pruned ones: {} blocked edge-bits, {} wall cells in {:.2}s",
                 blk.iter().map(|b| b.count_ones() as usize).sum::<usize>(),
                 wall_cell.iter().filter(|&&w| w != 0).count(),
                 t_re.elapsed().as_secs_f32()
