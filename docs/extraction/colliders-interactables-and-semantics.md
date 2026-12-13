@@ -34,11 +34,13 @@ The render pack is built from MeshRenderers, so it holds only geometry you can s
 
 Fields drop between tiers. `colliders.json` carries `go`, `root`, `lv`, `nav_area` and `convex`; the pack record tuple at `eft_pipeline/assemble_bevy.py:1239` is `(aff, kind, mid, ctr, shape, lyr, flags)` - **all five of those fields are discarded at pack time**. A consumer that needs per-collider names, source level, nav-area override or convexity must read the dataset JSON, not the pack.
 
+Levels are extracted in parallel processes, largest first (`EFT_COLLIDER_WORKERS`, default one per logical core; `1` runs in-process). A level shares nothing with another: mesh exports are keyed and named by level. Records are merged in the requested level order, so `colliders.json` does not depend on the worker count. On 16 logical cores Customs takes 30 s instead of 135, Woods 25 s instead of 59; Woods' largest level alone takes 21 s.
+
 ---
 
 ## 2. Dataset tier: `colliders.json`
 
-UTF-8 JSON, written with `separators=(",", ":")` (`extraction/unity/eft_extract_colliders.py:404-406`). Top level:
+UTF-8 JSON, written with `separators=(",", ":")` (`extraction/unity/eft_extract_colliders.py:450-452`). Top level:
 
 ```
 {"colliders": [ <record>, ... ],
@@ -46,11 +48,11 @@ UTF-8 JSON, written with `separators=(",", ":")` (`extraction/unity/eft_extract_
  "layers":    {"<layer index as string>": "<TagManager layer name>"}}
 ```
 
-`layers` comes from `globalgamemanagers`'s TagManager, an engine type with a hardcoded type tree, so it reads despite encrypted IL2CPP metadata (`extraction/unity/eft_extract_colliders.py:423-438`). Unnamed layers are omitted entirely. Known EFT indices (`extraction/unity/eft_extract_colliders.py:38-39`): 9 `DoorLowPolyCollider`, 11 `Terrain`, 12 `HighPolyCollider`, 13 `Triggers`, 18 `LowPolyCollider`, 26 `Foliage`, 29 `LevelBorder`, 30 `TransparentCollider`, 31 `Grass`. Do not hardcode these; resolve by name from `layers`.
+`layers` comes from `globalgamemanagers`'s TagManager, an engine type with a hardcoded type tree, so it reads despite encrypted IL2CPP metadata (`extraction/unity/eft_extract_colliders.py:469-484`). Unnamed layers are omitted entirely. Known EFT indices (`extraction/unity/eft_extract_colliders.py:38-39`): 9 `DoorLowPolyCollider`, 11 `Terrain`, 12 `HighPolyCollider`, 13 `Triggers`, 18 `LowPolyCollider`, 26 `Foliage`, 29 `LevelBorder`, 30 `TransparentCollider`, 31 `Grass`. Do not hardcode these; resolve by name from `layers`.
 
 ### Record fields
 
-Every record (`extraction/unity/eft_extract_colliders.py:344-383`):
+Every record (`extraction/unity/eft_extract_colliders.py:331-370`):
 
 | Key | Type | Present | Meaning |
 |---|---|---|---|
@@ -65,7 +67,7 @@ Every record (`extraction/unity/eft_extract_colliders.py:344-383`):
 | `mesh` | string | mesh only | OBJ filename in `<dataset>/meshes/` |
 | `convex` | bool | mesh only | Unity `m_Convex` |
 | `go` | string | always | the collider GameObject's own `m_Name` |
-| `root` | string | always | name of the TOPMOST named ancestor (`root_of`, `extraction/unity/eft_extract_colliders.py:211-222`) |
+| `root` | string | always | name of the TOPMOST named ancestor (`root_of`, `extraction/unity/eft_extract_colliders.py:196-207`) |
 | `lyr` | int | always | GameObject `m_Layer` |
 | `vis` | bool | always | the GameObject also owns a MeshRenderer/SkinnedMeshRenderer |
 | `trig` | true | only when true | `m_IsTrigger` |
@@ -76,13 +78,13 @@ Absent `trig`/`nav_ignore` means false. Absent `nav_area` means "no override" - 
 
 ### The world matrix `m`
 
-Built by the memoised father-chain walk at `extraction/unity/eft_extract_colliders.py:164-178`. Each local matrix is `trs(t)` from `extraction/unity/eft_scene_extract.py:35-40`: `M[:3,:3] = quat_to_mat(m_LocalRotation) @ diag(m_LocalScale)`, `M[:3,3] = m_LocalPosition`. Composition is `W = M_root @ … @ M_leaf`, i.e. full 4×4 father-chain multiplication. It is **raw Unity** - left-handed, Y-up, metres. No handedness flip is applied here; the assembler owns that (`extraction/unity/eft_extract_colliders.py:24-27`).
+Built by the memoised father-chain walk at `extraction/unity/eft_extract_colliders.py:149-163`. Each local matrix is `trs(t)` from `extraction/unity/eft_scene_extract.py:35-40`: `M[:3,:3] = quat_to_mat(m_LocalRotation) @ diag(m_LocalScale)`, `M[:3,3] = m_LocalPosition`. Composition is `W = M_root @ … @ M_leaf`, i.e. full 4×4 father-chain multiplication. It is **raw Unity** - left-handed, Y-up, metres. No handedness flip is applied here; the assembler owns that (`extraction/unity/eft_extract_colliders.py:24-27`).
 
 Row-major flatten means element `(r, c)` is at index `r*4 + c`; translation lands at indices 3, 7, 11.
 
 ### Skips
 
-Six drop paths, four of them counted. The `skipped` dict (`extraction/unity/eft_extract_colliders.py:318`) counts `disabled` (`m_Enabled == 0`, `:332-334`), `inactive` (any ancestor with `m_IsActive` false, `:335-337`), `no_transform` (no Transform on the GameObject, `:338-341`) and `no_mesh` (a MeshCollider whose mesh export failed, `:365-367`), and is printed per level at `:388`. Two further drops are silent and appear in no counter: a collider whose `o.read_typetree()` raises (`:323-326`), and one whose `m_GameObject.m_PathID` is 0 or absent (`:327-329`). A level whose emitted count undershoots its `COLLIDER_TYPES` object count by more than the printed `skipped` totals lost the difference to those two.
+Six drop paths, four of them counted. The `skipped` dict (`extraction/unity/eft_extract_colliders.py:305`) counts `disabled` (`m_Enabled == 0`, `:332-334`), `inactive` (any ancestor with `m_IsActive` false, `:335-337`), `no_transform` (no Transform on the GameObject, `:338-341`) and `no_mesh` (a MeshCollider whose mesh export failed, `:365-367`), and is printed per level at `:388`. Two further drops are silent and appear in no counter: a collider whose `o.read_typetree()` raises (`:323-326`), and one whose `m_GameObject.m_PathID` is 0 or absent (`:327-329`). A level whose emitted count undershoots its `COLLIDER_TYPES` object count by more than the printed `skipped` totals lost the difference to those two.
 
 **Triggers are never dropped** - they are flagged and shipped so a consumer can use them (slow volumes, water, splash).
 
@@ -96,7 +98,7 @@ Interning key is `(lv, file_id, path_id)`. Files land in the SAME `meshes/` dire
 
 ### NavMeshModifier payload decode
 
-The MonoBehaviour raw payload layout used at `extraction/unity/eft_extract_colliders.py:266-288`, all little-endian:
+The MonoBehaviour raw payload layout used at `extraction/unity/eft_extract_colliders.py:251-273`, all little-endian:
 
 ```
 byte  0  int32   m_GameObject.m_FileID
@@ -245,7 +247,7 @@ Mesh vertices are already in the G-applied local frame (X-negated by `mesh.expor
 
 ## 6. Convex vs concave
 
-`m_Convex` is read and recorded per MeshCollider at `extraction/unity/eft_extract_colliders.py:370` as `rec["convex"]`, and it goes no further. `assemble_bevy` never reads the key; the pack record has no field for it; `colliders.bin` has no bit for it; `viewer/src/eftpack.rs` does not deserialise it.
+`m_Convex` is read and recorded per MeshCollider at `extraction/unity/eft_extract_colliders.py:357` as `rec["convex"]`, and it goes no further. `assemble_bevy` never reads the key; the pack record has no field for it; `colliders.bin` has no bit for it; `viewer/src/eftpack.rs` does not deserialise it.
 
 **The pack treats every MeshCollider as a raw triangle soup.** Both convex and concave meshes are tessellated identically and consumed identically (`viewer/src/nav_bake.rs:639-656`). Unity's own semantics - a convex MeshCollider is replaced by its hull (≤255 faces) and is the only kind that can be a trigger or a rigidbody - are not modelled anywhere in this pipeline.
 
@@ -387,7 +389,7 @@ Door-panel names, hand-rolled without a regex dependency at `viewer/src/nav_bake
 
 Organizer-node names at `extraction/unity/extract_interact.py:27-38`: prefixes `INTERACTIVE_`, `SBG_`, `Node_` are decoration; segments reducing to `logic`, `oo`, `interactive`, `switch`, `node` are pure grouping nodes with no human meaning.
 
-Collider-side names: `go` (own name) and `root` (topmost named ancestor, `extraction/unity/eft_extract_colliders.py:211-222`) in `colliders.json`. On the instance side the pack keeps a root-name table in `manifest.roots` indexed by `Instance.rootId`, plus the folded ancestry `par`/`par2`/`lv` (`eft_pipeline/assemble_bevy.py:106-122`) - a stable id join, not a name join. Colliders have no equivalent; their names do not survive into the pack.
+Collider-side names: `go` (own name) and `root` (topmost named ancestor, `extraction/unity/eft_extract_colliders.py:196-207`) in `colliders.json`. On the instance side the pack keeps a root-name table in `manifest.roots` indexed by `Instance.rootId`, plus the folded ancestry `par`/`par2`/`lv` (`eft_pipeline/assemble_bevy.py:106-122`) - a stable id join, not a name join. Colliders have no equivalent; their names do not survive into the pack.
 
 ### Names are recycled - a name search alone is not a classifier
 

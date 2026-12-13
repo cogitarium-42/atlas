@@ -187,7 +187,7 @@ fn parse_npy(data: &[u8]) -> Result<Array> {
     Ok(array)
 }
 
-fn npy_bytes(array: &Array) -> Result<Vec<u8>> {
+pub fn npy_bytes(array: &Array) -> Result<Vec<u8>> {
     if array.data.len() != array.len() * array.item_size()? {
         bail!("array data does not match its shape");
     }

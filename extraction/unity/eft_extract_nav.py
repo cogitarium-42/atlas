@@ -34,6 +34,8 @@ Written to the SHARED pack tier, not a map pack -- these are global engine setti
     python extraction/unity/eft_extract_nav.py --out <dir>
 """
 import os, sys, json, argparse
+import unitypy_mmap
+unitypy_mmap.install()
 
 EFTDATA = os.environ.get("EFT_GAME_DATA",
                          r"C:\Battlestate Games\Escape from Tarkov\EscapeFromTarkov_Data")

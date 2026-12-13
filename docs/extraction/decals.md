@@ -366,7 +366,7 @@ Copying the source triangle's order is **not** sufficient - the clip can reverse
 ### Step 7 - per-decal caps
 
 - **Empty** (`len(faces) == 0`) → the decal is dropped from the output entirely (`extraction/intel/decal_project.py:267-269`).
-- **Too dense** (`len(faces) > MAX_TRIS_PER_DECAL = 4000`) → reported and skipped rather than silently doubling the pack. A projector enclosing terrain or foliage contributes an unbounded triangle count (`extraction/intel/decal_project.py:33-36`, `:270-272`).
+- **Too dense** (`len(faces) > MAX_TRIS_PER_DECAL = 4000`) → reported and skipped rather than silently doubling the pack. A projector enclosing terrain or foliage contributes an unbounded triangle count (`extraction/intel/decal_project.py:44-47`, `:340-346`). Clipping stops as soon as a decal passes the cap, since nothing of it ships.
 
 ---
 
@@ -560,9 +560,13 @@ All in `extraction/intel/decal_project.py:20-42`:
 | `DEPTH_REACH` | `2.5` | multiplier on `hy` for the depth clip and the loose candidate slab |
 | loose slab X/Z margin | `1.2` | `extraction/intel/decal_project.py:205` |
 | degenerate-triangle epsilon | `1e-12` | `extraction/intel/decal_project.py:215` |
-| degenerate-box epsilon | `1e-4` | `extraction/intel/decal_project.py:176` |
+| degenerate-box epsilon | `1e-4` | `extraction/intel/decal_project.py:204` |
 
 Diagnostics: `EFT_DECAL_TRACE=<GameObject name substring>` follows a single projector through every gate (`extraction/intel/extract_decals.py:332-342`); `EFT_DECAL_DEBUG=1` prints rejection reasons; `EFT_DECAL_FLAT=1` skips the bake and keeps flat quads for comparison (`extraction/intel/extract_decals.py:447`).
+
+Performance: the pack build projects in Rust. `project_decals` hands the receivers and decals to `atlas project-decals` (`viewer/src/decal_project.rs`), which writes the same files byte for byte: it reproduces the order in which numpy's kernels sum each product (OpenBLAS gemm and gemv fuse multiply-adds, `np.dot`, `np.linalg.norm` and `np.einsum` do not, measured per operation and array size), so an arithmetic change to either copy has to be made in both. On 16 logical cores it projects Lighthouse in 37 s (14 s of it reading mesh bounds from the OBJ text), Customs in 24 s, Woods in 6.8 s, Icebreaker in 4.2 s and Factory in 1.5 s; the whole stage takes 108 s on Lighthouse instead of 340, 66 s on Customs instead of 246, and every output file, `.msh` sidecars included, was byte-identical on those five maps. `EFT_DECAL_RUST=0`, a missing binary or a failed run projects in Python instead.
+
+In Python the mesh bounding-box scan and the projection run in process pools, decals in spatial groups so each worker's mesh cache stays local; the main process writes every file and keeps the decal list in input order, so the output does not depend on the worker count. `EFT_DECAL_WORKERS` sets the count (default one per logical core; `1` runs in-process). On 16 logical cores Woods projects in 105 s, Customs in 78 s, Factory in 58 s. Receivers are read through the assembler's `objio.load_obj` (its `.msh` sidecar, or a bulk parse that yields the same float32 values as `float()`, and writes the sidecar the assembler then reuses), a large receiver's world positions are kept per worker, and `_cross3` replaces `np.cross` on single triangles with the same arithmetic: the whole stage takes 262 s on Lighthouse instead of 447, 99 s on Icebreaker instead of 167, with every decal file byte-identical.
 
 Reported counters: emitted / seen / bad payloads / unresolved materials / inactive-kept (`extraction/intel/extract_decals.py:458-460`) and baked / triangles / empty / too-dense (`extraction/intel/decal_project.py:298-299`). A healthy run has `bad payloads` and `unresolved materials` both small relative to `seen`; a large `unresolved materials` count with zero exceptions is invariant #19.
 

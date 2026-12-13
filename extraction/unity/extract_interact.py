@@ -22,6 +22,8 @@ so eft_extract_lights still tags the controlled lights); the non-power records a
 import os, re, sys, json, argparse
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import eft_extract_switches as S
+import unitypy_mmap
+unitypy_mmap.install()
 
 # Organizational node names that carry no meaning for a human label. This is a DISPLAY rule only
 # (uniform across every map, applied after prefix stripping) — never a cull or control rule.

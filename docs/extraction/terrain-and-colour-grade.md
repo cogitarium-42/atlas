@@ -24,12 +24,12 @@
 ## 1. Scope and file map
 
 Terrain producer: `extraction/unity/eft_extract_v2.py`
-- `write_terrain_obj` (:717-775) - heightmap → OBJ
-- `export_terrain_splat` (:666-714) - control maps, layer diffuse PNGs, manifest
-- `microsplat_uv_scales` (:400-464), `_terrain_season` (:368-397) - tiling recovery
-- `_terrain_bake_prepare` / `_terrain_bake_composite` / `bake_terrain_albedo` (:490-604) - flat albedo bake
-- `_terrain_bake_gpu` (:616-663) + `viewer/src/terrain_bake.rs` + `viewer/assets/shaders/terrain_bake.wgsl` - GPU port of the same composite
-- driver loop (:1699-1782), manifest write (:1795-1799)
+- `write_terrain_obj` (:743-801) - heightmap → OBJ
+- `export_terrain_splat` (:692-740) - control maps, layer diffuse PNGs, manifest
+- `microsplat_uv_scales` (:402-466), `_terrain_season` (:370-399) - tiling recovery
+- `_terrain_bake_prepare` / `_terrain_bake_composite` / `bake_terrain_albedo` (:514-630) - flat albedo bake; `prepare` keeps a layer when any row block of its control weights passes 0.001 (`_has_weight`), so only the numpy composite samples the weights in full
+- `_terrain_bake_gpu` (:642-689) + `viewer/src/terrain_bake.rs` + `viewer/assets/shaders/terrain_bake.wgsl` - GPU port of the same composite
+- driver loop (:1725-1808), manifest write (:1821-1825)
 
 Terrain consumers: `eft_pipeline/assemble_bevy.py` (`FLAG_TERRAIN` :126, tagging :970/:1069, sidecar shipping :1286-1307), `viewer/src/render/gpu_driven.rs` (`TerrainSplatGpu` :388-406, table build :2373-2527), `viewer/assets/shaders/gpu_draw.wgsl` (:185-193, :1240-1261).
 

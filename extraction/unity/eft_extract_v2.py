@@ -27,6 +27,8 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from eft_scene_extract import quat_to_mat, trs
+import unitypy_mmap
+unitypy_mmap.install()
 
 # portable kit: paths come from the environment (see README.md)
 #   EFT_GAME_DATA   = the game's EscapeFromTarkov_Data dir (default: standard install path)
@@ -487,9 +489,31 @@ def _bilinear(arr, fy, fx, wrap=False):
     return top * (1 - wy) + bot * wy
 
 
+def _bilinear_grid(arr, f, rows=slice(None)):
+    """`_bilinear(arr, ci, cj, wrap=False)` for a 2-D arr on the grid ci[i, j] = f[i], cj[i, j] = f[j],
+    limited to `rows` of it: the same operations on every element, with the per-row and per-column
+    terms computed once, so the same values."""
+    h, w = arr.shape
+    py = f[rows] * (h - 1); px = f * (w - 1)
+    y0 = np.floor(py).astype(np.int32); x0 = np.floor(px).astype(np.int32)
+    y1 = y0 + 1; x1 = x0 + 1
+    wy = (py - y0)[:, None]; wx = (px - x0)[None, :]
+    y0 = np.clip(y0, 0, h - 1); y1 = np.clip(y1, 0, h - 1)
+    x0 = np.clip(x0, 0, w - 1); x1 = np.clip(x1, 0, w - 1)
+    r0 = arr[y0]; r1 = arr[y1]
+    top = r0[:, x0] * (1 - wx) + r0[:, x1] * wx
+    bot = r1[:, x0] * (1 - wx) + r1[:, x1] * wx
+    return top * (1 - wy) + bot * wy
+
+
+def _has_weight(arr, f, block=256):
+    """`_bilinear_grid(arr, f).max() > 0.001`, by row blocks, stopping at the first block that passes."""
+    return any(_bilinear_grid(arr, f, slice(r, r + block)).max() > 0.001 for r in range(0, len(f), block))
+
+
 def _terrain_bake_prepare(td, res_out=4096, ss=2):
     """F1 phase 1 (MAIN THREAD): every UnityPy/PIL read for one terrain tile's albedo bake — control
-    maps, layer diffuse decodes, tiling params — plus the pass-invariant W0 center weights. Returns
+    maps, layer diffuse decodes, tiling params — and which layers carry weight anywhere. Returns
     the pure-numpy inputs for `_terrain_bake_composite`, or None exactly where the old single-pass
     bake returned None. Split so composites can run CONCURRENTLY ACROSS TILES (F1) without touching
     UnityPy off the main thread; the statements are verbatim from the old bake — same math, same
@@ -536,26 +560,28 @@ def _terrain_bake_prepare(td, res_out=4096, ss=2):
     #     Also prunes globally-empty layers out of every pass, not per-pass.
     #  2. The ss*ss passes are independent accumulations of pure numpy work (all UnityPy reads
     #     happened above) -> run them on a small thread pool (numpy releases the GIL on big ops).
-    ci = ((np.arange(R) + 0.5) / R)[:, None] * np.ones((1, R), np.float32)
-    cj = np.ones((R, 1), np.float32) * ((np.arange(R) + 0.5) / R)[None, :]
-    W0 = {}
+    # The GPU baker resamples the control weights itself from `ctrl`, so only the numpy composite
+    # samples them in full; deciding which layers to keep needs only the first block that has weight.
+    f = (np.arange(R) + 0.5) / R
+    keep = {}
     for tex_i, ch, _dimg, _rx, _rz in LD:
-        if (tex_i, ch) in W0:
-            continue
-        # L19: bilinearly sample the control map (was nearest-neighbour -> blocky layer transitions).
-        w = _bilinear(ctrl[tex_i][..., ch], ci, cj, wrap=False)
-        W0[(tex_i, ch)] = w if w.max() > 0.001 else None
-    LD = [e for e in LD if W0[(e[0], e[1])] is not None]
-    # `ctrl` (native control textures) is retained so the GPU baker can resample the control weights
-    # itself (it does not use the pre-sampled W0); the numpy composite ignores it.
-    return {"R": R, "ss": ss, "LD": LD, "W0": W0, "ctrl": ctrl}
+        if (tex_i, ch) not in keep:
+            keep[(tex_i, ch)] = _has_weight(ctrl[tex_i][..., ch], f)
+    LD = [e for e in LD if keep[(e[0], e[1])]]
+    return {"R": R, "ss": ss, "LD": LD, "ctrl": ctrl}
 
 
 def _terrain_bake_composite(prep):
     """F1 phase 2 (ANY THREAD): the pure-numpy supersampled composite. No UnityPy access — safe to
     run several tiles concurrently. Per-tile accumulation order is fixed (ex.map yields in pass
     order), so the output is bit-identical to the sequential bake regardless of concurrency."""
-    R, ss, LD, W0 = prep["R"], prep["ss"], prep["LD"], prep["W0"]
+    R, ss, LD = prep["R"], prep["ss"], prep["LD"]
+    # L19: bilinearly sample the control map (was nearest-neighbour -> blocky layer transitions).
+    f = (np.arange(R) + 0.5) / R
+    W0 = {}
+    for tex_i, ch, _dimg, _rx, _rz in LD:
+        if (tex_i, ch) not in W0:
+            W0[(tex_i, ch)] = _bilinear_grid(prep["ctrl"][tex_i][..., ch], f)
 
     def _pass(a, b):
         alb = np.zeros((R, R, 3), np.float32); ws = np.zeros((R, R), np.float32)

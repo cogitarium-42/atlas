@@ -13,6 +13,7 @@ mod agent_link;
 mod assets;
 mod character;
 mod coverage_bake;
+mod decal_project;
 mod drone;
 mod esp_labels;
 mod eftpack;
@@ -881,6 +882,10 @@ fn main() {
         if argv.get(1).map(String::as_str) == Some("probe-geometry") {
             std::process::exit(probe_geometry::run_cli(&argv[2..]));
         }
+        // Projected decals for the pack build's decal stage (decal_project.rs).
+        if argv.get(1).map(String::as_str) == Some("project-decals") {
+            std::process::exit(decal_project::run_cli(&argv[2..]));
+        }
     }
     // --version/--help fast path BEFORE any Bevy/GPU init: CI runners have no usable GPU, so
     // this is the only smoke test a workflow can run (redistribution PR5).
@@ -895,6 +900,7 @@ fn main() {
                  atlas bake-nav <pack-dir> [--res 1.0] [--layers 8]  (headless CPU nav baker)\n\
                  atlas bake-coverage <pack-dir> --surfaces <npz> --output <npz>  (Periscope coverage)\n\
                  atlas probe-geometry <pack-dir> --points <json> --output <json>  (Periscope probe)\n\
+                 atlas project-decals <dataset> --job <npz> --names <json> --output <json>  (decal stage)\n\
                  no args: start menu (scans <exe>/packs).  env: EFT_PACK, EFT_RENDER, EFT_SHADOWS,\n\
                  EFT_GRADE/EFT_GRADE_EXPOSURE, EFT_FOG, EFT_UNCAPPED, EFT_HIDDEN, EFT_SHOT,\n\
                  EFT_GAME_DATA, EFT_LOOT_JSON, EFT_TEX_BC=0, EFT_REMOTE_MODE=1,\n\

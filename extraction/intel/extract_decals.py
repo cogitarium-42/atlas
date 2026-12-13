@@ -35,6 +35,9 @@ import sys
 
 import numpy as np
 import UnityPy
+sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "unity"))
+import unitypy_mmap
+unitypy_mmap.install()
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 KIT = os.path.dirname(HERE)
