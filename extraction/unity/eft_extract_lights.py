@@ -16,6 +16,8 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from eft_scene_extract import trs               # local TRS helper (quat+pos+scale -> 4x4)
 from eft_extract_v2 import g
+import unitypy_mmap
+unitypy_mmap.install()
 
 # portable kit: paths come from the environment (see README.md)
 #   EFT_GAME_DATA   = the game's EscapeFromTarkov_Data dir (default: standard install path)

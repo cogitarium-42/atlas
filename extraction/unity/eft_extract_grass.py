@@ -39,6 +39,8 @@ Type trees are stripped, so we raw-parse. See the tarkov-unity-extraction skill.
 import os, json, argparse, struct, re
 import numpy as np
 import UnityPy
+import unitypy_mmap
+unitypy_mmap.install()
 
 # portable kit: paths come from the environment (see README.md)
 #   EFT_GAME_DATA   = the game's EscapeFromTarkov_Data dir (default: standard install path)

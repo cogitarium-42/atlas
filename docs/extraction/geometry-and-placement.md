@@ -447,8 +447,9 @@ The right-hand column is *(runtime-observed)* throughout: the invariants and the
 
 There is no single default rule - read each knob's truth test before setting it, because the tests differ.
 
-**Extraction:** `EFT_GAME_DATA`, `EFT_ASSETS_ROOT`, `EFT_TARKMAP_ROOT`, `EFT_TEXCACHE`/`EFT_TEXCACHE_DIR` (content-addressed PNG cache keyed on blake2b of the resolved source bytes + `WxH|format|N/A|pil<ver>`), `EFT_TEX_WORKERS`, `EFT_COLLIDER_WORKERS`, `EFT_DECAL_WORKERS`, `EFT_DECAL_RUST`, `EFT_TERRAIN_GPU`/`EFT_ATLAS_EXE`, `EFT_TERRAIN_TILE_JOBS`, `EFT_JOBS`, `EFT_KEEP_STAGING`.
+**Extraction:** `EFT_GAME_DATA`, `EFT_ASSETS_ROOT`, `EFT_TARKMAP_ROOT`, `EFT_TEXCACHE`/`EFT_TEXCACHE_DIR` (content-addressed PNG cache keyed on blake2b of the resolved source bytes + `WxH|format|N/A|pil<ver>`), `EFT_TEX_WORKERS`, `EFT_COLLIDER_WORKERS`, `EFT_DECAL_WORKERS`, `EFT_DECAL_RUST`, `EFT_UNITYPY_MMAP`, `EFT_TERRAIN_GPU`/`EFT_ATLAS_EXE`, `EFT_TERRAIN_TILE_JOBS`, `EFT_JOBS`, `EFT_KEEP_STAGING`.
 
+- `EFT_UNITYPY_MMAP` - `0` reads game files through UnityPy's own streams instead of memory maps (`extraction/unity/unitypy_mmap.py`, installed by every pack-build stage that reads them). The output is identical either way (every file of every UnityPy stage, Icebreaker and Lighthouse); mapped, Lighthouse's colliders take 27 s instead of 51, gamedata 23 s instead of 35, interactables 10 s instead of 17.
 - `EFT_PNG_FAST` - **opt-in, off by default** (`:133-137`, "OPT-IN speed knob, NOT default"). It is read as `bool(os.environ.get("EFT_PNG_FAST"))`, so *any non-empty value enables it*, including the string `0`. Enabled it uses zlib level 1: still lossless, ~15-40 % larger output. To disable, unset the variable.
 - `EFT_TERRAIN_HOLES` - set to `0` to stop cutting terrain hole quads (`:738`). This changes geometry (§8.1: tunnels fill with solid ground), it is not a speed knob.
 

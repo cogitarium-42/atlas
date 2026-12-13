@@ -55,6 +55,9 @@ from collections import Counter
 import numpy as np
 print = functools.partial(print, flush=True)
 import UnityPy
+sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "unity"))
+import unitypy_mmap
+unitypy_mmap.install()
 
 # portable kit: paths come from the environment (see README.md)
 HERE = os.path.dirname(os.path.abspath(__file__))          # <repo>/extraction/intel

@@ -71,6 +71,8 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from eft_scene_extract import trs
+import unitypy_mmap
+unitypy_mmap.install()
 
 EFTDATA = os.environ.get("EFT_GAME_DATA",
                          r"C:\Battlestate Games\Escape from Tarkov\EscapeFromTarkov_Data")
