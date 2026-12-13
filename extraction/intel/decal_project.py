@@ -14,8 +14,14 @@ Public entry: `project_decals(dataset, decals, log)` -> rewrites each decal inst
 reference a baked mesh, dropping decals whose box contains no geometry.
 """
 import os
+import sys
 
 import numpy as np
+
+_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+from eft_pipeline.tarkmap_core import objio  # noqa: E402
 
 # The map's handedness flip -- the same constant the geometry extractor and assembler use.
 G3 = np.diag([-1.0, 1.0, 1.0])
@@ -53,33 +59,30 @@ MAX_TRIS_PER_DECAL = 4000
 # cuts it again, the box or its orientation is being derived wrong and that is the thing to fix --
 # reaching past the authored volume only hides it.
 DEPTH_REACH = 1.0
+# Receivers with at least this many vertices keep their world positions in the worker.
+WORLD_CACHE_VERTS = 50000
 
 
 def _load_obj(path, cache):
-    """(verts Nx3 float32, faces Mx3 int32) with the extractor's own X-negated local frame."""
+    """(verts Nx3 float32, faces Mx3 int32) with the extractor's own X-negated local frame, or None
+    for a missing or empty mesh. Read through the assembler's loader, from its `.msh` sidecar or
+    a bulk parse, which yield the same float32 values as parsing each number with float()."""
     if path in cache:
         return cache[path]
-    verts = []
-    faces = []
-    try:
-        with open(path, encoding="utf-8", errors="ignore") as f:
-            for line in f:
-                if line.startswith("v "):
-                    a = line.split()
-                    verts.append((float(a[1]), float(a[2]), float(a[3])))
-                elif line.startswith("f "):
-                    idx = [int(t.split("/")[0]) - 1 for t in line.split()[1:]]
-                    for k in range(1, len(idx) - 1):
-                        faces.append((idx[0], idx[k], idx[k + 1]))
-    except OSError:
-        cache[path] = None
-        return None
-    if not verts or not faces:
-        cache[path] = None
-        return None
-    out = (np.asarray(verts, np.float32), np.asarray(faces, np.int32))
+    lo = objio.load_obj(os.path.dirname(os.path.dirname(path)), os.path.basename(path))
+    out = None
+    if lo is not None and len(lo[0]) and len(lo[2]):
+        out = (lo[0], np.ascontiguousarray(lo[2][:, :, 0]))
     cache[path] = out
     return out
+
+
+def _cross3(a, b):
+    """`np.cross` of two 3-vectors: the same products and differences in the same order, so the
+    same floats, without its per-call axis handling, which was half of projection's time."""
+    a0, a1, a2 = a.tolist()
+    b0, b1, b2 = b.tolist()
+    return np.array((a1 * b2 - a2 * b1, a2 * b0 - a0 * b2, a0 * b1 - a1 * b0))
 
 
 def _clip_poly(poly, normal, dist):
@@ -140,20 +143,27 @@ def _tri_box_overlap(bx, by, bz, F, hx, hy, hz):
 
 
 def _local_bbox(path):
-    """Local AABB (min, max) of an OBJ's vertices, or None. Only needs the extremes, so most OBJs
-    are never fully parsed."""
-    mn = np.full(3, np.inf, np.float64)
-    mx = np.full(3, -np.inf, np.float64)
+    """Local AABB (min, max) of an OBJ's vertices in float64, or None. The `v` lines are parsed in one
+    numpy call; a file whose `v` lines do not all hold exactly three numbers takes the line loop."""
     try:
-        with open(path, encoding="utf-8", errors="ignore") as f:
-            for line in f:
-                if line.startswith("v "):
-                    a = line.split()
-                    p = (float(a[1]), float(a[2]), float(a[3]))
-                    mn = np.minimum(mn, p)
-                    mx = np.maximum(mx, p)
+        with open(path, "rb") as f:
+            data = f.read()
     except OSError:
         return None
+    rows = [line[2:] for line in data.split(b"\n") if line.startswith(b"v ")]
+    tokens = b" ".join(rows).split()
+    if rows and len(tokens) == 3 * len(rows):
+        v = np.array(tokens, dtype=np.float64).reshape(-1, 3)
+        mn, mx = v.min(axis=0), v.max(axis=0)
+    else:
+        mn = np.full(3, np.inf, np.float64)
+        mx = np.full(3, -np.inf, np.float64)
+        for line in data.decode("utf-8", errors="ignore").splitlines():
+            if line.startswith("v "):
+                a = line.split()
+                p = (float(a[1]), float(a[2]), float(a[3]))
+                mn = np.minimum(mn, p)
+                mx = np.maximum(mx, p)
     return None if not np.isfinite(mn).all() else (mn, mx)
 
 
@@ -183,7 +193,7 @@ _RECV = None
 
 def _init_receivers(recv):
     global _RECV
-    _RECV = dict(recv, cache={})
+    _RECV = dict(recv, cache={}, world={})
 
 
 def _project_group(group):
@@ -224,7 +234,12 @@ def _project_one(di, dec, recv):
             continue
         M3, T = recv["M3"][ii], recv["T"][ii]
         V, F = geo
-        W = V.astype(np.float64) @ M3.T + T
+        # A large receiver, such as a terrain tile, is near many decals: place it once per worker.
+        W = recv["world"].get(ii) if len(V) >= WORLD_CACHE_VERTS else None
+        if W is None:
+            W = V.astype(np.float64) @ M3.T + T
+            if len(V) >= WORLD_CACHE_VERTS:
+                recv["world"][ii] = W
         rel = W - C
         bx = rel @ ux
         by = rel @ uy
@@ -261,7 +276,7 @@ def _project_one(di, dec, recv):
             tri = [W[F[fi, k]] for k in range(3)]
             e1 = tri[1] - tri[0]
             e2 = tri[2] - tri[0]
-            nrm = np.cross(e1, e2)
+            nrm = _cross3(e1, e2)
             ln = float(np.linalg.norm(nrm))
             if ln < 1e-12:
                 continue
@@ -331,7 +346,7 @@ def _project_one(di, dec, recv):
             # polygon) and hard-coding a flip is what left the plates blank -- back faces,
             # culled. Deriving it from `nrm` is correct in either handedness.
             for k in range(1, len(poly) - 1):
-                tri_n = np.cross(poly[k] - poly[0], poly[k + 1] - poly[0])
+                tri_n = _cross3(poly[k] - poly[0], poly[k + 1] - poly[0])
                 if float(np.dot(tri_n, nrm)) >= 0.0:
                     faces_out.append((base, base + k, base + k + 1))
                 else:
