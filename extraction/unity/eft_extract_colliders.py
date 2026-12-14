@@ -450,8 +450,8 @@ def main():
     ignored = sum(1 for c in colliders if c.get("nav_ignore"))
     triggers = sum(1 for c in colliders if c.get("trig"))
     with open(fp, "w", encoding="utf-8") as fh:
-        json.dump({"colliders": colliders, "counts": counts, "layers": layers},
-                  fh, separators=(",", ":"))
+        fh.write(json.dumps({"colliders": colliders, "counts": counts, "layers": layers},
+                            separators=(",", ":")))
     print(f"\nwrote {fp}: {len(colliders)} colliders {counts}", flush=True)
     print(f"  {invisible} have NO renderer (invisible collision the render pack never saw)", flush=True)
     print(f"  {triggers} are triggers (no contact response -- never block movement)", flush=True)

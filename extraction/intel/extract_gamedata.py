@@ -1963,7 +1963,8 @@ def main():
         out["level_border"] = max(borders, key=len)   # variant scenes: keep the fullest ring
         counts["level_border"] = len(out["level_border"])
     os.makedirs(os.path.dirname(OUT), exist_ok=True)
-    json.dump(out, open(OUT, "w"), separators=(",", ":"))
+    with open(OUT, "w") as f:
+        f.write(json.dumps(out, separators=(",", ":")))
     print(f"\n[out] {OUT}  ({os.path.getsize(OUT)/1e3:.0f} kB, {time.time()-t0:.0f}s)")
     print("[counts]", json.dumps(counts))
     for e in sink["exfils"]:

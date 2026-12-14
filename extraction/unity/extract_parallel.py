@@ -288,12 +288,12 @@ def _merge(name, n_chunks, out, levels_order):
         os.makedirs(tl, exist_ok=True)
         json.dump(terrain, open(os.path.join(tl, "manifest.json"), "w"), indent=1)
     # Emit scene.json in the CONFIGURED level order (provenance only; instances already carry lv).
-    json.dump(
-        {"instances": all_inst, "up": "unity", "levels": levels_order, "lodGroups": all_lod,
-         "lod_schema": 1, "waterBodies": all_water,
-         "note": "OBJ verts are UnityPy X-flipped+winding-reversed; builder must un-flip"},
-        open(os.path.join(out, "scene.json"), "w"),
-    )
+    # dumps, not dump: dump encodes in Python, 18 s against 3 s for Lighthouse's 160 MB.
+    with open(os.path.join(out, "scene.json"), "w") as f:
+        f.write(json.dumps(
+            {"instances": all_inst, "up": "unity", "levels": levels_order, "lodGroups": all_lod,
+             "lod_schema": 1, "waterBodies": all_water,
+             "note": "OBJ verts are UnityPy X-flipped+winding-reversed; builder must un-flip"}))
     print(f"[MERGE] {len(all_inst)} instances, {len(all_lod)} LODGroups, {len(terrain['tiles'])} "
           f"terrain tiles, {len(all_water)} water bodies -> {out}", flush=True)
     return len(all_inst)
