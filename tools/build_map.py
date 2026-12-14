@@ -1140,6 +1140,15 @@ def main():
         print(f"[STAGE 8/{total}] nav: skipped - viewer exe not found. Build it "
               f"(`cargo build --release`) or set EFT_ATLAS_EXE, then rebuild to enable routing.",
               flush=True)
+    # Beside the SH bake, both hold the scene: on Streets (110 M triangles) nav ran out of memory.
+    # Bake it again once the SH bake is done.
+    if atlas_exe and not _nav_ok and _sh_join:
+        _sh_join()
+        _sh_join = None
+        print("  nav grid: the bake failed beside the SH bake (likely out of memory) - "
+              "retrying on its own", flush=True)
+        _nav_ok = run(8, total, "bake nav grid (CPU retry after the SH bake)",
+                      [atlas_exe, "bake-nav", pack], VIEWER, optional=True)
     # "A nav.bin exists" is NOT "this build baked one" -- the same hole stages 3 and 6 already had
     # guards for, and the one place it was never added. assemble_bevy stages into <pack>.building
     # and then moves EVERY file the staging dir lacks out of the live pack, unfiltered; nav.* are
