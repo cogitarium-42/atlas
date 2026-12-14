@@ -1210,7 +1210,8 @@ def main():
         if shipper.missing:
             print(f"[bevy] self-contained: {len(shipper.missing)} referenced textures MISSING on disk "
                   f"(kept as tex/<name>; loader falls back same as for a missing absolute path)")
-    json.dump(MF.records, open(os.path.join(OUT, 'materials.json'), 'w'), separators=(',', ':'))
+    with open(os.path.join(OUT, 'materials.json'), 'w') as _f:
+        _f.write(json.dumps(MF.records, separators=(',', ':')))
 
     # ---- physics colliders -> colliders.bin + collider_meshes.bin ---------------------------------------------
     # Optional: absent colliders.json simply means no physics tier (older datasets still assemble).
@@ -1467,7 +1468,8 @@ def main():
     if _nonfinite:
         print(f"[bevy] WARNING: sanitized {len(_nonfinite)} non-finite float(s) in the manifest -> 0.0: "
               + ", ".join(_nonfinite[:8]) + (" ..." if len(_nonfinite) > 8 else ""), flush=True)
-    json.dump(manifest, open(os.path.join(OUT, 'manifest.json'), 'w'), indent=1, allow_nan=False)
+    with open(os.path.join(OUT, 'manifest.json'), 'w') as _f:
+        _f.write(json.dumps(manifest, indent=1, allow_nan=False))
 
     # Dataset damage the LOD fallback had to work around, written beside the pack as an exact work list
     # for a targeted re-extraction. NOT referenced by the manifest -- the loader neither needs nor reads it.
@@ -1557,7 +1559,7 @@ def main():
                   f"missed: {_adopted}")
 
         with open(os.path.join(OUT, 'manifest.json'), 'w', encoding='utf-8') as _f:
-            json.dump(manifest, _f, indent=1, allow_nan=False)
+            _f.write(json.dumps(manifest, indent=1, allow_nan=False))
         os.rename(OUT, FINAL_OUT)
         if os.path.exists(old_dir):
             shutil.rmtree(old_dir)
@@ -1576,7 +1578,7 @@ def main():
                   f"eft_pipeline/sidecars.py so their freshness is checked too.")
     else:
         with open(os.path.join(OUT, 'manifest.json'), 'w', encoding='utf-8') as _f:
-            json.dump(manifest, _f, indent=1, allow_nan=False)
+            _f.write(json.dumps(manifest, indent=1, allow_nan=False))
     print(f"[bevy] done in {time.time()-t0:.0f}s")
 
 

@@ -543,7 +543,7 @@ def main():
 
     out = os.path.join(DS, "decals.json")
     with open(out, "w", encoding="utf-8") as f:
-        json.dump({"instances": instances}, f)
+        f.write(json.dumps({"instances": instances}))
     print("[decals] %d emitted (%d seen, %d bad payloads, %d unresolved materials, %d inactive "
           "kept with drop=true) -> %s" % (len(instances), n_seen, n_bad_payload, n_no_mat,
                                           n_inactive, out))

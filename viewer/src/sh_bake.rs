@@ -52,6 +52,26 @@ const GRID_MAX_PROBES: u64 = 2_600_000;
 fn env_f32(k: &str, d: f32) -> f32 {
     std::env::var(k).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(d)
 }
+/// Validity, virtual offset and the bounce run on the GPU when the scene fits on the card; past
+/// that they are slower than the CPU (Interchange's 8.2 GB on an 8 GB card: 439 s -> 697 s). `var`
+/// set to 0 or 1 overrides; the limit is `EFT_SH_GPU_MAX_GB`.
+fn gpu_pass_on(var: &str, backend: Backend, scene_gb: f64) -> bool {
+    if !matches!(backend, Backend::Gpu | Backend::Auto) {
+        return false;
+    }
+    match std::env::var(var).as_deref().map(str::trim) {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => {
+            let max_gb = std::env::var("EFT_SH_GPU_MAX_GB")
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .unwrap_or(7.5);
+            scene_gb <= max_gb
+        }
+    }
+}
+
 fn env_usize(k: &str, d: usize) -> usize {
     std::env::var(k).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(d)
 }
@@ -59,7 +79,7 @@ fn env_usize(k: &str, d: usize) -> usize {
 /// Which pass-A engine to use. `Auto` (default) tries the vendor-neutral wgpu-compute backend and
 /// silently falls back to the rayon CPU pass if there's no usable GPU (or the map won't fit even
 /// chunked); `Gpu` forces the GPU attempt (still falls back on failure, with a warning); `Cpu` skips
-/// the GPU entirely. Pass B (the diffuse bounce) always runs on the CPU for now.
+/// the GPU entirely. Validity, virtual offset and the bounce also need `gpu_pass_on`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Backend {
     Auto,
@@ -294,28 +314,41 @@ fn backface_ratio(bvh: &Bvh, o: Vec3, dirs: &[(Vec3, [f32; 4])], stride: usize, 
 /// already valid or when nothing valid is within reach (deep inside rock — correctly still dark).
 fn virtual_offset(bvh: &Bvh, o: Vec3, spacing: [f32; 3], dirs: &[(Vec3, [f32; 4])],
                   stride: usize, stack: &mut Vec<u32>) -> Vec3 {
-    // 26 neighbour directions (the 3x3x3 cube minus the centre), tried nearest-first so a probe
-    // moves the SHORTEST distance that reaches open space — Unity likewise caps the push and
-    // prefers the smallest one, because a probe dragged far away stops representing its cell.
-    // Candidate directions: the 6 face axes first (a probe buried in a wall almost always escapes
-    // straight out of one), then the 8 cube diagonals for corners. Nearest distance first, so a
-    // probe moves the SHORTEST way into open space — Unity likewise caps and minimises the push,
-    // because a probe dragged far stops representing its own cell.
-    const DIRS: [[f32; 3]; 14] = [
-        [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0],
-        [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0],
-        [1.0, 1.0, 1.0], [1.0, 1.0, -1.0], [1.0, -1.0, 1.0], [1.0, -1.0, -1.0],
-        [-1.0, 1.0, 1.0], [-1.0, 1.0, -1.0], [-1.0, -1.0, 1.0], [-1.0, -1.0, -1.0],
-    ];
+    let cands: Vec<Vec3> = vo_candidates(o, spacing).collect();
+    vo_choose(o, &cands, |i| backface_ratio(bvh, cands[i], dirs, stride, stack))
+}
+
+// Candidate directions: the 6 face axes first (a probe buried in a wall almost always escapes
+// straight out of one), then the 8 cube diagonals for corners. Nearest distance first, so a probe
+// moves the SHORTEST way into open space — Unity likewise caps and minimises the push, because a
+// probe dragged far stops representing its own cell.
+const VO_DIRS: [[f32; 3]; 14] = [
+    [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0],
+    [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0],
+    [1.0, 1.0, 1.0], [1.0, 1.0, -1.0], [1.0, -1.0, 1.0], [1.0, -1.0, -1.0],
+    [-1.0, 1.0, 1.0], [-1.0, 1.0, -1.0], [-1.0, -1.0, 1.0], [-1.0, -1.0, -1.0],
+];
+const VO_FRACS: [f32; 2] = [0.5, 1.0];
+const VO_CANDIDATES: usize = VO_DIRS.len() * VO_FRACS.len();
+
+/// Virtual offset's candidate positions for a probe at `o`: every direction at half a step, then
+/// at a whole step.
+fn vo_candidates(o: Vec3, spacing: [f32; 3]) -> impl Iterator<Item = Vec3> {
     let step = spacing[0].min(spacing[1]).min(spacing[2]);
-    for frac in [0.5f32, 1.0] {
+    VO_FRACS.into_iter().flat_map(move |frac| {
+        VO_DIRS.iter().map(move |d| o + Vec3::new(d[0], d[1], d[2]).normalize() * (step * frac))
+    })
+}
+
+/// The open candidate (backface ratio under 0.25) with the lowest ratio at the nearest distance,
+/// or `o`. `ratio(i)` is evaluated lazily, so the farther ring is only tested when needed.
+fn vo_choose(o: Vec3, cands: &[Vec3], mut ratio: impl FnMut(usize) -> f32) -> Vec3 {
+    for ring in 0..VO_FRACS.len() {
         let mut best: Option<(f32, Vec3)> = None;
-        for d in DIRS.iter() {
-            let dir = Vec3::new(d[0], d[1], d[2]).normalize();
-            let c = o + dir * (step * frac);
-            let r = backface_ratio(bvh, c, dirs, stride, stack);
+        for i in ring * VO_DIRS.len()..(ring + 1) * VO_DIRS.len() {
+            let r = ratio(i);
             if r < 0.25 && best.map_or(true, |(br, _)| r < br) {
-                best = Some((r, c));
+                best = Some((r, cands[i]));
             }
         }
         if let Some((_, c)) = best {
@@ -323,6 +356,11 @@ fn virtual_offset(bvh: &Bvh, o: Vec3, spacing: [f32; 3], dirs: &[(Vec3, [f32; 4]
         }
     }
     o
+}
+
+/// `backface_ratio` from its counts: [hits, backfaces].
+fn ratio_of(c: [u32; 2]) -> f32 {
+    if c[0] == 0 { 0.0 } else { c[1] as f32 / c[0] as f32 }
 }
 
 // ---- grid + bake ------------------------------------------------------------------------------
@@ -527,10 +565,13 @@ fn bake(pack: &Pack, backend: Backend) -> Result<Baked> {
         spacing[0], spacing[1], spacing[2]
     );
 
-    // --- BVH (shared with nav_bake) ---
+    // --- BVH (nav_bake's, also split on Y: these rays go in every direction) ---
+    // `EFT_SH_BVH_LEAF` 8 halves the nodes the GPU holds but doubles pass A on the GPU.
     let t_bvh = Instant::now();
-    let bvh = Bvh::build(column_tris);
+    let bvh = Bvh::build_axes(column_tris, true, env_usize("EFT_SH_BVH_LEAF", 4));
     eprintln!("  sh-bake: BVH {} nodes in {:.2}s", bvh.nodes.len(), t_bvh.elapsed().as_secs_f32());
+    let scene_gb = (bvh.tris.len() as f64 * 48.0 + bvh.nodes.len() as f64 * 32.0) / 1e9;
+    eprintln!("  sh-bake: scene is {scene_gb:.1} GB on the GPU");
 
     // --- sun_dir: reuse the pack's brightest directional-ish light if any, else a neutral default ---
     let sun_dir = pack_sun_dir(pack);
@@ -559,21 +600,34 @@ fn bake(pack: &Pack, backend: Backend) -> Result<Baked> {
     // Both must run BEFORE pass A: virtual offset changes WHERE a probe is lit from.
     let t_v = Instant::now();
     let v_stride = (n_dir / 64).max(1);           // ~64 rays: "am I inside a solid" is low-frequency
+    // Unity treats >=25% backfaces as invalid; ramp to zero over that range so a probe near a wall
+    // fades out of the interpolation rather than popping.
+    let validity_of = |r: f32| (((1.0 - (r / 0.25)).clamp(0.0, 1.0)) * 255.0 + 0.5) as u8;
+    let use_gpu_rays = gpu_pass_on("EFT_SH_GPU_VALIDITY", backend, scene_gb);
+    let gpu_counts = if use_gpu_rays {
+        let grid: Vec<Vec3> = (0..n_probe).map(|pi| probe_o(pi, nx, ny, gmin, spacing)).collect();
+        crate::sh_bake_gpu::backface_counts_gpu(&bvh, &grid, n_dir, v_stride)
+    } else {
+        None
+    };
+    let validity_gpu = gpu_counts.is_some();
     let mut validity: Vec<u8> = vec![255; n_probe];
-    validity.par_iter_mut().enumerate().for_each_init(
-        || Vec::<u32>::with_capacity(64),
-        |stack, (pi, out)| {
-            let o = probe_o(pi, nx, ny, gmin, spacing);
-            let r = backface_ratio(&bvh, o, &dirs, v_stride, stack);
-            // Unity treats >=25% backfaces as invalid; ramp to zero over that range so a probe near
-            // a wall fades out of the interpolation rather than popping.
-            *out = (((1.0 - (r / 0.25)).clamp(0.0, 1.0)) * 255.0 + 0.5) as u8;
-        },
-    );
+    if let Some(counts) = gpu_counts {
+        validity.par_iter_mut().zip(counts.par_iter()).for_each(|(out, c)| *out = validity_of(ratio_of(*c)));
+    } else {
+        validity.par_iter_mut().enumerate().for_each_init(
+            || Vec::<u32>::with_capacity(64),
+            |stack, (pi, out)| {
+                let o = probe_o(pi, nx, ny, gmin, spacing);
+                *out = validity_of(backface_ratio(&bvh, o, &dirs, v_stride, stack));
+            },
+        );
+    }
     let n_invalid = validity.iter().filter(|&&v| v < 128).count();
     eprintln!(
-        "  sh-bake: validity {n_probe} probes in {:.2}s ({} invalid / in-geometry, {:.1}%)",
-        t_v.elapsed().as_secs_f32(), n_invalid, 100.0 * n_invalid as f32 / n_probe.max(1) as f32
+        "  sh-bake: validity {n_probe} probes in {:.2}s ({} invalid / in-geometry, {:.1}%){}",
+        t_v.elapsed().as_secs_f32(), n_invalid, 100.0 * n_invalid as f32 / n_probe.max(1) as f32,
+        if validity_gpu { " [GPU]" } else { " [CPU]" }
     );
 
     // VIRTUAL OFFSET: light an invalid probe from open space instead of leaving a hole. Restricted
@@ -603,24 +657,46 @@ fn bake(pack: &Pack, backend: Backend) -> Result<Baked> {
             n > 0
         };
         positions = (0..n_probe).map(|pi| probe_o(pi, nx, ny, gmin, spacing)).collect();
-        let moved: Vec<bool> = positions
-            .par_iter_mut()
-            .enumerate()
-            .map_init(
-                || Vec::<u32>::with_capacity(64),
-                |stack, (pi, pos)| {
-                    if validity[pi] >= 128 || !borders_valid(pi) {
-                        return false;
-                    }
-                    let c = virtual_offset(&bvh, *pos, spacing, &dirs, v_stride * 4, stack);
-                    if c != *pos {
-                        *pos = c;
-                        return true;
-                    }
-                    false
-                },
-            )
-            .collect();
+        let todo: Vec<usize> =
+            (0..n_probe).into_par_iter().filter(|&pi| validity[pi] < 128 && borders_valid(pi)).collect();
+        // GPU: count every candidate of every probe at once, then choose exactly as virtual_offset.
+        let gpu_choice = if use_gpu_rays {
+            let cands: Vec<Vec3> = todo
+                .par_iter()
+                .flat_map_iter(|&pi| vo_candidates(positions[pi], spacing))
+                .collect();
+            crate::sh_bake_gpu::backface_counts_gpu(&bvh, &cands, n_dir, v_stride * 4).map(|counts| {
+                todo.par_iter()
+                    .zip(counts.par_chunks(VO_CANDIDATES))
+                    .map(|(&pi, c)| {
+                        let o = positions[pi];
+                        let cs: Vec<Vec3> = vo_candidates(o, spacing).collect();
+                        vo_choose(o, &cs, |i| ratio_of(c[i]))
+                    })
+                    .collect::<Vec<Vec3>>()
+            })
+        } else {
+            None
+        };
+        let vo_gpu = gpu_choice.is_some();
+        let chosen: Vec<Vec3> = gpu_choice.unwrap_or_else(|| {
+            todo.par_iter()
+                .map_init(
+                    || Vec::<u32>::with_capacity(64),
+                    |stack, &pi| virtual_offset(&bvh, positions[pi], spacing, &dirs, v_stride * 4, stack),
+                )
+                .collect()
+        });
+        let mut moved = vec![false; n_probe];
+        for (&pi, c) in todo.iter().zip(&chosen) {
+            if *c != positions[pi] {
+                positions[pi] = *c;
+                moved[pi] = true;
+            }
+        }
+        if vo_gpu {
+            eprintln!("  sh-bake: virtual offset searched {} probes on the GPU", todo.len());
+        }
         n_moved = moved.iter().filter(|&&m| m).count();
         eprintln!(
             "  sh-bake: virtual offset {} probes relocated out of geometry in {:.2}s",
@@ -776,18 +852,13 @@ fn bake(pack: &Pack, backend: Backend) -> Result<Baked> {
         let (albedo_lut, emis_lut) = build_material_luts(pack);
         let inv_pi_boost = std::f32::consts::FRAC_1_PI * albedo_boost; // albedo/pi * boost
         // GPU bounce (nearest-hit re-cast + trilinear gather + per-material re-emit, combined with pass
-        // A) — EXPERIMENTAL, opt-in via EFT_SH_GPU_BOUNCE=1. The nearest-hit bounce is far costlier and
-        // more per-probe-variable than pass A's any-hit occlusion, so a hot batch can exceed the OS GPU
-        // watchdog (~2 s) and reset the device; TDR-safe batches for it would be so small that giant-map
-        // GPU pass B barely beats the rayon pass anyway. Default is the reliable CPU bounce below.
+        // A); see gpu_pass_on.
         // The n_moved gate is gone here for the same reason as pass A's: the shader now reads
         // every probe's TRUE position from the uploaded buffer, so a relocated probe casts its
         // bounce rays from where it actually sits. That mattered doubly for this pass -- the
         // shipped bakes are --indirect-only, where the bounce IS essentially the whole signal,
         // and 25.7% of interchange's probes are relocated.
-        let gpu_b = if matches!(backend, Backend::Gpu | Backend::Auto)
-            && env_usize("EFT_SH_GPU_BOUNCE", 0) > 0
-        {
+        let gpu_b = if gpu_pass_on("EFT_SH_GPU_BOUNCE", backend, scene_gb) {
             crate::sh_bake_gpu::pass_b_gpu(
                 &bvh, &sh_a, &positions, gmin, spacing, [nx, ny, nz], bounce_rays,
                 &albedo_lut, &emis_lut, inv_pi_boost, emis_gain,

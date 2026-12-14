@@ -29,6 +29,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 # Robust output: a child pipeline stage can emit a non-ASCII byte (a material/mesh name — EFT
@@ -135,9 +136,15 @@ def light_levels_for(m):
         return []
 
 
-def run(stage, total, name, cmd, cwd, optional=False, env_extra=None):
-    print(f"[STAGE {stage}/{total}] {name}", flush=True)
-    print(f"  $ {' '.join(cmd)}", flush=True)
+def run(stage, total, name, cmd, cwd, optional=False, env_extra=None, out=None):
+    """`out`, when given, receives every line run() would print."""
+    def say(line):
+        if out is None:
+            print(line, flush=True)
+        else:
+            out(line)
+    say(f"[STAGE {stage}/{total}] {name}")
+    say(f"  $ {' '.join(cmd)}")
     t0 = time.time()
     # PYTHONUTF8=1 asks children to emit UTF-8 (respected by the venv Python; the embeddable one
     # ignores it, but our own stdout is UTF-8 above and we read the child as UTF-8 below, so a
@@ -153,19 +160,37 @@ def run(stage, total, name, cmd, cwd, optional=False, env_extra=None):
         encoding="utf-8", errors="replace",
     )
     for line in p.stdout:
-        print("  " + line.rstrip(), flush=True)
+        say("  " + line.rstrip())
     rc = p.wait()
     dt = time.time() - t0
     # Machine-readable per-phase timing (captured by the viewer to weight the ETA + spot slow stages).
-    print(f"[TIMING] {name}={dt:.1f}", flush=True)
+    say(f"[TIMING] {name}={dt:.1f}")
     if rc != 0:
         if optional:
-            print(f"[STAGE {stage}/{total}] {name}: FAILED rc={rc} ({dt:.0f}s) - optional, continuing", flush=True)
+            say(f"[STAGE {stage}/{total}] {name}: FAILED rc={rc} ({dt:.0f}s) - optional, continuing")
             return False
-        print(f"[BUILD FAILED] stage '{name}' rc={rc} after {dt:.0f}s", flush=True)
+        say(f"[BUILD FAILED] stage '{name}' rc={rc} after {dt:.0f}s")
         sys.exit(rc or 1)
-    print(f"[STAGE {stage}/{total}] {name}: done ({dt:.0f}s)", flush=True)
+    say(f"[STAGE {stage}/{total}] {name}: done ({dt:.0f}s)")
     return True
+
+
+def run_in_background(stage, total, name, cmd, cwd, env_extra=None):
+    """Start an optional run() on a thread. Its output is held back and printed by the returned
+    join(), which returns run()'s result, so stage markers stay in order for the viewer's bar."""
+    lines, result = [], []
+    t = threading.Thread(
+        target=lambda: result.append(run(stage, total, name, cmd, cwd, optional=True,
+                                         env_extra=env_extra, out=lines.append)),
+        daemon=True)
+    t.start()
+
+    def join():
+        t.join()
+        for line in lines:
+            print(line, flush=True)
+        return bool(result and result[0])
+    return join
 
 
 def dataset_name(m):
@@ -837,6 +862,28 @@ def main():
             sys.exit(3)
     print(f"[STAGE 1/{total}] check dataset: done", flush=True)
 
+    # 4a: projected decals (StaticDeferredDecal -> quads). FAST (reads the game's level files
+    #     directly, minutes) and cached by decals.json presence; --force re-extracts. Optional:
+    #     a failure builds the map without spray paint, never a broken pack.
+    # Runs beside stages 1b-2, which neither read nor write decals.json; joined before assemble.
+    _decals_join = None
+    _dec = os.path.join(dataset, "decals.json")
+    if force or not os.path.isfile(_dec):
+        # dataset_levels returns the levels ALREADY comma-joined (same string the stage-1
+        # extraction passes). Re-joining it iterated the string CHARACTER by character and
+        # produced "5,2,,,5,4,,,..." -- which only ever failed from the build, never from a
+        # hand-run that passed --levels itself.
+        _dlv = dataset_levels(m)
+        if _dlv:
+            _decals_join = run_in_background(
+                4, total, "extract projected decals (spray paint / graffiti / stains)",
+                [PY_UNITY, os.path.join(VIEWER, "extraction", "intel", "extract_decals.py"), m,
+                 "--dataset=" + dataset, "--levels=" + _dlv],
+                VIEWER)
+    else:
+        print(f"[STAGE 4/{total}] projected decals: present ({_dec})", flush=True)
+
+
     # 1b: THE GAME'S PATHFINDING PARAMETERS (global, cheap, every build). Unity's
     #     NavMeshProjectSettings holds the agent descriptors the nav bake must match -- radius,
     #     height, slope, climb, and the two that matter most, ledgeDropHeight and
@@ -953,81 +1000,12 @@ def main():
         # at 74.9% for two thirds of a rebuild. The real marker is printed below when the bake runs.
         print("  lighting: portable SH bake (GPU auto, CPU fallback) runs after assemble", flush=True)
 
-    # 4a: projected decals (StaticDeferredDecal -> quads). FAST (reads the game's level files
-    #     directly, minutes) and cached by decals.json presence; --force re-extracts. Optional:
-    #     a failure builds the map without spray paint, never a broken pack.
-    _dec = os.path.join(dataset, "decals.json")
-    if force or not os.path.isfile(_dec):
-        # dataset_levels returns the levels ALREADY comma-joined (same string the stage-1
-        # extraction passes). Re-joining it iterated the string CHARACTER by character and
-        # produced "5,2,,,5,4,,,..." -- which only ever failed from the build, never from a
-        # hand-run that passed --levels itself.
-        _dlv = dataset_levels(m)
-        if _dlv:
-            run(4, total, "extract projected decals (spray paint / graffiti / stains)",
-                [PY_UNITY, os.path.join(VIEWER, "extraction", "intel", "extract_decals.py"), m,
-                 "--dataset=" + dataset, "--levels=" + _dlv],
-                VIEWER, optional=True)
-    else:
-        print(f"[STAGE 4/{total}] projected decals: present ({_dec})", flush=True)
+    if _decals_join:
+        _decals_join()
 
     # 4: assemble the pack (atomic; auto-ships loot/tasks/grade sidecars)
     run(4, total, "assemble pack",
         [PY, "-m", "eft_pipeline.assemble_bevy", m] + sc_flag + keeplods_flag, VIEWER)
-
-    # 3 (portable, post-assemble): bake the SH irradiance volume with the PORTABLE Rust baker. It runs
-    #    HERE, not up at stage 3, because it reads the ASSEMBLED pack's world triangles + BVH (shared
-    #    with bake-nav) -- no CUDA, no warp-lang, no dataset re-read -- so it runs on ANY machine and
-    #    every build ships baked lighting instead of the flat realtime fallback. Writes volume.json/
-    #    volume.bin straight into the pack (the exact format the viewer's load_sh_volume reads). Skipped
-    #    in warp mode (the CUDA volume is already in the pack) UNLESS that bake produced nothing, in
-    #    which case this is the fallback so the pack still ships lighting. Skipped only when no built
-    #    viewer exe can be found (a kit without a compiled binary).
-    _stage3_started = time.time()
-    if bake_mode != "warp" or not os.path.isfile(os.path.join(pack, "volume.bin")):
-        atlas_exe = find_atlas_exe()
-        if atlas_exe:
-            run(3, total, "bake lighting (portable SH: GPU auto w/ CPU fallback, direct/indirect split)",
-                [atlas_exe, "bake-sh", pack, "--indirect-only"], VIEWER, optional=True)
-        else:
-            print(f"[STAGE 3/{total}] lighting: skipped - viewer exe not found. Build it "
-                  f"(`cargo build --release`) or set EFT_ATLAS_EXE, then rebuild to bake lighting.",
-                  flush=True)
-    # "A volume.bin exists" is NOT "this build baked one". The sidecar migration carries the
-    # PREVIOUS pack's volume across a rebuild, so when bake-sh failed (it is optional) this line
-    # cheerfully reported success over a volume baked for the OLD geometry — a grid whose very
-    # dimensions no longer match the pack. Report what actually happened, and say plainly when the
-    # lighting on disk is stale.
-    # RECOVERABLE DEVICE LOSS, at the only layer that can recover it. bake-sh is a subprocess,
-    # and a GPU watchdog reset that escapes every in-process guard aborts it (panic = "abort").
-    # The freshness check below already detects exactly that outcome -- an optional stage that
-    # "succeeded" without producing a volume -- so instead of merely WARNING, run the bake once
-    # more with the CPU forced. Slow lighting beats stale lighting, and stale lighting shipping
-    # silently is the second bug of the original post-mortem.
-    _vol = os.path.join(pack, "volume.bin")
-    _fresh = os.path.isfile(_vol) and os.path.getmtime(_vol) >= _stage3_started
-    if not _fresh and bake_mode != "warp" and find_atlas_exe():
-        print("  lighting: the GPU-auto bake produced no fresh volume (likely a device "
-              "loss/watchdog abort) - retrying once with the CPU forced (EFT_BAKE_CPU=1)",
-              flush=True)
-        run(3, total, "bake lighting (CPU retry after GPU failure)",
-            [find_atlas_exe(), "bake-sh", pack, "--indirect-only"], VIEWER,
-            optional=True, env_extra={"EFT_BAKE_CPU": "1"})
-        _fresh = os.path.isfile(_vol) and os.path.getmtime(_vol) >= _stage3_started
-    if os.path.isfile(_vol):
-        if _fresh:
-            print("  lighting: SH irradiance volume baked into pack", flush=True)
-        else:
-            print("  lighting: WARNING - the bake did NOT produce a volume; the pack is carrying "
-                  "the PREVIOUS build's volume.bin, which was baked for different geometry. "
-                  "Re-run `atlas bake-sh <pack> --indirect-only` (add EFT_BAKE_CPU=1 if the GPU "
-                  "bake keeps losing the device) before trusting this map's lighting.", flush=True)
-        # The manifest is reconciled against the pack's real contents by finalize_pack_manifest()
-        # at the end of the build — one place, covering the volume AND the light sidecars. (This
-        # used to be an inline volume-only patch here, which is why a light sidecar that appeared
-        # after assemble stayed invisible.)
-    else:
-        print("  lighting: none (flat realtime fallback until the baker runs)", flush=True)
 
     # SEA: derive the ocean height FROM THE GAME DATA (dataset scene.json) and patch it into the
     # assembled manifest — never authored per-map. The viewer synthesizes its horizon quad at
@@ -1047,6 +1025,28 @@ def main():
     except Exception as _e:
         print(f"  sea: WARNING seaLevel derivation failed ({_e})", flush=True)
 
+    # 3 (portable, post-assemble): bake the SH irradiance volume with the PORTABLE Rust baker. It runs
+    #    HERE, not up at stage 3, because it reads the ASSEMBLED pack's world triangles + BVH (shared
+    #    with bake-nav) -- no CUDA, no warp-lang, no dataset re-read -- so it runs on ANY machine and
+    #    every build ships baked lighting instead of the flat realtime fallback. Writes volume.json/
+    #    volume.bin straight into the pack (the exact format the viewer's load_sh_volume reads). Skipped
+    #    in warp mode (the CUDA volume is already in the pack) UNLESS that bake produced nothing, in
+    #    which case this is the fallback so the pack still ships lighting. Skipped only when no built
+    #    viewer exe can be found (a kit without a compiled binary).
+    # Runs beside stages 5-8, which neither read nor write what it reads (the manifest, meshes and
+    # instances; the sea step above is the last manifest write before finalize); joined below.
+    _stage3_started = time.time()
+    _sh_join = None
+    if bake_mode != "warp" or not os.path.isfile(os.path.join(pack, "volume.bin")):
+        atlas_exe = find_atlas_exe()
+        if atlas_exe:
+            _sh_join = run_in_background(
+                3, total, "bake lighting (portable SH: GPU auto w/ CPU fallback, direct/indirect split)",
+                [atlas_exe, "bake-sh", pack, "--indirect-only"], VIEWER)
+        else:
+            print(f"[STAGE 3/{total}] lighting: skipped - viewer exe not found. Build it "
+                  f"(`cargo build --release`) or set EFT_ATLAS_EXE, then rebuild to bake lighting.",
+                  flush=True)
     # 5: grass -- DATA-DRIVEN: a map has grass iff its dataset actually yields density grids. Indoor/
     #    no-terrain maps (Factory/Labs/Labyrinth) produce none and are skipped automatically -- no
     #    hardcoded indoor list. The stage-1 inline extraction already produced grids on a FRESH build,
@@ -1140,6 +1140,15 @@ def main():
         print(f"[STAGE 8/{total}] nav: skipped - viewer exe not found. Build it "
               f"(`cargo build --release`) or set EFT_ATLAS_EXE, then rebuild to enable routing.",
               flush=True)
+    # Beside the SH bake, both hold the scene: on Streets (110 M triangles) nav ran out of memory.
+    # Bake it again once the SH bake is done.
+    if atlas_exe and not _nav_ok and _sh_join:
+        _sh_join()
+        _sh_join = None
+        print("  nav grid: the bake failed beside the SH bake (likely out of memory) - "
+              "retrying on its own", flush=True)
+        _nav_ok = run(8, total, "bake nav grid (CPU retry after the SH bake)",
+                      [atlas_exe, "bake-nav", pack], VIEWER, optional=True)
     # "A nav.bin exists" is NOT "this build baked one" -- the same hole stages 3 and 6 already had
     # guards for, and the one place it was never added. assemble_bevy stages into <pack>.building
     # and then moves EVERY file the staging dir lacks out of the live pack, unfiltered; nav.* are
@@ -1162,6 +1171,44 @@ def main():
             print("  nav grid: baked into pack (in-process CPU routing enabled)", flush=True)
     else:
         print("  nav grid: none (routing disabled for this map until the baker runs)", flush=True)
+
+    if _sh_join:
+        _sh_join()
+    # "A volume.bin exists" is NOT "this build baked one". The sidecar migration carries the
+    # PREVIOUS pack's volume across a rebuild, so when bake-sh failed (it is optional) this line
+    # cheerfully reported success over a volume baked for the OLD geometry — a grid whose very
+    # dimensions no longer match the pack. Report what actually happened, and say plainly when the
+    # lighting on disk is stale.
+    # RECOVERABLE DEVICE LOSS, at the only layer that can recover it. bake-sh is a subprocess,
+    # and a GPU watchdog reset that escapes every in-process guard aborts it (panic = "abort").
+    # The freshness check below already detects exactly that outcome -- an optional stage that
+    # "succeeded" without producing a volume -- so instead of merely WARNING, run the bake once
+    # more with the CPU forced. Slow lighting beats stale lighting, and stale lighting shipping
+    # silently is the second bug of the original post-mortem.
+    _vol = os.path.join(pack, "volume.bin")
+    _fresh = os.path.isfile(_vol) and os.path.getmtime(_vol) >= _stage3_started
+    if not _fresh and bake_mode != "warp" and find_atlas_exe():
+        print("  lighting: the GPU-auto bake produced no fresh volume (likely a device "
+              "loss/watchdog abort) - retrying once with the CPU forced (EFT_BAKE_CPU=1)",
+              flush=True)
+        run(3, total, "bake lighting (CPU retry after GPU failure)",
+            [find_atlas_exe(), "bake-sh", pack, "--indirect-only"], VIEWER,
+            optional=True, env_extra={"EFT_BAKE_CPU": "1"})
+        _fresh = os.path.isfile(_vol) and os.path.getmtime(_vol) >= _stage3_started
+    if os.path.isfile(_vol):
+        if _fresh:
+            print("  lighting: SH irradiance volume baked into pack", flush=True)
+        else:
+            print("  lighting: WARNING - the bake did NOT produce a volume; the pack is carrying "
+                  "the PREVIOUS build's volume.bin, which was baked for different geometry. "
+                  "Re-run `atlas bake-sh <pack> --indirect-only` (add EFT_BAKE_CPU=1 if the GPU "
+                  "bake keeps losing the device) before trusting this map's lighting.", flush=True)
+        # The manifest is reconciled against the pack's real contents by finalize_pack_manifest()
+        # at the end of the build — one place, covering the volume AND the light sidecars. (This
+        # used to be an inline volume-only patch here, which is why a light sidecar that appeared
+        # after assemble stayed invisible.)
+    else:
+        print("  lighting: none (flat realtime fallback until the baker runs)", flush=True)
 
     # Reconcile the manifest with the pack LAST — after the post-assemble SH bake, the gamedata
     # merge and the icon fetch have all had their say. Everything that writes into the pack after
