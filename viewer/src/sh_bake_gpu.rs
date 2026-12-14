@@ -574,6 +574,94 @@ pub fn pass_b_gpu(
     Some(to_sh4(&payload, n_probe))
 }
 
+// ---- backface counts (probe validity, virtual offset) ------------------------------------------
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ParamsF {
+    dims: [u32; 4],   // n_points n_dir stride n_node
+    fconst: [f32; 4], // golden_angle 0 0 0
+    chunk: [u32; 4],  // tris_per_chunk nodes_per_chunk point_offset 0
+}
+
+/// For each point, (rays that hit, hits on a backface) over every `stride`-th of `n_dir` Fibonacci
+/// directions: `sh_bake.rs::backface_ratio`'s counts. None means use the CPU.
+pub fn backface_counts_gpu(bvh: &Bvh, points: &[Vec3], n_dir: usize, stride: usize) -> Option<Vec<[u32; 2]>> {
+    let n_tris = bvh.tris.len();
+    let n_nodes = bvh.nodes.len();
+    let n = points.len();
+    if n_tris == 0 || n_nodes == 0 || n == 0 {
+        return None;
+    }
+    let g = init_gpu()?;
+    let plan = plan_chunks(n_tris, n_nodes, &g.limits)?;
+    // 3 tri + 3 node + points + out
+    if g.limits.max_storage_buffers_per_shader_stage < 8 {
+        eprintln!("  sh-bake/gpu: adapter has {} storage buffers/stage (< 8) — CPU", g.limits.max_storage_buffers_per_shader_stage);
+        return None;
+    }
+    let tbufs = tri_bufs(&g.device, bvh, &plan, false)?;
+    let nbufs = node_bufs(&g.device, bvh, &plan)?;
+    let pts = storage_buf_mapped(&g.device, n as u64 * 16, "sh_backface points")?;
+    {
+        let mut view = pts.slice(..).get_mapped_range_mut();
+        let f: &mut [f32] = bytemuck::cast_slice_mut(&mut view[..]);
+        for (i, p) in points.iter().enumerate() {
+            f[i * 4] = p.x;
+            f[i * 4 + 1] = p.y;
+            f[i * 4 + 2] = p.z;
+            f[i * 4 + 3] = 0.0;
+        }
+    }
+    pts.unmap();
+
+    g.device.push_error_scope(wgpu::ErrorFilter::Validation);
+    g.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+    let out_bytes = n as u64 * 8;
+    let out_buf = g.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sh_backface out"),
+        size: out_bytes,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let read_buf = g.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("sh_backface readback"),
+        size: out_bytes,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let params = ParamsF {
+        dims: [n as u32, n_dir as u32, stride.max(1) as u32, n_nodes as u32],
+        fconst: [GOLDEN_ANGLE, 0.0, 0.0, 0.0],
+        chunk: [plan.tpc as u32, plan.npc as u32, 0, 0],
+    };
+    let param_buf = uniform_buf(&g, bytemuck::bytes_of(&params));
+    let shader = g.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("sh_backface.wgsl"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("../assets/shaders/sh_backface.wgsl").into()),
+    });
+    let mut entries = vec![bgl_entry(0, wgpu::BufferBindingType::Uniform)];
+    for b in 1..=7 {
+        entries.push(ro(b));
+    }
+    entries.push(bgl_entry(8, wgpu::BufferBindingType::Storage { read_only: false }));
+    let (pipeline, bgl) = compute_pipeline(&g, &shader, "cs_backface", &entries);
+    let bind = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("sh_backface bg"),
+        layout: &bgl,
+        entries: &[
+            be(0, &param_buf), be(1, &tbufs[0]), be(2, &tbufs[1]), be(3, &tbufs[2]),
+            be(4, &nbufs[0]), be(5, &nbufs[1]), be(6, &nbufs[2]), be(7, &pts), be(8, &out_buf),
+        ],
+    });
+    let off = std::mem::offset_of!(ParamsF, chunk) + 8; // chunk.z
+    let payload = run_batched(
+        &g, &pipeline, &bind, &param_buf, bytemuck::bytes_of(&params).to_vec(), off,
+        n, n_nodes, &out_buf, &read_buf, out_bytes,
+    )?;
+    Some(payload.chunks_exact(2).map(|c| [c[0].to_bits(), c[1].to_bits()]).collect())
+}
+
 // ---- small wgpu helpers ------------------------------------------------------------------------
 
 fn uniform_buf(g: &Gpu, bytes: &[u8]) -> wgpu::Buffer {
@@ -653,6 +741,7 @@ fn run_batched(
         .and_then(|s| s.trim().parse::<f32>().ok())
         .unwrap_or(0.9)
         .clamp(0.3, 1.4);
+    let trace = std::env::var("EFT_SH_GPU_TRACE").as_deref() == Ok("1");
     // FIRST-batch size must scale with SCENE COST, not be a constant: adaptive sizing only kicks in
     // from batch 2, so on a heavy scene the fixed 4096-probe opener alone blew the watchdog before
     // any measurement existed (streets: 129 M tris / 67 M BVH nodes -> device lost, and with
@@ -668,6 +757,9 @@ fn run_batched(
             (4096.0 / shrink).max(128.0) as usize
         })
         .max(64);
+    // One dispatch covers at most this many workgroups of 64.
+    let max_batch = g.limits.max_compute_workgroups_per_dimension as usize * 64;
+    bsz = bsz.min(max_batch);
     let mut start = 0usize;
     let mut nbatch = 0u32;
     while start < n_probe {
@@ -691,6 +783,9 @@ fn run_batched(
             return None;
         }
         let dt = t0.elapsed().as_secs_f32();
+        if trace {
+            eprintln!("  sh-bake/gpu: batch {nbatch} at {start}: {cnt} in {dt:.3}s");
+        }
         start += cnt;
         nbatch += 1;
         bsz = if dt < hi {
@@ -700,7 +795,7 @@ fn run_batched(
         } else {
             bsz // sweet spot
         }
-        .clamp(2048, n_probe);
+        .clamp(2048, n_probe.min(max_batch));
     }
     if nbatch > 1 {
         eprintln!("  sh-bake/gpu: dispatched in {nbatch} adaptive probe-batches (TDR-safe)");

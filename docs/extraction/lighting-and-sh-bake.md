@@ -284,6 +284,8 @@ return o                                                  // deep inside rock: c
 
 Nearest radius first, so a probe moves the shortest distance that reaches open space - a probe dragged far stops representing its own cell.
 
+**On the GPU** (`viewer/assets/shaders/sh_backface.wgsl`, `sh_bake_gpu.rs::backface_counts_gpu`), opt-in with `EFT_SH_GPU_VALIDITY=1` and the GPU or Auto backend. One kernel counts hits and backfaces for a list of points: the probe grid for validity, and all 28 candidates of every probe to relocate for virtual offset, after which the host chooses as above (`vo_choose`). The GPU's rounding decides ties between coincident front and back faces differently, so on Lighthouse 2,905 of 1.7 M probes flip validity; its tiles differed from the CPU volume's in 2.5 m² of colour. Lighthouse: validity 43 s → 20 s, virtual offset 30 s → 20 s; Woods and Customs 17 + 16 s and 13 + 11 s. Interchange is slower: 86 + 84 s on the CPU, 140 + 118 s on the GPU, and its pass A takes 117 s, perhaps because its BVH does not fit in the 8 GB card's memory.
+
 **Restrictions and bookkeeping:**
 - Only run for probes with `validity < 128` **and** at least one of the 6 axis neighbours valid (`:589-604`). A probe deep inside rock has nowhere useful to go, and skipping it keeps the search affordable.
 - A relocated probe is lit from open space, so it is no longer a hole: set its `validity = 255` (`:630-634`).
@@ -494,7 +496,7 @@ Sizing by **dispatch wall time**, not per-probe rate: small batches under-utiliz
 3. `poll` returning `Err` mid-batch → return `None` → CPU fallback.
 4. **All-zero net**: a watchdog reset silently zeros the buffer while `poll` still returns Ok. A real bake always has structure, so if > 98% of the output floats are exactly `0.0`, treat it as a TDR and fall back (`:711-717`).
 
-**Backend selection** (`viewer/src/sh_bake.rs:963-971`): `EFT_BAKE_CPU=1` or an interactive viewer holding the GPU lease → CPU (a TDR resets the *adapter*, taking the viewer's device down too). Otherwise Auto: try GPU, fall back silently. An explicit `--backend gpu|cpu` overrides. **GPU pass B is opt-in** (`EFT_SH_GPU_BOUNCE=1`): nearest-hit is far costlier and far more per-probe-variable than any-hit occlusion, so TDR-safe batches for it would be so small that it barely beats the CPU.
+**Backend selection** (`viewer/src/sh_bake.rs:963-971`): `EFT_BAKE_CPU=1` or an interactive viewer holding the GPU lease → CPU (a TDR resets the *adapter*, taking the viewer's device down too). Otherwise Auto: try GPU, fall back silently. An explicit `--backend gpu|cpu` overrides. **GPU pass B is opt-in** (`EFT_SH_GPU_BOUNCE=1`). On Lighthouse it took 37 s in 34 batches against the CPU's 96 s, and Woods ran clean, but on an 8 GB RTX 3060 Ti it lost the device on Customs and Interchange, which kills the bake (the build then retries on the CPU). Smaller batches (0.4 s target, growing by half) did not prevent it on Customs and slowed every pass.
 
 ---
 
@@ -641,7 +643,9 @@ The bake's floors exist because the probe grid is coarse; the runtime has per-pi
 | `EFT_SH_ALBEDO_BOOST` | 1.0 | Global multiplier on per-material albedo. |
 | `EFT_SH_EMIS_GAIN` | 1.0 | Global multiplier on the emissive gather. |
 | `EFT_SH_VO` | 1 | `0` disables virtual offset. |
-| `EFT_SH_GPU_BOUNCE` | 0 | `1` runs pass B on the GPU (experimental). |
+| `EFT_SH_GPU_BOUNCE` | 0 | `1` runs pass B on the GPU. |
+| `EFT_SH_GPU_VALIDITY` | 0 | `1` runs probe validity and virtual offset on the GPU. |
+| `EFT_SH_GPU_TRACE` | 0 | `1` prints every GPU batch's size and time. |
 | `EFT_SH_GPU_BATCH_S` | 0.9 (0.3–1.4) | Target seconds per dispatch. |
 | `EFT_SH_GPU_BATCH0` | derived from BVH depth | Override the first batch size. |
 | `EFT_SH_GPU_CAP_MB` | adapter limit | Force a smaller per-binding cap to exercise multi-chunk on a small map. |
