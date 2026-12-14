@@ -52,6 +52,26 @@ const GRID_MAX_PROBES: u64 = 2_600_000;
 fn env_f32(k: &str, d: f32) -> f32 {
     std::env::var(k).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(d)
 }
+/// Validity, virtual offset and the bounce run on the GPU when the scene fits on the card; past
+/// that they are slower than the CPU (Interchange's 8.2 GB on an 8 GB card: 439 s -> 697 s). `var`
+/// set to 0 or 1 overrides; the limit is `EFT_SH_GPU_MAX_GB`.
+fn gpu_pass_on(var: &str, backend: Backend, scene_gb: f64) -> bool {
+    if !matches!(backend, Backend::Gpu | Backend::Auto) {
+        return false;
+    }
+    match std::env::var(var).as_deref().map(str::trim) {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => {
+            let max_gb = std::env::var("EFT_SH_GPU_MAX_GB")
+                .ok()
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .unwrap_or(7.5);
+            scene_gb <= max_gb
+        }
+    }
+}
+
 fn env_usize(k: &str, d: usize) -> usize {
     std::env::var(k).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(d)
 }
@@ -59,7 +79,7 @@ fn env_usize(k: &str, d: usize) -> usize {
 /// Which pass-A engine to use. `Auto` (default) tries the vendor-neutral wgpu-compute backend and
 /// silently falls back to the rayon CPU pass if there's no usable GPU (or the map won't fit even
 /// chunked); `Gpu` forces the GPU attempt (still falls back on failure, with a warning); `Cpu` skips
-/// the GPU entirely. Pass B (the diffuse bounce) always runs on the CPU for now.
+/// the GPU entirely. Validity, virtual offset and the bounce also need `gpu_pass_on`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Backend {
     Auto,
@@ -549,6 +569,8 @@ fn bake(pack: &Pack, backend: Backend) -> Result<Baked> {
     let t_bvh = Instant::now();
     let bvh = Bvh::build_axes(column_tris, true);
     eprintln!("  sh-bake: BVH {} nodes in {:.2}s", bvh.nodes.len(), t_bvh.elapsed().as_secs_f32());
+    let scene_gb = (bvh.tris.len() as f64 * 48.0 + bvh.nodes.len() as f64 * 32.0) / 1e9;
+    eprintln!("  sh-bake: scene is {scene_gb:.1} GB on the GPU");
 
     // --- sun_dir: reuse the pack's brightest directional-ish light if any, else a neutral default ---
     let sun_dir = pack_sun_dir(pack);
@@ -580,10 +602,7 @@ fn bake(pack: &Pack, backend: Backend) -> Result<Baked> {
     // Unity treats >=25% backfaces as invalid; ramp to zero over that range so a probe near a wall
     // fades out of the interpolation rather than popping.
     let validity_of = |r: f32| (((1.0 - (r / 0.25)).clamp(0.0, 1.0)) * 255.0 + 0.5) as u8;
-    // Opt-in (EFT_SH_GPU_VALIDITY=1): on an 8 GB card, faster on Lighthouse (43 + 30 s -> 20 + 20 s)
-    // but slower on Interchange (86 + 84 s -> 140 + 118 s), whose BVH may not fit in VRAM.
-    let use_gpu_rays = matches!(backend, Backend::Gpu | Backend::Auto)
-        && std::env::var("EFT_SH_GPU_VALIDITY").as_deref() == Ok("1");
+    let use_gpu_rays = gpu_pass_on("EFT_SH_GPU_VALIDITY", backend, scene_gb);
     let gpu_counts = if use_gpu_rays {
         let grid: Vec<Vec3> = (0..n_probe).map(|pi| probe_o(pi, nx, ny, gmin, spacing)).collect();
         crate::sh_bake_gpu::backface_counts_gpu(&bvh, &grid, n_dir, v_stride)
@@ -832,17 +851,13 @@ fn bake(pack: &Pack, backend: Backend) -> Result<Baked> {
         let (albedo_lut, emis_lut) = build_material_luts(pack);
         let inv_pi_boost = std::f32::consts::FRAC_1_PI * albedo_boost; // albedo/pi * boost
         // GPU bounce (nearest-hit re-cast + trilinear gather + per-material re-emit, combined with pass
-        // A), opt-in via EFT_SH_GPU_BOUNCE=1. On Lighthouse it takes 37 s against the CPU's 96 s and
-        // its tiles differ from the CPU volume's in 2.5 m² of colour, but on an 8 GB RTX 3060 Ti it
-        // lost the device (watchdog) on Customs and Interchange, killing the bake.
+        // A); see gpu_pass_on.
         // The n_moved gate is gone here for the same reason as pass A's: the shader now reads
         // every probe's TRUE position from the uploaded buffer, so a relocated probe casts its
         // bounce rays from where it actually sits. That mattered doubly for this pass -- the
         // shipped bakes are --indirect-only, where the bounce IS essentially the whole signal,
         // and 25.7% of interchange's probes are relocated.
-        let gpu_b = if matches!(backend, Backend::Gpu | Backend::Auto)
-            && env_usize("EFT_SH_GPU_BOUNCE", 0) > 0
-        {
+        let gpu_b = if gpu_pass_on("EFT_SH_GPU_BOUNCE", backend, scene_gb) {
             crate::sh_bake_gpu::pass_b_gpu(
                 &bvh, &sh_a, &positions, gmin, spacing, [nx, ny, nz], bounce_rays,
                 &albedo_lut, &emis_lut, inv_pi_boost, emis_gain,

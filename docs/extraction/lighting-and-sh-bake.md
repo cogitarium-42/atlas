@@ -284,7 +284,7 @@ return o                                                  // deep inside rock: c
 
 Nearest radius first, so a probe moves the shortest distance that reaches open space - a probe dragged far stops representing its own cell.
 
-**On the GPU** (`viewer/assets/shaders/sh_backface.wgsl`, `sh_bake_gpu.rs::backface_counts_gpu`), opt-in with `EFT_SH_GPU_VALIDITY=1` and the GPU or Auto backend. One kernel counts hits and backfaces for a list of points: the probe grid for validity, and all 28 candidates of every probe to relocate for virtual offset, after which the host chooses as above (`vo_choose`). The GPU's rounding decides ties between coincident front and back faces differently, so on Lighthouse 2,905 of 1.7 M probes flip validity; its tiles differed from the CPU volume's in 2.5 m² of colour. Lighthouse: validity 43 s → 20 s, virtual offset 30 s → 20 s; Woods and Customs 17 + 16 s and 13 + 11 s. Interchange is slower: 86 + 84 s on the CPU, 140 + 118 s on the GPU, and its pass A takes 117 s, most likely because its scene does not fit in the 8 GB card: 125 M triangles at 48 bytes and 67 M nodes at 32 come to 8.2 GB. With the Y-split tree the GPU wins on open maps (SH stage Ground Zero 76 s → 29 s, Lighthouse 141 → 71, Shoreline 179 → 67, Woods 160 → 76), ties on small maps and Customs, and loses on Reserve (195 → 220, its bounce pass slower) and Interchange (439 → 697).
+**On the GPU** (`viewer/assets/shaders/sh_backface.wgsl`, `sh_bake_gpu.rs::backface_counts_gpu`), on with the GPU or Auto backend when the scene fits on the card (see *Backend selection*). One kernel counts hits and backfaces for a list of points: the probe grid for validity, and all 28 candidates of every probe to relocate for virtual offset, after which the host chooses as above (`vo_choose`). The GPU's rounding decides ties between coincident front and back faces differently, so on Lighthouse 2,905 of 1.7 M probes flip validity; its tiles differed from the CPU volume's in 2.5 m² of colour. Lighthouse: validity 43 s → 20 s, virtual offset 30 s → 20 s; Woods and Customs 17 + 16 s and 13 + 11 s. Interchange is slower: 86 + 84 s on the CPU, 140 + 118 s on the GPU, and its pass A takes 117 s, most likely because its scene does not fit in the 8 GB card: 125 M triangles at 48 bytes and 67 M nodes at 32 come to 8.2 GB. With the Y-split tree the GPU wins on open maps (SH stage Ground Zero 76 s → 29 s, Lighthouse 141 → 71, Shoreline 179 → 67, Woods 160 → 76), ties on small maps and Customs, and loses on Reserve (195 → 220, its bounce pass slower) and Interchange (439 → 697).
 
 **Restrictions and bookkeeping:**
 - Only run for probes with `validity < 128` **and** at least one of the 6 axis neighbours valid (`:589-604`). A probe deep inside rock has nowhere useful to go, and skipping it keeps the search affordable.
@@ -494,7 +494,7 @@ Scaling toward the target rather than doubling matters: a 0.89 s batch doubled t
 3. `poll` returning `Err` mid-batch → return `None` → CPU fallback.
 4. **All-zero net**: a watchdog reset silently zeros the buffer while `poll` still returns Ok. A real bake always has structure, so if > 98% of the output floats are exactly `0.0`, treat it as a TDR and fall back (`:711-717`).
 
-**Backend selection** (`viewer/src/sh_bake.rs:963-971`): `EFT_BAKE_CPU=1` or an interactive viewer holding the GPU lease → CPU (a TDR resets the *adapter*, taking the viewer's device down too). Otherwise Auto: try GPU, fall back silently. An explicit `--backend gpu|cpu` overrides. **GPU pass B is opt-in** (`EFT_SH_GPU_BOUNCE=1`). On Lighthouse it took 37 s in 34 batches against the CPU's 96 s, and Woods ran clean, but on an 8 GB RTX 3060 Ti it lost the device on Customs and Interchange, which kills the bake (the build then retries on the CPU). Smaller batches (0.4 s target, growing by half) did not prevent it on Customs and slowed every pass.
+**Backend selection** (`viewer/src/sh_bake.rs:963-971`): `EFT_BAKE_CPU=1` or an interactive viewer holding the GPU lease → CPU (a TDR resets the *adapter*, taking the viewer's device down too). Otherwise Auto: try GPU, fall back silently. An explicit `--backend gpu|cpu` overrides. **Validity, virtual offset and pass B** also run on the GPU when the scene's triangles and nodes (48 and 32 bytes each) come to at most `EFT_SH_GPU_MAX_GB`, 7.5 GB (`gpu_pass_on`): past that the card pages and they are slower than the CPU (Interchange, 8.2 GB on an 8 GB RTX 3060 Ti: 439 s → 697 s). The build runs this bake beside the CPU nav bake, so the GPU passes pay even where they only tie alone: on Lighthouse the two bakes take 125 s together with them and 226 s without. A device loss kills the bake, and the build retries it on the CPU.
 
 ---
 
@@ -641,10 +641,11 @@ The bake's floors exist because the probe grid is coarse; the runtime has per-pi
 | `EFT_SH_ALBEDO_BOOST` | 1.0 | Global multiplier on per-material albedo. |
 | `EFT_SH_EMIS_GAIN` | 1.0 | Global multiplier on the emissive gather. |
 | `EFT_SH_VO` | 1 | `0` disables virtual offset. |
-| `EFT_SH_GPU_BOUNCE` | 0 | `1` runs pass B on the GPU. |
-| `EFT_SH_GPU_VALIDITY` | 0 | `1` runs probe validity and virtual offset on the GPU. |
+| `EFT_SH_GPU_BOUNCE` | by scene size | `0` or `1` forces pass B off or on the GPU. |
+| `EFT_SH_GPU_VALIDITY` | by scene size | `0` or `1` forces probe validity and virtual offset off or on the GPU. |
+| `EFT_SH_GPU_MAX_GB` | 7.5 | Largest scene, in GB, that the passes above take to the GPU. |
 | `EFT_SH_GPU_TRACE` | 0 | `1` prints every GPU batch's size and time. |
-| `EFT_SH_GPU_BATCH_S` | 0.9 (0.3–1.4) | Target seconds per dispatch. |
+| `EFT_SH_GPU_BATCH_S` | 0.5 (0.2–1.0) | Target seconds per dispatch. |
 | `EFT_SH_GPU_BATCH0` | derived from BVH depth | Override the first batch size. |
 | `EFT_SH_GPU_CAP_MB` | adapter limit | Force a smaller per-binding cap to exercise multi-chunk on a small map. |
 | `EFT_BAKE_CPU` | 0 | `1` forces the CPU backend everywhere (driver-crash escape hatch). |
