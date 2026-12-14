@@ -545,9 +545,9 @@ fn bake(pack: &Pack, backend: Backend) -> Result<Baked> {
         spacing[0], spacing[1], spacing[2]
     );
 
-    // --- BVH (shared with nav_bake) ---
+    // --- BVH (nav_bake's, also split on Y: these rays go in every direction) ---
     let t_bvh = Instant::now();
-    let bvh = Bvh::build(column_tris);
+    let bvh = Bvh::build_axes(column_tris, true);
     eprintln!("  sh-bake: BVH {} nodes in {:.2}s", bvh.nodes.len(), t_bvh.elapsed().as_secs_f32());
 
     // --- sun_dir: reuse the pack's brightest directional-ish light if any, else a neutral default ---

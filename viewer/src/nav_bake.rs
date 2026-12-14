@@ -1096,6 +1096,12 @@ pub(crate) struct Bvh {
 
 impl Bvh {
     pub(crate) fn build(tris: Vec<Tri>) -> Bvh {
+        Self::build_axes(tris, false)
+    }
+
+    /// `with_y` also lets a node split on Y when that is its widest extent: for rays in every
+    /// direction (the SH bake). Without it, splits are on X or Z only, best for vertical columns.
+    pub(crate) fn build_axes(tris: Vec<Tri>, with_y: bool) -> Bvh {
         let n = tris.len();
         if n == 0 {
             return Bvh {
@@ -1111,6 +1117,11 @@ impl Bvh {
         // Per-triangle centroid XZ for split ordering.
         let cx: Vec<f32> = tris.par_iter().map(|t| (t.a.x + t.b.x + t.c.x) / 3.0).collect();
         let cz: Vec<f32> = tris.par_iter().map(|t| (t.a.z + t.b.z + t.c.z) / 3.0).collect();
+        let cy: Vec<f32> = if with_y {
+            tris.par_iter().map(|t| (t.a.y + t.b.y + t.c.y) / 3.0).collect()
+        } else {
+            Vec::new()
+        };
         let mut idx: Vec<u32> = (0..n as u32).into_par_iter().collect();
 
         // Every split is at the midpoint of its range, so the tree's shape, and with it each
@@ -1149,6 +1160,7 @@ impl Bvh {
             tris: &[Tri],
             cx: &[f32],
             cz: &[f32],
+            cy: &[f32],
             starts: &[u32],
             leaf: &[bool],
             out: &Out,
@@ -1183,24 +1195,32 @@ impl Bvh {
             if leaf[node] {
                 return;
             }
-            // Split on the wider of X/Z (the axes that matter for vertical-ray XZ pruning).
-            let use_x = (mx.x - mn.x) >= (mx.z - mn.z);
-            let key = |ti: u32| -> f32 { if use_x { cx[ti as usize] } else { cz[ti as usize] } };
+            // Split on the wider of X/Z (the axes that matter for vertical-ray XZ pruning), or on
+            // Y when it is given and wider than both.
+            let (ex, ey, ez) = (mx.x - mn.x, mx.y - mn.y, mx.z - mn.z);
+            let keys = if !cy.is_empty() && ey > ex && ey > ez {
+                cy
+            } else if ex >= ez {
+                cx
+            } else {
+                cz
+            };
+            let key = |ti: u32| -> f32 { keys[ti as usize] };
             let mid = idx.len() / 2;
             idx.select_nth_unstable_by(mid, |&x, &y| key(x).total_cmp(&key(y)));
             let (a, b) = idx.split_at_mut(mid);
             let l = starts[node] as usize;
             if a.len() + b.len() >= 1 << 12 {
                 rayon::join(
-                    || fill(l, a, tris, cx, cz, starts, leaf, out),
-                    || fill(l + 1, b, tris, cx, cz, starts, leaf, out),
+                    || fill(l, a, tris, cx, cz, cy, starts, leaf, out),
+                    || fill(l + 1, b, tris, cx, cz, cy, starts, leaf, out),
                 );
             } else {
-                fill(l, a, tris, cx, cz, starts, leaf, out);
-                fill(l + 1, b, tris, cx, cz, starts, leaf, out);
+                fill(l, a, tris, cx, cz, cy, starts, leaf, out);
+                fill(l + 1, b, tris, cx, cz, cy, starts, leaf, out);
             }
         }
-        fill(0, &mut idx, &tris, &cx, &cz, &shape_starts, &shape_leaf, &out);
+        fill(0, &mut idx, &tris, &cx, &cz, &cy, &shape_starts, &shape_leaf, &out);
 
         // Reorder triangles into leaf (idx) order so leaf ranges index `tris` directly.
         let tris_ordered: Vec<Tri> = idx.par_iter().map(|&i| tris[i as usize]).collect();

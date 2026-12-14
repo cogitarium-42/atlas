@@ -148,13 +148,13 @@ BvhNode { min, max : vec3,          // nav_bake.rs:1069-1075
                                     // internal (count == 0): children at start, start+1
 ```
 
-The tree is a median split over **XZ only**, but node AABBs are full 3-D, so it is a valid (if not Y-optimal) accelerator for arbitrary rays (`viewer/src/sh_bake.rs:125-129`).
+The tree is a median split on the node's widest axis (`Bvh::build_axes(tris, true)`); the nav bake's own tree splits on X or Z only, which suits its vertical columns. Splitting on Y too made every map's CPU bake 1.2-2.2x faster (Lighthouse 201 s → 141 s, Interchange 665 s → 439 s).
 
 **Ray tests** - `RAY_EPS = 0.02` m is both the slab-entry clamp and the triangle `t_min` (`viewer/src/sh_bake.rs:43`):
 
 - Slab: `enter = max(min(t0,t1).{x,y,z}, RAY_EPS)`, `exit = min(max(t0,t1).{x,y,z})`; reject when `enter > exit || enter > t_max` (`:139-147`).
 - Möller–Trumbore, parallel threshold `|det| < 1e-8`, accepts `t ∈ (RAY_EPS, t_max)` (`:166-191`).
-- Any-hit (occlusion) early-outs on the first hit. Nearest-hit has no early-out; instead `best_t` prunes any box whose entry is already farther, and children are pushed **far-first** so the near child pops first and tightens `best_t` (`:234-248`). Ordering affects speed only, never which hit is nearest.
+- Any-hit (occlusion) early-outs on the first hit. Nearest-hit has no early-out; instead `best_t` prunes any box whose entry is already farther, and children are pushed **far-first** so the near child pops first and tightens `best_t` (`:234-248`). Ordering affects speed, and which of two coincident triangles at the same `t` wins: changing the tree's splits moved 0.05-0.6% of probes on the large maps by more than 5%, and up to 11% on small indoor ones (Labyrinth).
 - GPU walks use a fixed 64-entry stack with `sp < 63` push guards (`viewer/assets/shaders/sh_bake.wgsl:90,105-106`).
 
 Two `t_max` conventions carry all the meaning: the **sky ray** is unbounded (does the ray escape?), the **shadow ray** uses `dist - 0.1` (is anything *between* probe and bulb?). "Unbounded" is spelled differently per backend: `f32::INFINITY` on the CPU path (`viewer/src/sh_bake.rs:653`, `:267`) versus the finite sentinel `1.0e30` in the GPU port (`viewer/assets/shaders/sh_bake.wgsl:148`). This is the one place the two backends are not literally the same constant (§12).
@@ -284,7 +284,7 @@ return o                                                  // deep inside rock: c
 
 Nearest radius first, so a probe moves the shortest distance that reaches open space - a probe dragged far stops representing its own cell.
 
-**On the GPU** (`viewer/assets/shaders/sh_backface.wgsl`, `sh_bake_gpu.rs::backface_counts_gpu`), opt-in with `EFT_SH_GPU_VALIDITY=1` and the GPU or Auto backend. One kernel counts hits and backfaces for a list of points: the probe grid for validity, and all 28 candidates of every probe to relocate for virtual offset, after which the host chooses as above (`vo_choose`). The GPU's rounding decides ties between coincident front and back faces differently, so on Lighthouse 2,905 of 1.7 M probes flip validity; its tiles differed from the CPU volume's in 2.5 m² of colour. Lighthouse: validity 43 s → 20 s, virtual offset 30 s → 20 s; Woods and Customs 17 + 16 s and 13 + 11 s. Interchange is slower: 86 + 84 s on the CPU, 140 + 118 s on the GPU, and its pass A takes 117 s, perhaps because its BVH does not fit in the 8 GB card's memory.
+**On the GPU** (`viewer/assets/shaders/sh_backface.wgsl`, `sh_bake_gpu.rs::backface_counts_gpu`), opt-in with `EFT_SH_GPU_VALIDITY=1` and the GPU or Auto backend. One kernel counts hits and backfaces for a list of points: the probe grid for validity, and all 28 candidates of every probe to relocate for virtual offset, after which the host chooses as above (`vo_choose`). The GPU's rounding decides ties between coincident front and back faces differently, so on Lighthouse 2,905 of 1.7 M probes flip validity; its tiles differed from the CPU volume's in 2.5 m² of colour. Lighthouse: validity 43 s → 20 s, virtual offset 30 s → 20 s; Woods and Customs 17 + 16 s and 13 + 11 s. Interchange is slower: 86 + 84 s on the CPU, 140 + 118 s on the GPU, and its pass A takes 117 s, most likely because its scene does not fit in the 8 GB card: 125 M triangles at 48 bytes and 67 M nodes at 32 come to 8.2 GB. With the Y-split tree the GPU wins on open maps (SH stage Ground Zero 76 s → 29 s, Lighthouse 141 → 71, Shoreline 179 → 67, Woods 160 → 76), ties on small maps and Customs, and loses on Reserve (195 → 220, its bounce pass slower) and Interchange (439 → 697).
 
 **Restrictions and bookkeeping:**
 - Only run for probes with `validity < 128` **and** at least one of the 6 axis neighbours valid (`:589-604`). A probe deep inside rock has nowhere useful to go, and skipping it keeps the search affordable.
@@ -477,18 +477,16 @@ Pass B adds `inv_sp` = `1/spacing` with `.w = bnorm` and renames `consts` → `f
 **Adaptive TDR-safe batching** (`viewer/src/sh_bake_gpu.rs:626-719`). A single whole-map dispatch is fastest but blows the ~2 s Windows GPU watchdog; the driver then resets the device and the output comes back as zeros. So:
 
 ```
-budget hi = 0.9 s (clamp 0.3..1.4)
+budget hi = 0.5 s (clamp 0.2..1.0)
 first batch:  depth  = log2(max(n_nodes, 2))
               shrink = 2^(max(depth - 18, 0) / 2)      // 1x under 2^18 nodes, 16x at 2^26
               bsz    = max(4096 / shrink, 128), then max(bsz, 64)
 per batch:    measure the poll wall time dt
-              dt < hi        → bsz *= 2
-              dt > hi * 1.6  → bsz /= 2  (floor 2048)
-              else             hold
-              clamp(bsz, 2048, n_probe)
+              bsz *= clamp(hi / dt, 0.5, 2)
+              clamp(bsz, 2048, min(n_probe, max workgroups * 64))
 ```
 
-Sizing by **dispatch wall time**, not per-probe rate: small batches under-utilize the GPU and report an inflated rate, which traps rate-based sizing at tiny batches forever. The first batch must scale with scene cost because adaptive sizing only has a measurement from batch 2 onward. *Unverified: the supporting anecdote - a fixed 4096-probe opener alone losing the device on a 129 M-tri / 67 M-node scene - is attested only by the source comment at `viewer/src/sh_bake_gpu.rs:656-661`.*
+Scaling toward the target rather than doubling matters: a 0.89 s batch doubled took the next one past 2 s on Customs and Interchange. Sizing by **dispatch wall time**, not per-probe rate: small batches under-utilize the GPU and report an inflated rate, which traps rate-based sizing at tiny batches forever. The first batch must scale with scene cost because adaptive sizing only has a measurement from batch 2 onward. *Unverified: the supporting anecdote - a fixed 4096-probe opener alone losing the device on a 129 M-tri / 67 M-node scene - is attested only by the source comment at `viewer/src/sh_bake_gpu.rs:656-661`.*
 
 **Four independent safety layers**, all required:
 1. `on_uncaptured_error` must **log and continue**. wgpu's default handler panics; a mid-batch device loss surfaces as "Parent device is lost" from `poll` and aborts the whole build stage, skipping the graceful fallback (`:106-108`).

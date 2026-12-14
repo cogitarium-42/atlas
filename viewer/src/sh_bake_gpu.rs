@@ -708,7 +708,7 @@ fn be<'a>(binding: u32, buf: &'a wgpu::Buffer) -> wgpu::BindGroupEntry<'a> {
 /// Adaptive probe-BATCHED dispatch: cover a subset of probes per submission and yield between them so
 /// no single submit trips the OS GPU watchdog (~2 s TDR on Windows — a full-map dispatch of the costly
 /// nearest-hit bounce or a giant-BVH pass A blows past it and the driver resets, discarding the output
-/// as zeros). `chunk.z` carries the probe offset; batch size auto-tunes toward ~0.4 s/dispatch, so a
+/// as zeros). `chunk.z` carries the probe offset; batch size auto-tunes toward ~0.5 s/dispatch, so a
 /// tiny map runs in a few big batches and interchange in many small ones. Returns the f32 payload.
 #[allow(clippy::too_many_arguments)]
 fn run_batched(
@@ -730,17 +730,14 @@ fn run_batched(
     // each from the PREVIOUS batch's measured rate to target ~`budget` s (encode/submit are ~free; the
     // poll wall time IS the batch's GPU time). Start small and cap growth so an early hot region can't
     // overshoot into the watchdog; small maps converge to a couple of big (efficient) batches.
-    // Batch-size control by DISPATCH WALL TIME (not per-probe rate — small batches under-utilise the
-    // GPU and report an inflated rate, which traps rate-based sizing at tiny batches). Double while a
-    // batch runs comfortably under the ~2 s watchdog, hold in the sweet spot, shrink if it ran long.
-    // Doubling is at most 2x/step from a batch already < `hi`, so the next batch (even in a ~2x hotter
-    // region) stays under the watchdog. A batch that still TDRs loses the device -> poll errors -> CPU
-    // fallback (+ the all-zero net below), so correctness holds regardless.
+    // Each batch is scaled by target / its own wall time, at most 2x either way, so the next one aims
+    // at the target and a region up to ~3x costlier still stays under the watchdog. A lost device
+    // panics inside wgpu's poll (the build then retries the stage on the CPU).
     let hi = std::env::var("EFT_SH_GPU_BATCH_S")
         .ok()
         .and_then(|s| s.trim().parse::<f32>().ok())
-        .unwrap_or(0.9)
-        .clamp(0.3, 1.4);
+        .unwrap_or(0.5)
+        .clamp(0.2, 1.0);
     let trace = std::env::var("EFT_SH_GPU_TRACE").as_deref() == Ok("1");
     // FIRST-batch size must scale with SCENE COST, not be a constant: adaptive sizing only kicks in
     // from batch 2, so on a heavy scene the fixed 4096-probe opener alone blew the watchdog before
@@ -788,14 +785,11 @@ fn run_batched(
         }
         start += cnt;
         nbatch += 1;
-        bsz = if dt < hi {
-            bsz * 2 // comfortably under the watchdog -> grow toward the efficient regime
-        } else if dt > hi * 1.6 {
-            (bsz / 2).max(2048) // ran long -> back off
-        } else {
-            bsz // sweet spot
-        }
-        .clamp(2048, n_probe.min(max_batch));
+        // Scale toward the target from this batch's own rate. Doubling whenever a batch ran under
+        // the target let a 0.89 s batch become a ~1.8 s one, and the next region of Customs' bounce
+        // lost the device.
+        let scale = (hi / dt.max(1e-3)).clamp(0.5, 2.0);
+        bsz = ((bsz as f32 * scale) as usize).clamp(2048, n_probe.min(max_batch));
     }
     if nbatch > 1 {
         eprintln!("  sh-bake/gpu: dispatched in {nbatch} adaptive probe-batches (TDR-safe)");
