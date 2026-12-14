@@ -494,7 +494,7 @@ Scaling toward the target rather than doubling matters: a 0.89 s batch doubled t
 3. `poll` returning `Err` mid-batch → return `None` → CPU fallback.
 4. **All-zero net**: a watchdog reset silently zeros the buffer while `poll` still returns Ok. A real bake always has structure, so if > 98% of the output floats are exactly `0.0`, treat it as a TDR and fall back (`:711-717`).
 
-**Backend selection** (`viewer/src/sh_bake.rs:963-971`): `EFT_BAKE_CPU=1` or an interactive viewer holding the GPU lease → CPU (a TDR resets the *adapter*, taking the viewer's device down too). Otherwise Auto: try GPU, fall back silently. An explicit `--backend gpu|cpu` overrides. **Validity, virtual offset and pass B** also run on the GPU when the scene's triangles and nodes (48 and 32 bytes each) come to at most `EFT_SH_GPU_MAX_GB`, 7.5 GB (`gpu_pass_on`): past that the card pages and they are slower than the CPU (Interchange, 8.2 GB on an 8 GB RTX 3060 Ti: 439 s → 697 s). The build runs this bake beside the CPU nav bake, so the GPU passes pay even where they only tie alone: on Lighthouse the two bakes take 125 s together with them and 226 s without. A device loss kills the bake, and the build retries it on the CPU.
+**Backend selection** (`viewer/src/sh_bake.rs:963-971`): `EFT_BAKE_CPU=1` or an interactive viewer holding the GPU lease → CPU (a TDR resets the *adapter*, taking the viewer's device down too). Otherwise Auto: try GPU, fall back silently. An explicit `--backend gpu|cpu` overrides. **Validity, virtual offset and pass B** also run on the GPU when the scene's triangles and nodes (48 and 32 bytes each) come to at most `EFT_SH_GPU_MAX_GB`, 7.5 GB (`gpu_pass_on`): past that the card pages and they are slower than the CPU (Interchange, 8.2 GB on an 8 GB RTX 3060 Ti: 439 s → 697 s). The build runs this bake beside the CPU nav bake, so the GPU passes pay even where they only tie alone: on Lighthouse the two bakes take 125 s together with them and 226 s without. A device loss kills the bake, and the build retries it on the CPU. Batches shrink to one workgroup of 64 probes: Streets' bounce costs up to 20 ms a probe in its densest blocks, where a floor of 2048 probes lost the device whatever the scene's size; without it all of Streets' 7.4 GB bakes on the GPU in 253 s, its bounce 157 s against 101 s on the CPU alone, with single batches of 64–150 probes taking up to 1.9 s.
 
 ---
 
@@ -647,6 +647,7 @@ The bake's floors exist because the probe grid is coarse; the runtime has per-pi
 | `EFT_SH_GPU_TRACE` | 0 | `1` prints every GPU batch's size and time. |
 | `EFT_SH_GPU_BATCH_S` | 0.5 (0.2–1.0) | Target seconds per dispatch. |
 | `EFT_SH_GPU_BATCH0` | derived from BVH depth | Override the first batch size. |
+| `EFT_SH_BVH_LEAF` | 4 | Most triangles in a BVH leaf. 8 halves the nodes (Streets 7.4 → 6.3 GB) but doubled pass A on the GPU (39 s → 97 s). |
 | `EFT_SH_GPU_CAP_MB` | adapter limit | Force a smaller per-binding cap to exercise multi-chunk on a small map. |
 | `EFT_BAKE_CPU` | 0 | `1` forces the CPU backend everywhere (driver-crash escape hatch). |
 | `EFT_GI` | sidecar `gi_intensity`, else 1.0 | Viewer-side GI multiplier override; non-finite or negative values fall back to 1.0 (`viewer/src/render/gpu_driven.rs:5276-5280`). |

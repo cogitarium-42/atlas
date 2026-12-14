@@ -1096,12 +1096,14 @@ pub(crate) struct Bvh {
 
 impl Bvh {
     pub(crate) fn build(tris: Vec<Tri>) -> Bvh {
-        Self::build_axes(tris, false)
+        Self::build_axes(tris, false, LEAF_MAX)
     }
 
     /// `with_y` also lets a node split on Y when that is its widest extent: for rays in every
     /// direction (the SH bake). Without it, splits are on X or Z only, best for vertical columns.
-    pub(crate) fn build_axes(tris: Vec<Tri>, with_y: bool) -> Bvh {
+    /// `leaf_max` bounds a leaf's triangles; the node count halves each time it doubles.
+    pub(crate) fn build_axes(tris: Vec<Tri>, with_y: bool, leaf_max: usize) -> Bvh {
+        let leaf_max = leaf_max.max(1);
         let n = tris.len();
         if n == 0 {
             return Bvh {
@@ -1128,12 +1130,12 @@ impl Bvh {
         // node's index and range, depends only on `n`. Lay it out first in the order a serial
         // depth-first build allocates nodes (children of a node at consecutive indices, right
         // subtree visited first), then fill bounds and partition subtrees in parallel.
-        let mut nodes: Vec<BvhNode> = Vec::with_capacity(2 * (n / LEAF_MAX).max(1) + 8);
+        let mut nodes: Vec<BvhNode> = Vec::with_capacity(2 * (n / leaf_max).max(1) + 8);
         nodes.push(BvhNode { min: Vec3::ZERO, max: Vec3::ZERO, start: 0, count: 0 });
         let mut stack: Vec<(usize, usize, usize)> = vec![(0usize, 0usize, n)];
         while let Some((node, lo, hi)) = stack.pop() {
             let count = hi - lo;
-            if count <= LEAF_MAX {
+            if count <= leaf_max {
                 nodes[node].start = lo as u32;
                 nodes[node].count = count as u32;
                 continue;

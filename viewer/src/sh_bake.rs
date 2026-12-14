@@ -566,8 +566,9 @@ fn bake(pack: &Pack, backend: Backend) -> Result<Baked> {
     );
 
     // --- BVH (nav_bake's, also split on Y: these rays go in every direction) ---
+    // `EFT_SH_BVH_LEAF` 8 halves the nodes the GPU holds but doubles pass A on the GPU.
     let t_bvh = Instant::now();
-    let bvh = Bvh::build_axes(column_tris, true);
+    let bvh = Bvh::build_axes(column_tris, true, env_usize("EFT_SH_BVH_LEAF", 4));
     eprintln!("  sh-bake: BVH {} nodes in {:.2}s", bvh.nodes.len(), t_bvh.elapsed().as_secs_f32());
     let scene_gb = (bvh.tris.len() as f64 * 48.0 + bvh.nodes.len() as f64 * 32.0) / 1e9;
     eprintln!("  sh-bake: scene is {scene_gb:.1} GB on the GPU");

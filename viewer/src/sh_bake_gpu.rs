@@ -789,7 +789,8 @@ fn run_batched(
         // the target let a 0.89 s batch become a ~1.8 s one, and the next region of Customs' bounce
         // lost the device.
         let scale = (hi / dt.max(1e-3)).clamp(0.5, 2.0);
-        bsz = ((bsz as f32 * scale) as usize).clamp(2048, n_probe.min(max_batch));
+        // No floor beyond a workgroup: Streets' bounce costs up to 20 ms a probe in places.
+        bsz = ((bsz as f32 * scale) as usize).clamp(64, n_probe.min(max_batch));
     }
     if nbatch > 1 {
         eprintln!("  sh-bake/gpu: dispatched in {nbatch} adaptive probe-batches (TDR-safe)");
