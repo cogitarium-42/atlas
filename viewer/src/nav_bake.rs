@@ -1954,6 +1954,12 @@ fn resolve_column(
     for (i, &f) in floors.iter().take(n).enumerate() {
         hout[i] = f;
     }
+    // On overflow the topmost surface replaces the highest kept one: agents walk the lowest
+    // floors, and a raster view drawing the column from above needs its roof, not a slab
+    // somewhere inside the building.
+    if floors.len() > k && k > 1 {
+        hout[k - 1] = floors[floors.len() - 1];
+    }
     (n, door_cell, floors.len())
 }
 
@@ -2136,8 +2142,9 @@ pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
     let FOOTPRINT_PROBES = footprint_probes;
     let mut heights = vec![MISS; m];
     let mut door = vec![0u8; cells];
-    // Columns holding more walkable surfaces than `k` can store. The highest ones are dropped
-    // (the lowest k are kept, since that is where agents walk), but a map where this is large is
+    // Columns holding more walkable surfaces than `k` can store. The lowest k - 1 and the
+    // topmost are kept (agents walk the lowest; the top is the column's roof), but a map where
+    // this is large is
     // a map baked with too few layers, and that must be visible rather than inferred later from
     // a spawn that mysteriously snapped onto a roof.
     let layer_overflow = std::sync::atomic::AtomicUsize::new(0);
@@ -2247,7 +2254,8 @@ pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
     if n_over > 0 {
         let deepest = deepest_column.load(std::sync::atomic::Ordering::Relaxed);
         eprintln!(
-            "  nav-bake: LAYER OVERFLOW: {n_over} column(s) hold more than {k} walkable surfaces              (deepest {deepest}); the lowest {k} are kept and the surfaces above them dropped.              Re-bake with --layers {} to keep all of them.",
+            "  nav-bake: LAYER OVERFLOW: {n_over} column(s) hold more than {k} walkable surfaces              (deepest {deepest}); the lowest {} and the topmost are kept and the ones between dropped.              Re-bake with --layers {} to keep all of them.",
+            k - 1,
             deepest.next_power_of_two().max(k)
         );
     }
