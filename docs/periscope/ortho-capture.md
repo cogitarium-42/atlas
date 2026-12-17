@@ -16,10 +16,17 @@ comes from is named here, so drift on either side can be traced.
 | `EFT_ORTHO_LIGHT` | — | rig preset: `contract` (default), `bright`, `flat`, `pack` (Atlas's own lighting) |
 | `EFT_ORTHO_SUN="x,y,z,energy"`, `EFT_ORTHO_ENV="r,g,b"` | — | override the preset's sun (pack space, toward the sun) and ambient radiance |
 | `EFT_ORTHO_BATCH=<file.json>` | the `render_map.py` loop | many tiles from one pack load |
+| `EFT_ORTHO_RELIEF="contact,edge[,radius]"` | — | optional batch shading before grading. Strengths 0–1, contact radius 0.05–1.5 m (default 0.8 m). Off when unset |
 | `EFT_ORTHO_OFFSCREEN=0` | — | A/B only: render a single tile to the window |
 
 Also required: `EFT_CULL_PX=0,0` and `EFT_HIZ=0` (see *Culling*). Leave `EFT_TAA` off. Malformed
 input is refused rather than approximated: a wrong frame would be compared as if it were valid.
+
+For a scratch comparison, set `EFT_ORTHO_RELIEF=0.45,0.5,0.8` on the batch
+process only. Keep 2 m of overscan. The pass darkens the foot of tall
+objects and outlines the upper lip of drops in the visible depth buffer.
+It leaves heights and alpha alone. Tree crowns and furniture can also
+receive shading. Periscope's chunk cache does not track this variable.
 
 ## Batch mode
 
