@@ -155,6 +155,40 @@ fn colliders_enabled() -> bool {
     std::env::var("EFT_NAV_COLLIDERS").as_deref() != Ok("0")
 }
 
+/// `EFT_NAV_STAGES=<dir>` (opt-in diagnostics, off by default): also write the grids between the
+/// bake's stages there -- `raw`/`eroded`/`cleared` floors, `cand`/`cand_src` (every up-facing surface
+/// and the triangle source behind it), `cap_src` (what caps a surface), `clr_src` (the wall that
+/// removed a floor) and `src-names.json` (source id -> instance / collider name) -- for
+/// Periscope's `structural_support.py`. Source ids tag triangles: an instance index, or
+/// `COLLIDER_SRC | collider index`.
+fn stages_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("EFT_NAV_STAGES").filter(|s| !s.is_empty()).map(Into::into)
+}
+
+const COLLIDER_SRC: u32 = 0x8000_0000;
+
+/// `EFT_NAV_SKIP_ROLES=cutout,...` (diagnostic): leave render faces of these material roles out of
+/// the bake, e.g. `cutout` for the bake without foliage-like faces.
+fn skip_roles() -> Vec<String> {
+    std::env::var("EFT_NAV_SKIP_ROLES")
+        .unwrap_or_default()
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// `EFT_NAV_BOUNDS="min_x min_z max_x max_z"` (diagnostic): pin the grid so two bakes align cell for
+/// cell. Pack coordinates, the `nav.json` fields `min_x`, `min_z` and the last cell's coordinates.
+fn pinned_bounds() -> Option<[f32; 4]> {
+    let v: Vec<f32> = std::env::var("EFT_NAV_BOUNDS")
+        .ok()?
+        .split_whitespace()
+        .filter_map(|s| s.parse().ok())
+        .collect();
+    (v.len() == 4).then(|| [v[0], v[1], v[2], v[3]])
+}
+
 fn load_agent() -> Option<NavAgent> {
     let txt = std::fs::read_to_string(crate::paths::shared_dir().join("nav_agents.json")).ok()?;
     let v: serde_json::Value = serde_json::from_str(&txt).ok()?;
@@ -278,6 +312,8 @@ struct Hit {
     y: f32,
     ny: f32,
     door: bool,
+    /// The triangle's `mat`: a source id when `EFT_NAV_STAGES` tags triangles, else the material.
+    src: u32,
 }
 
 // ---- door name rules (port of bake_nav.py DOOR_RE / DOOR_SKIP, hand-rolled: no regex dep) ------
@@ -402,6 +438,13 @@ fn instance_small_footprint(aff: &glam::Affine3A, lmin: Vec3, lmax: Vec3) -> boo
 ///   * `wall_tris` — the NEW near-vertical WALL faces (|ny| < WALL_MAX_NY, area >= WALL_MIN_AREA)
 ///     for the horizontal-segment wall BVH, EXCLUDING door panels (small door-tagged instances).
 pub(crate) fn build_tris(pack: &Pack) -> (Vec<Tri>, Vec<Tri>, f32, f32, usize) {
+    build_tris_tagged(pack, false)
+}
+
+/// `build_tris`; with `tag_src` each triangle's `mat` holds its source id (see [`stages_dir`])
+/// instead of its material, which only `sh_bake` reads.
+fn build_tris_tagged(pack: &Pack, tag_src: bool) -> (Vec<Tri>, Vec<Tri>, f32, f32, usize) {
+    let skip = skip_roles();
     let by_mesh = pack.instances_by_mesh();
     let mut tris: Vec<Tri> = Vec::new();
     let mut walls: Vec<Tri> = Vec::new();
@@ -481,6 +524,15 @@ pub(crate) fn build_tris(pack: &Pack) -> (Vec<Tri>, Vec<Tri>, f32, f32, usize) {
                 {
                     continue;
                 }
+                if !skip.is_empty()
+                    && pack
+                        .materials
+                        .get(mat as usize)
+                        .is_some_and(|m| skip.iter().any(|r| *r == m.role))
+                {
+                    continue;
+                }
+                let mat = if tag_src { iid } else { mat };
                 let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
                 // Defensive: a bad index just skips the face (release is panic=abort).
                 if i0 >= geom.positions.len() || i1 >= geom.positions.len() || i2 >= geom.positions.len() {
@@ -531,7 +583,7 @@ pub(crate) fn build_tris(pack: &Pack) -> (Vec<Tri>, Vec<Tri>, f32, f32, usize) {
     // baked so far walked straight through. Unity bakes its own navmesh from exactly this
     // (NavMeshSurface.m_UseGeometry = PhysicsColliders), so this is the game's own input, not an
     // approximation of it.
-    let n_col = add_collider_tris(pack, &mut tris, &mut walls, &mut min_y, &mut max_y);
+    let n_col = add_collider_tris(pack, &mut tris, &mut walls, &mut min_y, &mut max_y, tag_src);
     if n_col > 0 {
         eprintln!("  nav-bake: +{n_col} triangles from physics colliders");
     }
@@ -570,6 +622,7 @@ fn add_collider_tris(
     walls: &mut Vec<Tri>,
     min_y: &mut f32,
     max_y: &mut f32,
+    tag_src: bool,
 ) -> usize {
     if pack.colliders.is_empty() || !colliders_enabled() {
         return 0;
@@ -600,7 +653,8 @@ fn add_collider_tris(
     let mut verts: Vec<Vec3> = Vec::with_capacity(64);
     let mut idx: Vec<[u32; 3]> = Vec::with_capacity(64);
 
-    for c in &pack.colliders {
+    for (ci, c) in pack.colliders.iter().enumerate() {
+        let mat = if tag_src { COLLIDER_SRC | ci as u32 } else { 0 };
         if c.is_trigger() {
             skipped_trigger += 1;
             continue;
@@ -704,7 +758,7 @@ fn add_collider_tris(
                 && ny.abs() < WALL_MAX_NY
                 && (0.5 * nlen >= WALL_MIN_AREA || span_y >= WALL_MIN_SPAN_Y)
             {
-                walls.push(Tri { a, b, c: cc, ny, door: false, mat: 0 });
+                walls.push(Tri { a, b, c: cc, ny, door: false, mat });
             }
             let xz_area2 = (e1.x * e2.z - e1.z * e2.x).abs();
             if xz_area2 < MIN_XZ_AREA2 {
@@ -712,7 +766,7 @@ fn add_collider_tris(
             }
             *min_y = min_y.min(a.y.min(b.y.min(cc.y)));
             *max_y = max_y.max(a.y.max(b.y.max(cc.y)));
-            tris.push(Tri { a, b, c: cc, ny, door: is_door, mat: 0 });
+            tris.push(Tri { a, b, c: cc, ny, door: is_door, mat });
         }
     }
     eprintln!(
@@ -1248,7 +1302,7 @@ impl Bvh {
                 for t in &self.tris[s..s + node.count as usize] {
                     if let Some(y) = tri_vertical_y(t, x, z) {
                         if y >= y_low && y <= y_high {
-                            out.push(Hit { y, ny: t.ny, door: t.door });
+                            out.push(Hit { y, ny: t.ny, door: t.door, src: t.mat });
                         }
                     }
                 }
@@ -1425,9 +1479,15 @@ impl WallBvh {
     /// means a wall occupies that volume). Used to flag a cell whose body column contains a wall so
     /// the simplifier never straightens a chord THROUGH it (the sub-cell walls that block no
     /// cell-edge and so are invisible to the per-edge blk mask).
+    #[inline]
     fn box_overlaps(&self, bmin: Vec3, bmax: Vec3, stack: &mut Vec<u32>) -> bool {
+        self.box_first(bmin, bmax, stack).is_some()
+    }
+
+    /// The `mat` (source id when tagged) of the first wall triangle `box_overlaps` finds.
+    fn box_first(&self, bmin: Vec3, bmax: Vec3, stack: &mut Vec<u32>) -> Option<u32> {
         if self.tris.is_empty() {
-            return false;
+            return None;
         }
         stack.clear();
         stack.push(0);
@@ -1468,7 +1528,7 @@ impl WallBvh {
                     // interiors (and the ground the spawns stand on) with them. Finish the job with
                     // the exact separating-axis test.
                     if tri_box_overlap(t.a, t.b, t.c, bmin, bmax) {
-                        return true;
+                        return Some(t.mat);
                     }
                 }
             } else {
@@ -1476,7 +1536,7 @@ impl WallBvh {
                 stack.push(node.start + 1);
             }
         }
-        false
+        None
     }
 }
 
@@ -1954,6 +2014,12 @@ fn resolve_column(
     for (i, &f) in floors.iter().take(n).enumerate() {
         hout[i] = f;
     }
+    // On overflow the topmost surface replaces the highest kept one: agents walk the lowest
+    // floors, and a raster view drawing the column from above needs its roof, not a slab
+    // somewhere inside the building.
+    if floors.len() > k && k > 1 {
+        hout[k - 1] = floors[floors.len() - 1];
+    }
     (n, door_cell, floors.len())
 }
 
@@ -2058,6 +2124,143 @@ impl Baked {
     }
 }
 
+/// Write `<dir>/name` as raw little-endian values.
+fn write_stage<T: bytemuck::NoUninit>(dir: &Path, name: &str, data: &[T]) -> Result<()> {
+    let path = dir.join(name);
+    std::fs::write(&path, bytemuck::cast_slice::<T, u8>(data))
+        .with_context(|| format!("writing {}", path.display()))
+}
+
+/// `EFT_NAV_STAGES`: the pre-headroom surfaces of every column, recomputed from the BVH in a second
+/// pass so the bake itself is untouched. Per cell and layer (grids are `nz x nx x k`):
+/// `raw` the floors `resolve_column` keeps, before erosion; `cand` every up-facing surface within
+/// the agent's slope, highest first, with `cand_src` its source id and `cap_src` the source of the
+/// nearest surface above it within the agent's height (the cap headroom would trip on); `eroded`
+/// the floors that survive the footprint erosion; and `src-names.json` for the ids.
+fn write_stage_surfaces(
+    dir: &Path,
+    pack: &Pack,
+    bvh: &Bvh,
+    eroded: &[f32],
+    (nx, nz, k): (usize, usize, usize),
+    (min_x, min_z, res): (f32, f32, f32),
+    (y_low, y_high): (f32, f32),
+) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    let m = nx * nz * k;
+    let mut raw = vec![MISS; m];
+    let mut cand = vec![MISS; m];
+    let mut cand_src = vec![u32::MAX; m];
+    let mut cap_src = vec![u32::MAX; m];
+    let up = agent().slope_deg.to_radians().cos();
+    let body = agent().height;
+    raw.par_chunks_mut(k)
+        .zip(cand.par_chunks_mut(k))
+        .zip(cand_src.par_chunks_mut(k).zip(cap_src.par_chunks_mut(k)))
+        .enumerate()
+        .for_each_init(
+            || (Vec::<Hit>::with_capacity(64), Vec::<u32>::with_capacity(64), Vec::<f32>::with_capacity(16)),
+            |(hits, nstack, floors), (cell, ((rout, cout), (csout, cpout)))| {
+                let x = min_x + (cell % nx) as f32 * res;
+                let z = min_z + (cell / nx) as f32 * res;
+                bvh.column(x, z, y_low, y_high, hits, nstack);
+                let mut surfaces: Vec<(f32, u32)> =
+                    hits.iter().filter(|h| !h.door && h.ny >= up).map(|h| (h.y, h.src)).collect();
+                surfaces.sort_unstable_by(|p, q| q.0.total_cmp(&p.0));
+                surfaces.dedup_by(|a, b| (b.0 - a.0).abs() < 0.05);
+                for (i, &(y, src)) in surfaces.iter().take(k).enumerate() {
+                    cout[i] = y;
+                    csout[i] = src;
+                    let mut best = f32::INFINITY;
+                    for h in hits.iter().filter(|h| !h.door && h.ny.abs() >= up) {
+                        let d = h.y - y;
+                        if d > 0.05 && d < body && d < best {
+                            best = d;
+                            cpout[i] = h.src;
+                        }
+                    }
+                }
+                resolve_column(hits, k, rout, floors);
+            },
+        );
+    write_stage(dir, "raw.bin", &raw)?;
+    write_stage(dir, "cand.bin", &cand)?;
+    write_stage(dir, "cand_src.bin", &cand_src)?;
+    write_stage(dir, "cap_src.bin", &cap_src)?;
+    write_stage(dir, "eroded.bin", eroded)?;
+    let instances: Vec<String> = pack
+        .instances
+        .iter()
+        .map(|i| pack.manifest.meshes.get(i.mesh_id as usize).map(|m| m.name.clone()).unwrap_or_default())
+        .collect();
+    let colliders: Vec<String> = pack
+        .colliders
+        .iter()
+        .map(|c| {
+            let what = if c.kind == 3 {
+                pack.manifest.collider_meshes.get(c.mesh_id as usize).map(|m| m.name.clone()).unwrap_or_default()
+            } else {
+                format!("prim{}", c.kind)
+            };
+            format!("{}|{what}", pack.layer_name(c.layer))
+        })
+        .collect();
+    let names = serde_json::json!({ "instances": instances, "colliders": colliders });
+    std::fs::write(dir.join("src-names.json"), names.to_string())
+        .with_context(|| format!("writing {}", dir.join("src-names.json").display()))?;
+    eprintln!("  nav-bake: stage grids written to {}", dir.display());
+    Ok(())
+}
+
+/// `EFT_NAV_STAGES`: `cleared.bin` (the floors after the clearance pass) and `clr_src.bin`, per
+/// pre-clearance layer, the source id of the wall that removed that floor (`u32::MAX` if kept).
+fn write_stage_clearance(
+    dir: &Path,
+    wall_bvh: &WallBvh,
+    before: &[f32],
+    after: &[f32],
+    door: &[u8],
+    (nx, k): (usize, usize),
+    (min_x, min_z, res): (f32, f32, f32),
+) -> Result<()> {
+    let a = agent();
+    let foot = free_step(res).max(0.05);
+    let mut clr_src = vec![u32::MAX; before.len()];
+    clr_src
+        .par_chunks_mut(k)
+        .zip(before.par_chunks(k).zip(after.par_chunks(k)))
+        .enumerate()
+        .for_each_init(
+            || Vec::<u32>::with_capacity(64),
+            |stack, (c, (cs, (was, now)))| {
+                if door[c] != 0 {
+                    return;
+                }
+                let cx = min_x + (c % nx) as f32 * res;
+                let cz = min_z + (c / nx) as f32 * res;
+                // The pass keeps floors in order, so a floor missing from `now` was removed.
+                let mut w = 0usize;
+                for l in 0..k {
+                    let h = was[l];
+                    if h <= MISS_HALF {
+                        break;
+                    }
+                    if w < k && now[w] == h {
+                        w += 1;
+                        continue;
+                    }
+                    let bmin = Vec3::new(cx - a.radius, h + foot, cz - a.radius);
+                    let bmax = Vec3::new(cx + a.radius, h + a.height, cz + a.radius);
+                    if let Some(src) = wall_bvh.box_first(bmin, bmax, stack) {
+                        cs[l] = src;
+                    }
+                }
+            },
+        );
+    write_stage(dir, "cleared.bin", after)?;
+    write_stage(dir, "clr_src.bin", &clr_src)
+}
+
 /// Bake a nav grid for an already-loaded pack. Pure CPU; parallel over grid columns.
 /// Half-width (m) of the passable disc stamped around a typed door's pivot. Door leaves are ~1 m
 /// wide and the pivot sits at the hinge, so this must span the leaf plus a little for the frame.
@@ -2072,7 +2275,8 @@ pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
     }
 
     let t_tris = Instant::now();
-    let (tris, walls, min_y, max_y, door_tris) = build_tris(pack);
+    let stages = stages_dir();
+    let (tris, walls, min_y, max_y, door_tris) = build_tris_tagged(pack, stages.is_some());
     let n_tris = tris.len();
     let n_walls = walls.len();
     eprintln!(
@@ -2100,8 +2304,16 @@ pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
     let max_x = hi_x + PAD;
     let min_z = lo_z - PAD;
     let max_z = hi_z + PAD;
-    let nx = (((max_x - min_x) / res).ceil() as usize).max(1) + 1;
-    let nz = (((max_z - min_z) / res).ceil() as usize).max(1) + 1;
+    let mut nx = (((max_x - min_x) / res).ceil() as usize).max(1) + 1;
+    let mut nz = (((max_z - min_z) / res).ceil() as usize).max(1) + 1;
+    let (mut min_x, mut min_z) = (min_x, min_z);
+    if let Some([x0, z0, x1, z1]) = pinned_bounds() {
+        min_x = x0;
+        min_z = z0;
+        nx = (((x1 - x0) / res).round() as usize) + 1;
+        nz = (((z1 - z0) / res).round() as usize) + 1;
+        eprintln!("  nav-bake: grid pinned by EFT_NAV_BOUNDS at ({min_x}, {min_z}), {nx} x {nz}");
+    }
     let cells = nx * nz;
     // Guard against a pathological grid (a runaway percentile on broken geometry) blowing memory.
     let m = cells
@@ -2136,8 +2348,9 @@ pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
     let FOOTPRINT_PROBES = footprint_probes;
     let mut heights = vec![MISS; m];
     let mut door = vec![0u8; cells];
-    // Columns holding more walkable surfaces than `k` can store. The highest ones are dropped
-    // (the lowest k are kept, since that is where agents walk), but a map where this is large is
+    // Columns holding more walkable surfaces than `k` can store. The lowest k - 1 and the
+    // topmost are kept (agents walk the lowest; the top is the column's roof), but a map where
+    // this is large is
     // a map baked with too few layers, and that must be visible rather than inferred later from
     // a spawn that mysteriously snapped onto a roof.
     let layer_overflow = std::sync::atomic::AtomicUsize::new(0);
@@ -2243,11 +2456,17 @@ pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
         );
     }
 
+    if let Some(dir) = &stages {
+        write_stage_surfaces(dir, pack, &bvh, &heights, (nx, nz, k), (min_x, min_z, res), (y_low, y_high))?;
+    }
+    let before_clearance = stages.as_ref().map(|_| heights.clone());
+
     let n_over = layer_overflow.load(std::sync::atomic::Ordering::Relaxed);
     if n_over > 0 {
         let deepest = deepest_column.load(std::sync::atomic::Ordering::Relaxed);
         eprintln!(
-            "  nav-bake: LAYER OVERFLOW: {n_over} column(s) hold more than {k} walkable surfaces              (deepest {deepest}); the lowest {k} are kept and the surfaces above them dropped.              Re-bake with --layers {} to keep all of them.",
+            "  nav-bake: LAYER OVERFLOW: {n_over} column(s) hold more than {k} walkable surfaces              (deepest {deepest}); the lowest {} and the topmost are kept and the ones between dropped.              Re-bake with --layers {} to keep all of them.",
+            k - 1,
             deepest.next_power_of_two().max(k)
         );
     }
@@ -2420,6 +2639,10 @@ pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
             removed.load(std::sync::atomic::Ordering::Relaxed),
             t_clr.elapsed().as_secs_f32()
         );
+    }
+
+    if let (Some(dir), Some(before)) = (&stages, &before_clearance) {
+        write_stage_clearance(dir, &wall_bvh, before, &heights, &door, (nx, k), (min_x, min_z, res))?;
     }
 
     // `blk`/`wall_cell` exist to stop routes squeezing past walls the cell-centre sample missed.

@@ -1131,11 +1131,15 @@ def main():
     #    pack (same layout the old CUDA bake_nav.py emitted, same tuning constants -> same quality).
     #    Only skipped when no built viewer exe can be found (a kit without a compiled binary).
     atlas_exe = find_atlas_exe()
+    # 16 surfaces per column hold every storey of Icebreaker and Lighthouse; taller towers keep
+    # their lowest 15 and their roof (`resolve_column`).
+    nav_layers = os.environ.get("EFT_NAV_LAYERS", "16")
     _stage8_started = time.time()
     _nav_ok = False
     if atlas_exe:
         _nav_ok = run(8, total, "bake nav grid (CPU)",
-                      [atlas_exe, "bake-nav", pack], VIEWER, optional=True)
+                      [atlas_exe, "bake-nav", pack, "--layers", nav_layers], VIEWER,
+                      optional=True)
     else:
         print(f"[STAGE 8/{total}] nav: skipped - viewer exe not found. Build it "
               f"(`cargo build --release`) or set EFT_ATLAS_EXE, then rebuild to enable routing.",
@@ -1148,7 +1152,8 @@ def main():
         print("  nav grid: the bake failed beside the SH bake (likely out of memory) - "
               "retrying on its own", flush=True)
         _nav_ok = run(8, total, "bake nav grid (CPU retry after the SH bake)",
-                      [atlas_exe, "bake-nav", pack], VIEWER, optional=True)
+                      [atlas_exe, "bake-nav", pack, "--layers", nav_layers], VIEWER,
+                      optional=True)
     # "A nav.bin exists" is NOT "this build baked one" -- the same hole stages 3 and 6 already had
     # guards for, and the one place it was never added. assemble_bevy stages into <pack>.building
     # and then moves EVERY file the staging dir lacks out of the live pack, unfiltered; nav.* are

@@ -15,6 +15,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
+#[path = "ortho_relief.rs"]
+mod relief;
+
 /// A deterministic top-down orthographic chunk frame, mirroring the Blender raster renderer's
 /// camera (`_camera` in periscope `tool/raster_maps/blender/render_chunk.py`) so an Atlas capture
 /// and a Blender render of the same chunk cover an identical world square.
@@ -636,9 +639,19 @@ fn drive_batch(
             let pipelines_ok = *render_path != crate::render::RenderPath::GpuDriven
                 || crate::render::gpu_driven::DRAW_PIPELINES_READY
                     .load(std::sync::atomic::Ordering::Relaxed);
-            let ready = pending.loading().is_none()
+            let mut ready = pending.loading().is_none()
                 && gpu_load.as_ref().map(|s| !s.in_progress()).unwrap_or(true)
                 && pipelines_ok;
+            if ready {
+                match relief::ready() {
+                    Ok(r) => ready = r,
+                    Err(e) => {
+                        error!("ortho batch: {e}");
+                        exit.write(bevy::app::AppExit::error());
+                        return;
+                    }
+                }
+            }
             if !ready {
                 st.settle = 0;
                 return;
@@ -837,6 +850,9 @@ impl Plugin for OrthoBatchPlugin {
             .add_systems(Update, drive_batch);
         if capture_heights() {
             app.add_plugins(crate::ortho_heights::OrthoHeightsPlugin);
+        }
+        if relief::relief().is_some() {
+            app.add_plugins(relief::OrthoReliefPlugin);
         }
     }
 }
