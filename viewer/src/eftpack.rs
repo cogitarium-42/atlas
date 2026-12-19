@@ -54,6 +54,9 @@ pub mod flags {
 // ---------------------------------------------------------------------------
 // manifest.json
 // ---------------------------------------------------------------------------
+/// Assumed vertical field of view in degrees for estimating LOD transitions.
+pub const GAME_MAX_FOV_DEG: f32 = 75.0;
+
 /// A Unity LODGroup's runtime screen-height transition data, carried in the manifest for GPU
 /// distance-LOD. `instance.lodGroup` indexes this table (emitted by assemble_bevy; centers already
 /// conjugated into viewer world). Present in every shipped pack but ignored by the viewer until the
@@ -1696,6 +1699,35 @@ impl Pack {
     /// lean pack this is every instance (mask all-true), so those call sites are unchanged.
     pub fn is_default_lod(&self, idx: usize) -> bool {
         self.default_lod_mask.get(idx).copied().unwrap_or(true)
+    }
+
+    /// Flags every instance in groups with an empty near slot whose finest available
+    /// level is estimated to first appear beyond `min_dist` metres.
+    pub fn far_only_shells(&self, min_dist: f32, fov_deg: f32) -> Vec<bool> {
+        let tan_half = (fov_deg.to_radians() * 0.5).tan();
+        let mut finest: std::collections::HashMap<i32, i32> = std::collections::HashMap::new();
+        for inst in &self.instances {
+            if inst.lod_group >= 0 {
+                let e = finest.entry(inst.lod_group).or_insert(inst.lod_index);
+                *e = (*e).min(inst.lod_index);
+            }
+        }
+        self.instances
+            .iter()
+            .map(|inst| {
+                let lo = finest.get(&inst.lod_group).copied().unwrap_or(0);
+                if inst.lod_group < 0 || lo <= 0 {
+                    return false;
+                }
+                let Some(g) = self.manifest.lod_groups.get(inst.lod_group as usize) else {
+                    return false;
+                };
+                match g.srh.get(lo as usize - 1) {
+                    Some(&h) if h > 0.0 => g.size / (2.0 * h * tan_half) > min_dist,
+                    _ => false,
+                }
+            })
+            .collect()
     }
 
     /// Per-mesh LOCAL bounding spheres, indexed to match `manifest.meshes`.

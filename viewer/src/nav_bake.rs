@@ -189,6 +189,12 @@ fn pinned_bounds() -> Option<[f32; 4]> {
     (v.len() == 4).then(|| [v[0], v[1], v[2], v[3]])
 }
 
+/// `EFT_NAV_FAR_LOD_M=<metres>` (opt-in): leave out shells whose modelled first-draw distance
+/// exceeds this (see `Pack::far_only_shells`). Lighthouse's kitchen proxy is one such shell.
+fn far_lod_m() -> Option<f32> {
+    std::env::var("EFT_NAV_FAR_LOD_M").ok()?.trim().parse().ok().filter(|d: &f32| *d > 0.0)
+}
+
 fn load_agent() -> Option<NavAgent> {
     let txt = std::fs::read_to_string(crate::paths::shared_dir().join("nav_agents.json")).ok()?;
     let v: serde_json::Value = serde_json::from_str(&txt).ok()?;
@@ -438,13 +444,19 @@ fn instance_small_footprint(aff: &glam::Affine3A, lmin: Vec3, lmax: Vec3) -> boo
 ///   * `wall_tris` — the NEW near-vertical WALL faces (|ny| < WALL_MAX_NY, area >= WALL_MIN_AREA)
 ///     for the horizontal-segment wall BVH, EXCLUDING door panels (small door-tagged instances).
 pub(crate) fn build_tris(pack: &Pack) -> (Vec<Tri>, Vec<Tri>, f32, f32, usize) {
-    build_tris_tagged(pack, false)
+    build_tris_tagged(pack, false, false)
 }
 
 /// `build_tris`; with `tag_src` each triangle's `mat` holds its source id (see [`stages_dir`])
-/// instead of its material, which only `sh_bake` reads.
-fn build_tris_tagged(pack: &Pack, tag_src: bool) -> (Vec<Tri>, Vec<Tri>, f32, f32, usize) {
+/// instead of its material, which only `sh_bake` reads. `nav` applies the nav-only input switches.
+fn build_tris_tagged(pack: &Pack, tag_src: bool, nav: bool) -> (Vec<Tri>, Vec<Tri>, f32, f32, usize) {
     let skip = skip_roles();
+    let far_only = far_lod_m().filter(|_| nav).map(|d| {
+        let mask = pack.far_only_shells(d, crate::eftpack::GAME_MAX_FOV_DEG);
+        let n = mask.iter().zip(&pack.default_lod_mask).filter(|(f, d)| **f && **d).count();
+        eprintln!("  nav-bake: EFT_NAV_FAR_LOD_M={d}: {n} far-only default shell(s) left out");
+        mask
+    });
     let by_mesh = pack.instances_by_mesh();
     let mut tris: Vec<Tri> = Vec::new();
     let mut walls: Vec<Tri> = Vec::new();
@@ -492,6 +504,9 @@ fn build_tris_tagged(pack: &Pack, tag_src: bool) -> (Vec<Tri>, Vec<Tri>, f32, f3
             // All-LOD pack: bake nav from the default shell only (else the BVH soup has stacked
             // overlapping shells → slower bake + coarse-shell walkability artifacts).
             if !pack.is_default_lod(iid as usize) {
+                continue;
+            }
+            if far_only.as_ref().is_some_and(|m| m[iid as usize]) {
                 continue;
             }
             let inst = &pack.instances[iid as usize];
@@ -2276,7 +2291,7 @@ pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
 
     let t_tris = Instant::now();
     let stages = stages_dir();
-    let (tris, walls, min_y, max_y, door_tris) = build_tris_tagged(pack, stages.is_some());
+    let (tris, walls, min_y, max_y, door_tris) = build_tris_tagged(pack, stages.is_some(), true);
     let n_tris = tris.len();
     let n_walls = walls.len();
     eprintln!(

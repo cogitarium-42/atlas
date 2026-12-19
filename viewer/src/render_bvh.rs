@@ -24,8 +24,17 @@ use std::collections::{HashMap, HashSet};
 /// Smallest doubled XZ-projected triangle area kept (the nav bake's `MIN_XZ_AREA2`).
 const MIN_XZ_AREA2: f32 = 1.0e-6;
 
-/// Indices of the instances the Blender importer keeps at `lod=0` with no region filter.
+/// `EFT_ORTHO_FAR_LOD_M=<metres>` (opt-in): shells `Pack::far_only_shells` flags at this distance,
+/// which Periscope's captures and probes leave out.
+pub(crate) fn ortho_far_only(pack: &Pack) -> Option<Vec<bool>> {
+    let d: f32 = std::env::var("EFT_ORTHO_FAR_LOD_M").ok()?.trim().parse().ok()?;
+    (d > 0.0).then(|| pack.far_only_shells(d, crate::eftpack::GAME_MAX_FOV_DEG))
+}
+
+/// Indices of the instances the Blender importer keeps at `lod=0` with no region filter, less
+/// [`ortho_far_only`] shells when that is set.
 pub(crate) fn lod0_instances(pack: &Pack) -> Vec<usize> {
+    let far_only = ortho_far_only(pack);
     let mut finest: HashMap<i32, i32> = HashMap::new();
     for inst in &pack.instances {
         if inst.lod_group >= 0 {
@@ -41,7 +50,9 @@ pub(crate) fn lod0_instances(pack: &Pack) -> Vec<usize> {
                 || inst.lod_index < 0
                 || (inst.lod_group >= 0 && finest.get(&inst.lod_group) == Some(&inst.lod_index)))
     };
-    (0..pack.instances.len()).filter(|&i| keep(&pack.instances[i])).collect()
+    (0..pack.instances.len())
+        .filter(|&i| keep(&pack.instances[i]) && !far_only.as_ref().is_some_and(|f| f[i]))
+        .collect()
 }
 
 /// One mesh as the importer builds it: mesh-space positions and its non-degenerate faces with
