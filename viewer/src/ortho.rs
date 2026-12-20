@@ -371,6 +371,11 @@ impl ExtractResource for CutField {
     }
 }
 
+/// True in an `EFT_ORTHO_BATCH` process: tiles only, nothing interactive.
+pub fn batch_active() -> bool {
+    batch().is_some()
+}
+
 /// Untextured water's opacity when a batch draws it translucent, so it must join the blend pass.
 pub fn capture_water_opacity() -> Option<f32> {
     batch().map(|b| b.water_opacity).filter(|o| *o < 1.0)
@@ -447,17 +452,19 @@ pub enum CaptureSelection {
     /// Blender importer.
     Chunk(OrthoCapture),
     /// A batch: every tile draws from one resident blob, so only the chunk-independent steps run.
-    WholeMap,
+    /// The squares only choose which textures load.
+    WholeMap(Vec<OrthoCapture>),
     /// A batch with `"region": true`: the box test against the union of its jobs' squares.
     Region(Vec<OrthoCapture>),
 }
 
 pub fn capture_selection() -> CaptureSelection {
     if let Some(b) = batch() {
+        let frames = b.jobs.iter().map(|j| j.frame).collect();
         if b.region {
-            return CaptureSelection::Region(b.jobs.iter().map(|j| j.frame).collect());
+            return CaptureSelection::Region(frames);
         }
-        return CaptureSelection::WholeMap;
+        return CaptureSelection::WholeMap(frames);
     }
     match ortho_capture() {
         Some(c) => CaptureSelection::Chunk(c),
