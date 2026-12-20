@@ -492,11 +492,15 @@ fn npy_header(array: &Array) -> Result<Vec<u8>> {
     if array.data.len() != array.len() * array.item_size()? {
         bail!("array data does not match its shape");
     }
-    let shape = match array.shape.len() {
-        1 => format!("({},)", array.shape[0]),
-        _ => format!("({})", array.shape.iter().map(usize::to_string).collect::<Vec<_>>().join(", ")),
+    npy_header_of(&array.descr, &array.shape)
+}
+
+fn npy_header_of(descr: &str, shape: &[usize]) -> Result<Vec<u8>> {
+    let shape = match shape.len() {
+        1 => format!("({},)", shape[0]),
+        _ => format!("({})", shape.iter().map(usize::to_string).collect::<Vec<_>>().join(", ")),
     };
-    let mut header = format!("{{'descr': '{}', 'fortran_order': False, 'shape': {shape}, }}", array.descr);
+    let mut header = format!("{{'descr': '{descr}', 'fortran_order': False, 'shape': {shape}, }}");
     // NumPy pads the header with spaces so the data starts 64-byte aligned, ending in a newline.
     while (10 + header.len() + 1) % 64 != 0 {
         header.push(' ');
@@ -535,32 +539,170 @@ impl<W: Write> Write for Counted<W> {
 
 /// Write `arrays` as a deflated archive, atomically: to `<path>.building`, then renamed.
 pub fn write(path: &Path, arrays: &[(&str, &Array)]) -> Result<()> {
+    let members = arrays
+        .iter()
+        .map(|(key, array)| Ok((format!("{key}.npy"), npy_header(array)?, array.data.len() as u64)))
+        .collect::<Result<Vec<_>>>()?;
+    atomic(path, |path| {
+        write_archive(path, &members, |index, header, out| {
+            let mut crc = Crc::new();
+            crc.update(header);
+            crc.update(&arrays[index].1.data);
+            let mut encoder = flate2::write::DeflateEncoder::new(Counted { inner: out, n: 0 }, Compression::new(6));
+            encoder.write_all(header)?;
+            encoder.write_all(&arrays[index].1.data)?;
+            Ok((encoder.finish()?.n, crc.sum()))
+        })
+    })
+}
+
+/// One member for [`write_members`]: its dtype, shape, and a function filling any byte range of
+/// its data (little-endian items, C order), so that the data need not be held whole.
+pub struct Source<'a> {
+    key: String,
+    descr: String,
+    shape: Vec<usize>,
+    fill: Box<dyn Fn(usize, &mut [u8]) + Sync + 'a>,
+}
+
+impl<'a> Source<'a> {
+    /// `fill(offset, out)` writes the data's bytes `offset..offset + out.len()` into `out`.
+    pub fn new(key: &str, descr: &str, shape: &[usize], fill: impl Fn(usize, &mut [u8]) + Sync + 'a) -> Source<'a> {
+        Source { key: key.into(), descr: descr.into(), shape: shape.to_vec(), fill: Box::new(fill) }
+    }
+
+    /// An array of `T`'s dtype whose items are `parts` one after another.
+    pub fn parts<T: Element + Sync>(key: &str, shape: &[usize], parts: Vec<&'a [T]>) -> Source<'a> {
+        let size = std::mem::size_of::<T>();
+        Source::new(key, T::DESCR, shape, move |offset, out| {
+            let (mut start, mut done) = (0usize, 0usize);
+            for part in &parts {
+                let bytes = part.len() * size;
+                if done < out.len() && offset + done < start + bytes {
+                    let from = offset + done - start;
+                    let n = (bytes - from).min(out.len() - done);
+                    copy_le(part, from, &mut out[done..done + n]);
+                    done += n;
+                }
+                start += bytes;
+            }
+        })
+    }
+}
+
+/// `values`' little-endian bytes `from..from + out.len()`.
+fn copy_le<T: Element>(values: &[T], from: usize, out: &mut [u8]) {
+    if cfg!(target_endian = "little") {
+        out.copy_from_slice(&bytemuck::cast_slice::<T, u8>(values)[from..from + out.len()]);
+    } else {
+        let size = std::mem::size_of::<T>();
+        for (i, o) in out.iter_mut().enumerate() {
+            let at = from + i;
+            *o = bytemuck::bytes_of(&values[at / size].to_le())[at % size];
+        }
+    }
+}
+
+/// Input bytes each deflated on its own; a member's chunks join into one stream.
+const CHUNK: usize = 1 << 20;
+
+/// Write `members` as a deflated archive, atomically, deflating at `level` in parallel: each
+/// member's stream is cut into 1 MiB chunks deflated independently on rayon's pool, every chunk
+/// but the last ending in a sync flush, so they join into one deflate stream any reader takes.
+/// The bytes depend only on the members and `level`; they differ from [`write`]'s.
+pub fn write_members(path: &Path, members: &[Source], level: u32) -> Result<()> {
+    let entries = members
+        .iter()
+        .map(|m| {
+            let array = Array { descr: m.descr.clone(), shape: m.shape.clone(), data: Vec::new() };
+            let size = (array.len() * array.item_size()?) as u64;
+            Ok((format!("{}.npy", m.key), npy_header_of(&array.descr, &array.shape)?, size))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    atomic(path, |path| {
+        write_archive(path, &entries, |index, header, out| deflate_chunks(out, header, entries[index].2 as usize, &*members[index].fill, level))
+    })
+}
+
+fn deflate_chunks(out: &mut dyn Write, header: &[u8], size: usize, fill: &(dyn Fn(usize, &mut [u8]) + Sync), level: u32) -> Result<(u64, u32)> {
+    use rayon::prelude::*;
+    let total = header.len() + size;
+    let chunks = total.div_ceil(CHUNK);
+    let batch = 4 * rayon::current_num_threads();
+    let (mut crc, mut written) = (Crc::new(), 0u64);
+    for first in (0..chunks).step_by(batch) {
+        let done: Vec<(Vec<u8>, Crc)> = (first..(first + batch).min(chunks))
+            .into_par_iter()
+            .map(|i| {
+                let (a, b) = (i * CHUNK, ((i + 1) * CHUNK).min(total));
+                let mut input = vec![0u8; b - a];
+                if a < header.len() {
+                    let end = header.len().min(b);
+                    input[..end - a].copy_from_slice(&header[a..end]);
+                }
+                if b > header.len() {
+                    let from = a.max(header.len());
+                    fill(from - header.len(), &mut input[from - a..]);
+                }
+                let mut crc = Crc::new();
+                crc.update(&input);
+                let last = i + 1 == chunks;
+                Ok((deflate_chunk(&input, level, last)?, crc))
+            })
+            .collect::<Result<_>>()?;
+        for (bytes, part) in done {
+            out.write_all(&bytes)?;
+            written += bytes.len() as u64;
+            crc.combine(&part);
+        }
+    }
+    Ok((written, crc.sum()))
+}
+
+/// Raw deflate of `input` with a fresh window, ended by a sync flush, or finished when `last`.
+fn deflate_chunk(input: &[u8], level: u32, last: bool) -> Result<Vec<u8>> {
+    use flate2::{Compress, FlushCompress, Status};
+    let mut compress = Compress::new(Compression::new(level), false);
+    let mut output = Vec::with_capacity(input.len() + input.len() / 8 + 1024);
+    let flush = if last { FlushCompress::Finish } else { FlushCompress::Sync };
+    loop {
+        let consumed = compress.total_in() as usize;
+        let status = compress.compress_vec(&input[consumed..], &mut output, flush)?;
+        let flushed = compress.total_in() as usize == input.len() && output.len() < output.capacity();
+        if (last && status == Status::StreamEnd) || (!last && flushed) {
+            return Ok(output);
+        }
+        output.reserve(output.capacity());
+    }
+}
+
+fn atomic(path: &Path, body: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     let mut building = path.as_os_str().to_owned();
     building.push(".building");
     let building = PathBuf::from(building);
-    write_archive(&building, arrays).with_context(|| format!("writing {}", building.display()))?;
+    body(&building).with_context(|| format!("writing {}", building.display()))?;
     std::fs::rename(&building, path).with_context(|| format!("renaming to {}", path.display()))?;
     Ok(())
 }
 
-fn write_archive(path: &Path, arrays: &[(&str, &Array)]) -> Result<()> {
+/// The zip around `members` (name, npy header, data size): `body(index, header, out)` writes a
+/// member's deflated stream and returns its size and CRC, patched into the local header after.
+fn write_archive(
+    path: &Path,
+    members: &[(String, Vec<u8>, u64)],
+    mut body: impl FnMut(usize, &[u8], &mut dyn Write) -> Result<(u64, u32)>,
+) -> Result<()> {
     let mut out = BufWriter::with_capacity(1 << 20, File::create(path)?);
     // Fixed 1980-01-01 timestamps: the bytes depend only on the arrays.
     let mut central: Vec<u8> = Vec::new();
     let mut offset = 0u64;
-    for (key, array) in arrays {
-        let name = format!("{key}.npy");
-        let header = npy_header(array)?;
-        let size = (header.len() + array.data.len()) as u64;
+    for (index, (name, header, data_len)) in members.iter().enumerate() {
+        let size = header.len() as u64 + data_len;
         // Deflate can grow incompressible data a little; reserve zip64 sizes for any member
         // that may end up over the limit, as the sizes are only known once it is written.
         let zip64_local = size + size / 1000 + 1024 > ZIP64_LIMIT;
-        let mut crc = Crc::new();
-        crc.update(&header);
-        crc.update(&array.data);
-        let crc = crc.sum();
 
-        let fixed = |b: &mut Vec<u8>, version: u16, compressed: u32, size: u32, extra_len: u16| {
+        let fixed = |b: &mut Vec<u8>, version: u16, crc: u32, compressed: u32, size: u32, extra_len: u16| {
             b.extend_from_slice(&version.to_le_bytes()); // version needed
             b.extend_from_slice(&0u16.to_le_bytes()); // flags
             b.extend_from_slice(&8u16.to_le_bytes()); // deflate
@@ -576,9 +718,9 @@ fn write_archive(path: &Path, arrays: &[(&str, &Array)]) -> Result<()> {
         let mut local = Vec::with_capacity(30 + name.len() + 20);
         local.extend_from_slice(&LOCAL.to_le_bytes());
         if zip64_local {
-            fixed(&mut local, 45, 0xFFFF_FFFF, 0xFFFF_FFFF, 20);
+            fixed(&mut local, 45, 0, 0xFFFF_FFFF, 0xFFFF_FFFF, 20);
         } else {
-            fixed(&mut local, 20, 0, size as u32, 0);
+            fixed(&mut local, 20, 0, 0, size as u32, 0);
         }
         local.extend_from_slice(name.as_bytes());
         if zip64_local {
@@ -589,20 +731,18 @@ fn write_archive(path: &Path, arrays: &[(&str, &Array)]) -> Result<()> {
         }
         out.write_all(&local)?;
 
-        let mut encoder = flate2::write::DeflateEncoder::new(Counted { inner: &mut out, n: 0 }, Compression::new(6));
-        encoder.write_all(&header)?;
-        encoder.write_all(&array.data)?;
-        let compressed = encoder.finish()?.n;
+        let (compressed, crc) = body(index, header, &mut out)?;
         let end = offset + local.len() as u64 + compressed;
         if compressed > ZIP64_LIMIT && !zip64_local {
             bail!("{name}: deflated size {compressed} needs zip64, not reserved");
         }
-        // The compressed size is known now: patch it into the local header.
+        // The CRC and compressed size are known now: patch them into the local header.
+        out.seek(SeekFrom::Start(offset + 14))?;
+        out.write_all(&crc.to_le_bytes())?;
         if zip64_local {
             out.seek(SeekFrom::Start(offset + 30 + name.len() as u64 + 12))?;
             out.write_all(&compressed.to_le_bytes())?;
         } else {
-            out.seek(SeekFrom::Start(offset + 18))?;
             out.write_all(&(compressed as u32).to_le_bytes())?;
         }
         out.seek(SeekFrom::Start(end))?;
@@ -622,7 +762,7 @@ fn write_archive(path: &Path, arrays: &[(&str, &Array)]) -> Result<()> {
         let extra_len = if extra.is_empty() { 0 } else { 4 + 8 * extra.len() as u16 };
         central.extend_from_slice(&CENTRAL.to_le_bytes());
         central.extend_from_slice(&version.to_le_bytes()); // version made by
-        fixed(&mut central, version, c32, s32, extra_len);
+        fixed(&mut central, version, crc, c32, s32, extra_len);
         central.extend_from_slice(&0u16.to_le_bytes()); // comment length
         central.extend_from_slice(&0u16.to_le_bytes()); // disk
         central.extend_from_slice(&0u16.to_le_bytes()); // internal attributes
@@ -640,7 +780,7 @@ fn write_archive(path: &Path, arrays: &[(&str, &Array)]) -> Result<()> {
     }
     let cd_offset = offset;
     let cd_size = central.len() as u64;
-    let entries = arrays.len() as u64;
+    let entries = members.len() as u64;
     out.write_all(&central)?;
     if entries > 0xFFFF || cd_offset > ZIP64_LIMIT || cd_size > ZIP64_LIMIT {
         let eocd64_at = cd_offset + cd_size;
