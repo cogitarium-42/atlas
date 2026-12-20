@@ -371,6 +371,11 @@ impl ExtractResource for CutField {
     }
 }
 
+/// True in an `EFT_ORTHO_BATCH` process: tiles only, nothing interactive.
+pub fn batch_active() -> bool {
+    batch().is_some()
+}
+
 /// Untextured water's opacity when a batch draws it translucent, so it must join the blend pass.
 pub fn capture_water_opacity() -> Option<f32> {
     batch().map(|b| b.water_opacity).filter(|o| *o < 1.0)
@@ -447,17 +452,19 @@ pub enum CaptureSelection {
     /// Blender importer.
     Chunk(OrthoCapture),
     /// A batch: every tile draws from one resident blob, so only the chunk-independent steps run.
-    WholeMap,
+    /// The squares only choose which textures load.
+    WholeMap(Vec<OrthoCapture>),
     /// A batch with `"region": true`: the box test against the union of its jobs' squares.
     Region(Vec<OrthoCapture>),
 }
 
 pub fn capture_selection() -> CaptureSelection {
     if let Some(b) = batch() {
+        let frames = b.jobs.iter().map(|j| j.frame).collect();
         if b.region {
-            return CaptureSelection::Region(b.jobs.iter().map(|j| j.frame).collect());
+            return CaptureSelection::Region(frames);
         }
-        return CaptureSelection::WholeMap;
+        return CaptureSelection::WholeMap(frames);
     }
     match ortho_capture() {
         Some(c) => CaptureSelection::Chunk(c),
@@ -599,15 +606,24 @@ struct BatchState {
     times_ms: Vec<f32>,
 }
 
-/// How many frames to hold a new camera before reading it back. One would do -- the camera is
-/// extracted and drawn in the frame it is set, and with `EFT_HIZ=0` nothing in the capture path is
-/// temporal -- but a tile is compared against an accepted baseline, so the default leaves slack.
-/// `EFT_ORTHO_BATCH_ARM=<n>` tunes it.
+/// How many frames to hold a new camera before reading it back. One does: the camera is
+/// extracted and drawn in the frame it is set, and with `EFT_HIZ=0` nothing in the capture path
+/// is temporal (one matches four in pixels). `EFT_ORTHO_BATCH_ARM=<n>` tunes it.
 fn arm_frames() -> u32 {
     std::env::var("EFT_ORTHO_BATCH_ARM")
         .ok()
         .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(4)
+        .unwrap_or(1)
+}
+
+/// Frames to wait once everything has loaded, before the first tile. The load gate already
+/// covers what a tile draws, so one matches forty in pixels. `EFT_ORTHO_BATCH_SETTLE=<n>` tunes
+/// it; `EFT_SHOT_SETTLE` is the interactive screenshot's and does not apply here.
+fn batch_settle_frames() -> i32 {
+    std::env::var("EFT_ORTHO_BATCH_SETTLE")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(1)
 }
 
 /// Render every job in the batch from the one pack load: point the camera at a square, let it
@@ -657,11 +673,7 @@ fn drive_batch(
                 return;
             }
             st.settle += 1;
-            let want: i32 = std::env::var("EFT_SHOT_SETTLE")
-                .ok()
-                .and_then(|s| s.trim().parse().ok())
-                .unwrap_or(30);
-            if st.settle < want {
+            if st.settle < batch_settle_frames() {
                 return;
             }
             st.start = Some(Instant::now());

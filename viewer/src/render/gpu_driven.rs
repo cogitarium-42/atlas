@@ -1441,6 +1441,8 @@ fn geom_hash_enabled() -> bool {
 // CPU-assembled blob, built once in the main world, shipped to the render world by
 // Arc (cheap per-frame extract), uploaded to the GPU exactly once.
 // ===========================================================================
+type EarlyTex = std::sync::Mutex<(Vec<Option<bevy::tasks::Task<TexCpu>>>, Vec<Option<bevy::tasks::Task<TexCpu>>>)>;
+
 pub struct CpuData {
     /// Interleaved draw vertices (M3): [px,py,pz, nx,ny,nz, u,v, material_bits] per vertex,
     /// where `material_bits = f32::from_bits(material_id)` (read as Uint32 on the GPU).
@@ -1477,6 +1479,12 @@ pub struct CpuData {
     /// Phase 2b: unique normal-map texture paths in bindless-array-index order.
     /// `GpuMaterial.normal_index` indexes THIS list. Built in the SAME pass as `materials`.
     normal_paths: Vec<String>,
+    /// Whole-map ortho batch: (albedo, normal) slots no tile can sample, which keep a placeholder
+    /// instead of loading. Indices and materials stay those of the whole map.
+    tex_skip: Option<(Vec<bool>, Vec<bool>)>,
+    /// Texture prep a batch started before the geometry, by (albedo, normal) slot; taken by
+    /// the kickoff.
+    early_tex: Option<EarlyTex>,
     /// Phase 1 SH-GI: the baked irradiance volume, repacked into per-channel f16 texel buffers.
     /// `None` if the pack shipped no volume sidecar (render world synthesizes a flat-ambient
     /// dummy so group(3) stays valid).
@@ -1951,16 +1959,24 @@ fn capture_clip(pack: &Pack, caps: &[crate::OrthoCapture]) -> (Vec3, Vec3) {
 /// extent IS the ortho frustum's square and its Y range strictly contains the camera's clip range
 /// -- so one resident blob serves every tile and a tile costs a frame instead of a pack load. See
 /// `crate::ortho::CaptureSelection`.
-fn capture_select(pack: &Pack, by_mesh: Vec<Vec<u32>>, clip: Option<(Vec3, Vec3)>) -> Vec<Vec<u32>> {
+/// `seen` is a box only the cameras look into: the second result marks the meshes with a kept
+/// instance that reaches it, whose materials are the only ones a tile can show.
+fn capture_select(
+    pack: &Pack,
+    by_mesh: Vec<Vec<u32>>,
+    clip: Option<(Vec3, Vec3)>,
+    seen: Option<(Vec3, Vec3)>,
+) -> (Vec<Vec<u32>>, Option<Vec<bool>>) {
     let aabbs = match pack.mesh_local_aabbs() {
         Ok(v) => v,
         Err(e) => {
             // Refuse rather than approximate: a capture missing its selection would be compared
             // against the accepted tiles as if it were valid.
             error!("ortho capture: mesh_local_aabbs failed ({e:#}); NOTHING will be drawn");
-            return vec![Vec::new(); by_mesh.len()];
+            return (vec![Vec::new(); by_mesh.len()], None);
         }
     };
+    let mut mesh_seen = seen.map(|_| vec![false; by_mesh.len()]);
     // `render.excludeTextures`: drop every instance with a submesh whose albedo FILE NAME starts
     // with one of these prefixes (the periscope definition's own semantics -- basename, not path).
     let excl: Vec<String> = std::env::var("EFT_ORTHO_EXCLUDE")
@@ -1995,7 +2011,7 @@ fn capture_select(pack: &Pack, by_mesh: Vec<Vec<u32>>, clip: Option<(Vec3, Vec3)
     // Dedupe: some scenes place the same object twice and translucent copies would stack their
     // coverage. Keyed on (meshId, affine rounded to 1e-3) exactly as `select_bounded` does, and
     // kept GLOBAL across meshes so the key means the same thing as there.
-    let mut seen: std::collections::HashSet<(u32, [i64; 12])> = std::collections::HashSet::new();
+    let mut dedupe: std::collections::HashSet<(u32, [i64; 12])> = std::collections::HashSet::new();
     let (mut n_bounds, mut n_excl, mut n_dupe, mut n_keep) = (0usize, 0usize, 0usize, 0usize);
     let mut out: Vec<Vec<u32>> = Vec::with_capacity(by_mesh.len());
     for (mi, ids) in by_mesh.into_iter().enumerate() {
@@ -2039,9 +2055,16 @@ fn capture_select(pack: &Pack, by_mesh: Vec<Vec<u32>>, clip: Option<(Vec3, Vec3)
                 inst.mesh_id,
                 std::array::from_fn(|k| (a[k] * 1000.0).round() as i64),
             );
-            if !seen.insert(key) {
+            if !dedupe.insert(key) {
                 n_dupe += 1;
                 continue;
+            }
+            if let (Some((box_lo, box_hi)), Some(flags)) = (seen, mesh_seen.as_mut()) {
+                if !((world_center + world_extent).cmplt(box_lo).any()
+                    || (world_center - world_extent).cmpgt(box_hi).any())
+                {
+                    flags[mi] = true;
+                }
             }
             n_keep += 1;
             keep.push(i);
@@ -2058,10 +2081,76 @@ fn capture_select(pack: &Pack, by_mesh: Vec<Vec<u32>>, clip: Option<(Vec3, Vec3)
     info!(
         "ortho capture select: {n_keep} kept, {n_bounds} outside {where_}, {n_excl} by texture, {n_dupe} duplicate"
     );
-    out
+    (out, mesh_seen)
 }
 
-fn compute_cpu_blob(pack: &Pack, lod: i32, show_disabled: bool) -> Option<CpuData> {
+/// The (albedo, normal) slots that no material of a `mesh_seen` mesh samples. Materials past the
+/// pack's own (grass, sea) and the terrain splat textures always count as seen.
+fn unseen_textures(
+    pack: &Pack,
+    mesh_seen: &[bool],
+    materials: &[GpuMaterial],
+    vp_table: &[VpGpu],
+    terrain: &TerrainSplatGpu,
+    n_albedo: usize,
+    n_normal: usize,
+) -> (Vec<bool>, Vec<bool>) {
+    let mut seen = vec![false; materials.len()];
+    for (mi, mesh) in pack.manifest.meshes.iter().enumerate() {
+        if mesh_seen.get(mi).copied().unwrap_or(false) {
+            for sm in &mesh.submeshes {
+                if let Some(s) = seen.get_mut(sm.material_id as usize) {
+                    *s = true;
+                }
+            }
+        }
+    }
+    for s in seen.iter_mut().skip(pack.materials.len()) {
+        *s = true;
+    }
+    let mut albedo = vec![true; n_albedo];
+    let mut normal = vec![true; n_normal];
+    let mut use_albedo = |i: u32| {
+        if let Some(s) = albedo.get_mut(i as usize) {
+            *s = false;
+        }
+    };
+    terrain.layer_albedo.iter().chain(terrain.ctrl_idx.iter()).for_each(|&i| use_albedo(i));
+    for (m, _) in materials.iter().zip(&seen).filter(|(_, s)| **s) {
+        use_albedo(m.albedo_index);
+        use_albedo(m.emissive_index);
+        if m.flags & MAT_FLAG_PARALLAX != 0 {
+            use_albedo(m.parallax_index);
+        }
+        if m.flags & MAT_FLAG_DETAIL != 0 && m.detail_flags & DETAIL_FLAG_ALBEDO != 0 {
+            use_albedo(m.detail_albedo_index);
+        }
+        if m.flags & MAT_FLAG_VP != 0 {
+            if let Some(v) = vp_table.get(m._pad2 as usize) {
+                v.tex.iter().for_each(|&i| use_albedo(i));
+            }
+        }
+        let mut use_normal = |i: u32| {
+            if let Some(s) = normal.get_mut(i as usize) {
+                *s = false;
+            }
+        };
+        use_normal(m.normal_index);
+        if m.flags & MAT_FLAG_DETAIL != 0 && m.detail_flags & DETAIL_FLAG_NORMAL != 0 {
+            use_normal(m.detail_normal_index);
+        }
+    }
+    (albedo, normal)
+}
+
+/// `early_bc`: start the texture prep as soon as the material table is done, with this BC
+/// setting, instead of after the geometry (`prepare_gpu_buffers` picks the tasks up).
+fn compute_cpu_blob(
+    pack: &Pack,
+    lod: i32,
+    show_disabled: bool,
+    early_bc: Option<bool>,
+) -> Option<CpuData> {
     let build_t0 = std::time::Instant::now(); // STALL INSTRUMENTATION (off-thread now)
     // DISTANCE-LOD: a pack that ships more than one shell per group ("multi-LOD") packs EVERY shell
     // and lets the GPU cull select per-frame (ids.w window + ids.z bits); a lean pack keeps the old
@@ -2093,9 +2182,13 @@ fn compute_cpu_blob(pack: &Pack, lod: i32, show_disabled: bool) -> Option<CpuDat
         _ => None,
     };
     let clipped = clip.is_some();
-    let by_mesh = match selection {
-        crate::ortho::CaptureSelection::Off => by_mesh,
-        _ => capture_select(pack, by_mesh, clip),
+    let seen = match &selection {
+        crate::ortho::CaptureSelection::WholeMap(caps) => Some(capture_clip(pack, caps)),
+        _ => None,
+    };
+    let (by_mesh, mesh_seen) = match selection {
+        crate::ortho::CaptureSelection::Off => (by_mesh, None),
+        _ => capture_select(pack, by_mesh, clip, seen),
     };
     let t_bymesh = build_t0.elapsed(); // phase: instance-by-mesh grouping
     // Per-instance LOD encode (multi-LOD only): (ids.z extra bits, ids.w f16 window). `ids.z` bit8 =
@@ -2915,6 +3008,53 @@ fn compute_cpu_blob(pack: &Pack, lod: i32, show_disabled: bool) -> Option<CpuDat
     );
 
     let t_mats = build_t0.elapsed(); // phase mark: spheres + material/albedo/normal table done
+    // Slots added after this point (grass, sea) and slots no tile samples yet are left to the
+    // kickoff, which decides their skip with the final tables.
+    let early_tex = early_bc.map(|bc| {
+        let skip = mesh_seen.as_ref().map(|seen| {
+            unseen_textures(pack, seen, &materials_gpu, &vp_table, &terrain, albedo_paths.len(),
+                            normal_paths.len())
+        });
+        let pool = bevy::tasks::AsyncComputeTaskPool::get();
+        let mip_skip = TEX_MIP_SKIP.load(std::sync::atomic::Ordering::Relaxed) as u32;
+        let resolve = |s: &String| {
+            if std::path::Path::new(s.as_str()).is_absolute() { s.clone() } else { pack.resolve_path(s) }
+        };
+        let albedo: Vec<Option<bevy::tasks::Task<TexCpu>>> = albedo_paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                if skip.as_ref().is_some_and(|(a, _)| a[i]) {
+                    return None;
+                }
+                let path = resolve(p);
+                let data_linear = ctrl_tex_linear.contains(&(i as u32));
+                let no_downscale = no_downscale.contains(&(i as u32));
+                Some(pool.spawn(async move {
+                    prepare_tex_cpu(path, bc, data_linear, no_downscale, false, [255, 0, 255, 255], mip_skip)
+                }))
+            })
+            .collect();
+        let normal: Vec<Option<bevy::tasks::Task<TexCpu>>> = normal_paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                if skip.as_ref().is_some_and(|(_, n)| n[i]) {
+                    return None;
+                }
+                let path = resolve(p);
+                Some(pool.spawn(async move {
+                    prepare_tex_cpu(path, bc, false, false, true, [128, 128, 255, 255], mip_skip)
+                }))
+            })
+            .collect();
+        eprintln!(
+            "[stall] ortho batch: {} albedo + {} normal textures started before the geometry",
+            albedo.iter().flatten().count(),
+            normal.iter().flatten().count()
+        );
+        std::sync::Mutex::new((albedo, normal))
+    });
     let mut vertex_data: Vec<f32> = Vec::new();
     let mut index_data: Vec<u32> = Vec::new();
     let mut instances: Vec<InstanceGpuRecord> = Vec::new();
@@ -3937,7 +4077,13 @@ fn compute_cpu_blob(pack: &Pack, lod: i32, show_disabled: bool) -> Option<CpuDat
     // the GPU instances built above by PREFAB ANCESTRY (see match_loot_models). LOD shells join
     // through the same parent chain, so whichever shell the cull draws still glows.
     let loot_models = match_loot_models(&pack.root, &instances, &inst_ancestry);
+    let tex_skip = mesh_seen.map(|mesh_seen| {
+        unseen_textures(pack, &mesh_seen, &materials_gpu, &vp_table, &terrain, albedo_paths.len(),
+                        normal_paths.len())
+    });
     Some(CpuData {
+        tex_skip,
+        early_tex,
         vertex_data,
         index_bytes,
         index_u16,
@@ -4025,10 +4171,13 @@ fn kick_cpu_build(
     lod: Res<crate::ForcedLod>,
     show_disabled: Res<crate::ShowDisabledGeom>,
     load_signal: Option<Res<GpuLoadSignal>>,
+    render_device: Option<Res<RenderDevice>>,
 ) {
     let Some(pack) = pack else {
         return;
     };
+    // A batch starts reading textures while the geometry is still being built.
+    let early_bc = render_device.filter(|_| crate::ortho::batch_active()).map(|d| bc_enabled(&d));
     // A new map's GPU build starts NOW: latch the loading flag so the indicator stays up through
     // the whole (off-thread) build + the (multi-frame) texture upload, not just the file load.
     // Cleared by `prepare_gpu_buffers` once the map is on-screen, or by `poll_cpu_build` on a
@@ -4047,7 +4196,7 @@ fn kick_cpu_build(
         .unwrap_or(false);
     if sync_load {
         commands.remove_resource::<PendingCpuBuild>();
-        match compute_cpu_blob(&pack_arc, lod, show_disabled) {
+        match compute_cpu_blob(&pack_arc, lod, show_disabled, None) {
             Some(cpu) => {
                 // Slim persistent copy for loot.rs: the blob itself is dropped after upload.
                 commands.insert_resource(crate::loot::LootModelIndex {
@@ -4068,7 +4217,7 @@ fn kick_cpu_build(
     }
 
     let task = bevy::tasks::AsyncComputeTaskPool::get()
-        .spawn(async move { compute_cpu_blob(&pack_arc, lod, show_disabled) });
+        .spawn(async move { compute_cpu_blob(&pack_arc, lod, show_disabled, early_bc) });
     // Inserting replaces (and thus cancels) any previous in-flight build for a superseded epoch.
     commands.insert_resource(PendingCpuBuild { task, epoch: ep });
 }
@@ -4787,11 +4936,22 @@ pub(crate) fn prepare_gpu_buffers(
             // Texture-quality mip skip, captured ONCE per map build so every texture of one map
             // agrees (a mid-build settings change applies to the next load, not half of this one).
             let mip_skip = TEX_MIP_SKIP.load(std::sync::atomic::Ordering::Relaxed) as u32;
+            let (mut early_albedo, mut early_normal) = cpu
+                .early_tex
+                .as_ref()
+                .and_then(|m| m.lock().ok().map(|mut g| std::mem::take(&mut *g)))
+                .unwrap_or_default();
             let albedo_tasks: Vec<Option<bevy::tasks::Task<TexCpu>>> = cpu
                 .albedo_paths
                 .iter()
                 .enumerate()
                 .map(|(i, path)| {
+                    if cpu.tex_skip.as_ref().is_some_and(|(a, _)| a[i]) {
+                        return Some(pool.spawn(async { placeholder_tex([255, 0, 255, 255]) }));
+                    }
+                    if let Some(task) = early_albedo.get_mut(i).and_then(Option::take) {
+                        return Some(task);
+                    }
                     let path = path.clone();
                     // Terrain CONTROL maps are blend weights: load LINEAR + never BC (data_linear).
                     let data_linear = cpu.ctrl_tex_linear.contains(&(i as u32));
@@ -4804,7 +4964,14 @@ pub(crate) fn prepare_gpu_buffers(
             let normal_tasks: Vec<Option<bevy::tasks::Task<TexCpu>>> = cpu
                 .normal_paths
                 .iter()
-                .map(|path| {
+                .enumerate()
+                .map(|(i, path)| {
+                    if cpu.tex_skip.as_ref().is_some_and(|(_, n)| n[i]) {
+                        return Some(pool.spawn(async { placeholder_tex([128, 128, 255, 255]) }));
+                    }
+                    if let Some(task) = early_normal.get_mut(i).and_then(Option::take) {
+                        return Some(task);
+                    }
                     let path = path.clone();
                     Some(pool.spawn(async move {
                         prepare_tex_cpu(path, bc, false, false, true, [128, 128, 255, 255], mip_skip) // flat-normal placeholder (is_normal: raw linear, never BC)
@@ -4813,6 +4980,14 @@ pub(crate) fn prepare_gpu_buffers(
                 .collect();
             let n_a = albedo_tasks.len();
             let n_n = normal_tasks.len();
+            if let Some((a, n)) = &cpu.tex_skip {
+                eprintln!(
+                    "[stall] ortho batch: {} albedo + {} normal textures outside every tile's \
+                     square stay placeholders",
+                    a.iter().filter(|s| **s).count(),
+                    n.iter().filter(|s| **s).count()
+                );
+            }
             // Step 4: create the vertex+index buffers EMPTY now (COPY_DST) so the geometry can be
             // streamed in across the following frames rather than memcpy'd in one finalize frame.
             let vtx_total = std::mem::size_of_val(cpu.vertex_data.as_slice());
@@ -4959,6 +5134,7 @@ pub(crate) fn prepare_gpu_buffers(
             upload_budget_ms(),
         );
         commands.remove_resource::<GpuBuildState>();
+        texhash::save();
         (Some(a), Some(n), Some(geo))
     };
 
@@ -5056,13 +5232,35 @@ pub(crate) fn prepare_gpu_buffers(
                 by_group.entry(*g).or_default().push(i);
             }
         }
+        let doors_t0 = std::time::Instant::now();
+        // Instances by 1.5 m cell of their translation: every panel candidate (within 1.5 m of a
+        // hinge) lies in the hinge's cell or a neighbour.
+        let cell = |t: Vec3| (t / 1.5).floor().as_ivec3();
+        let mut by_cell: std::collections::HashMap<IVec3, Vec<usize>> = std::collections::HashMap::new();
+        for (i, r) in cpu.instances.iter().enumerate() {
+            by_cell.entry(cell(Vec3::new(r.m0[3], r.m1[3], r.m2[3]))).or_default().push(i);
+        }
         let mut door_insts: Vec<DoorInst> = Vec::new();
         let mut n_parts = 0usize;
         for d in &cpu.doors {
             // The PANEL: nearest instance to the hinge. It defines the swing axis (and is the
             // fallback part set on a pack built before the extractor shipped `parts`).
+            let c = cell(d.pivot);
+            let mut near: Vec<usize> = Vec::new();
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        if let Some(v) = by_cell.get(&(c + IVec3::new(dx, dy, dz))) {
+                            near.extend_from_slice(v);
+                        }
+                    }
+                }
+            }
+            // Index order, so ties resolve to the same instance as a scan of all of them.
+            near.sort_unstable();
             let mut best: Option<(usize, f32)> = None;
-            for (i, r) in cpu.instances.iter().enumerate() {
+            for i in near {
+                let r = &cpu.instances[i];
                 let t = Vec3::new(r.m0[3], r.m1[3], r.m2[3]);
                 let dist = t.distance_squared(d.pivot);
                 if dist < 2.25 && best.map(|(_, b)| dist < b).unwrap_or(true) {
@@ -5151,9 +5349,10 @@ pub(crate) fn prepare_gpu_buffers(
             });
         }
         eprintln!(
-            "[doors] matched {} of {} swing doors ({n_parts} parts)",
+            "[doors] matched {} of {} swing doors ({n_parts} parts) in {:.0} ms",
             door_insts.len(),
-            cpu.doors.len()
+            cpu.doors.len(),
+            doors_t0.elapsed().as_secs_f64() * 1000.0
         );
         commands.insert_resource(EftDoors {
             doors: door_insts,
@@ -6685,6 +6884,95 @@ fn texcache_path(hash: u64, ext: &str) -> std::path::PathBuf {
         .join(format!("{hash:016x}.{ext}"))
 }
 
+/// Source PNG path -> (byte length, mtime in ns, `fnv64` of its bytes), so a warm texcache hit
+/// needs no read of the source: on Lighthouse the PNGs are 5 GB a load, read only to be hashed.
+/// An entry counts only while the file's length and mtime still match. Per user, outside the
+/// packs: `%LOCALAPPDATA%\atlas\texhash.tsv`.
+mod texhash {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    struct Index {
+        entries: HashMap<String, (u64, u64, u64)>,
+        dirty: bool,
+    }
+
+    fn path() -> std::path::PathBuf {
+        std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("APPDATA"))
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("atlas")
+            .join("texhash.tsv")
+    }
+
+    fn index() -> &'static Mutex<Index> {
+        static INDEX: OnceLock<Mutex<Index>> = OnceLock::new();
+        INDEX.get_or_init(|| {
+            let mut entries = HashMap::new();
+            if let Ok(text) = std::fs::read_to_string(path()) {
+                for line in text.lines() {
+                    let mut f = line.splitn(4, '\t');
+                    let (Some(h), Some(l), Some(m), Some(p)) = (f.next(), f.next(), f.next(), f.next())
+                    else {
+                        continue;
+                    };
+                    if let (Ok(h), Ok(l), Ok(m)) =
+                        (u64::from_str_radix(h, 16), l.parse::<u64>(), m.parse::<u64>())
+                    {
+                        entries.insert(p.to_string(), (l, m, h));
+                    }
+                }
+            }
+            Mutex::new(Index { entries, dirty: false })
+        })
+    }
+
+    /// (length, mtime ns) of a file, the key an entry must match.
+    pub fn stamp(path: &str) -> Option<(u64, u64)> {
+        let meta = std::fs::metadata(path).ok()?;
+        let mtime = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+        Some((meta.len(), u64::try_from(mtime.as_nanos()).ok()?))
+    }
+
+    pub fn lookup(path: &str, stamp: (u64, u64)) -> Option<u64> {
+        let index = index().lock().ok()?;
+        let &(l, m, h) = index.entries.get(path)?;
+        ((l, m) == stamp).then_some(h)
+    }
+
+    pub fn record(path: &str, stamp: (u64, u64), hash: u64) {
+        if let Ok(mut index) = index().lock() {
+            if index.entries.get(path) != Some(&(stamp.0, stamp.1, hash)) {
+                index.entries.insert(path.to_string(), (stamp.0, stamp.1, hash));
+                index.dirty = true;
+            }
+        }
+    }
+
+    /// Write the index if it gained entries (atomically: a temp file renamed over it).
+    pub fn save() {
+        let Ok(mut index) = index().lock() else { return };
+        if !index.dirty {
+            return;
+        }
+        let mut text = String::with_capacity(index.entries.len() * 96);
+        for (p, (l, m, h)) in &index.entries {
+            text.push_str(&format!("{h:016x}\t{l}\t{m}\t{p}\n"));
+        }
+        let target = path();
+        if let Some(dir) = target.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let tmp = target.with_extension(format!("tmp{}", std::process::id()));
+        if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &target).is_ok() {
+            index.dirty = false;
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
 fn fnv64(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xCBF2_9CE4_8422_2325;
     for &b in bytes {
@@ -7022,6 +7310,11 @@ fn slice_mips(tex: TexCpu, skip: u32) -> TexCpu {
     }
 }
 
+fn placeholder_tex(rgba: [u8; 4]) -> TexCpu {
+    let (mips, chain) = build_mip_chain(1, 1, &rgba);
+    TexCpu::Raw { w: 1, h: 1, mips, chain }
+}
+
 /// OFF-THREAD texture preparation: exactly the CPU half of `load_albedo_texture` /
 /// `load_normal_texture` / `load_data_texture` (fs::read -> content hash -> warm shared-cache read
 /// OR PNG decode + mip chain + BC3 encode + cache write), returning a `TexCpu` the render thread
@@ -7071,10 +7364,23 @@ fn prepare_tex_cpu_inner(path: String, bc: bool, data_linear: bool, is_normal: b
             }
         };
     }
+    let stamp = if bc { texhash::stamp(&path) } else { None };
+    if let Some(hash) = stamp.and_then(|s| texhash::lookup(&path, s)) {
+        if let Some((w, h, mips, payload)) = texcache_read(hash, cache_ext) {
+            return if is_normal {
+                TexCpu::Bc5 { w, h, mips, payload }
+            } else {
+                TexCpu::Bc3 { w, h, mips, payload }
+            };
+        }
+    }
     match std::fs::read(&path) {
         Ok(bytes) => {
             // Content-hash first: a shared-cache hit skips PNG decode AND BC encode entirely.
             let hash = fnv64(&bytes);
+            if let Some(s) = stamp {
+                texhash::record(&path, s, hash);
+            }
             if bc {
                 if let Some((w, h, mips, payload)) = texcache_read(hash, cache_ext) {
                     return if is_normal {

@@ -241,6 +241,10 @@ fn manage_nav(
     mut server: ResMut<PathfindServer>,
     mut loaded_epoch: Local<Option<u64>>,
 ) {
+    // A tile batch never routes; the grid is 0.8 GB on Lighthouse.
+    if crate::ortho::batch_active() {
+        return;
+    }
     if *loaded_epoch != Some(epoch.0) {
         if let Some(p) = pack.as_ref() {
             *loaded_epoch = Some(epoch.0);

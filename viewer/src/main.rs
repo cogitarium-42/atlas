@@ -483,7 +483,14 @@ fn load_map(
     crate::gpu_lease::hold("map loaded");
     let want_tier = if esp.0 { eftpack::PackTier::Markers } else { eftpack::PackTier::Full };
     let task = bevy::tasks::AsyncComputeTaskPool::get()
-        .spawn(async move { Pack::load_tier(&dir, want_tier).map_err(|e| format!("{e:#}")) });
+        .spawn(async move {
+            // Only the nav bake reads colliders, and an ortho batch never bakes.
+            let options = eftpack::LoadOptions {
+                colliders: !ortho::batch_active(),
+                ..Default::default()
+            };
+            Pack::load_with(&dir, want_tier, options).map_err(|e| format!("{e:#}"))
+        });
     pending.0 = Some((name, task));
 }
 
