@@ -562,13 +562,56 @@ pub struct Source<'a> {
     key: String,
     descr: String,
     shape: Vec<usize>,
-    fill: Box<dyn Fn(usize, &mut [u8]) + Sync + 'a>,
+    body: Body<'a>,
+}
+
+enum Body<'a> {
+    Fill(Box<dyn Fn(usize, &mut [u8]) + Sync + 'a>),
+    Deflated(Deflating),
+}
+
+/// A member's stream deflated as its data arrives, for data made a piece at a time and not
+/// kept: the npy header and each piece are deflated as [`write_members`] deflates a member,
+/// every chunk ending in a sync flush; the archive adds the final block.
+pub struct Deflating {
+    descr: String,
+    shape: Vec<usize>,
+    level: u32,
+    size: u64,
+    crc: Crc,
+    bytes: Vec<u8>,
+}
+
+impl Deflating {
+    pub fn new<T: Element>(shape: &[usize], level: u32) -> Result<Deflating> {
+        let header = npy_header_of(T::DESCR, shape)?;
+        let mut deflating = Deflating { descr: T::DESCR.into(), shape: shape.to_vec(), level, size: 0, crc: Crc::new(), bytes: Vec::new() };
+        let (_, crc) = deflate_chunks(&mut deflating.bytes, &header, 0, &|_, _| {}, level, false)?;
+        deflating.crc = crc;
+        Ok(deflating)
+    }
+
+    /// Append `values`, the next items in C order.
+    pub fn push<T: Element + Sync>(&mut self, values: &[T]) -> Result<()> {
+        if T::DESCR != self.descr {
+            bail!("pushing {} items into a {} array", T::DESCR, self.descr);
+        }
+        let (_, crc) = deflate_chunks(&mut self.bytes, &[], std::mem::size_of_val(values), &|offset, out| copy_le(values, offset, out), self.level, false)?;
+        self.crc.combine(&crc);
+        self.size += std::mem::size_of_val(values) as u64;
+        Ok(())
+    }
 }
 
 impl<'a> Source<'a> {
     /// `fill(offset, out)` writes the data's bytes `offset..offset + out.len()` into `out`.
     pub fn new(key: &str, descr: &str, shape: &[usize], fill: impl Fn(usize, &mut [u8]) + Sync + 'a) -> Source<'a> {
-        Source { key: key.into(), descr: descr.into(), shape: shape.to_vec(), fill: Box::new(fill) }
+        Source { key: key.into(), descr: descr.into(), shape: shape.to_vec(), body: Body::Fill(Box::new(fill)) }
+    }
+
+    /// A member deflated already; its pieces must make up the whole array.
+    pub fn deflated(key: &str, deflating: Deflating) -> Source<'a> {
+        Source { key: key.into(), descr: deflating.descr.clone(), shape: deflating.shape.clone(), body: Body::Deflated(deflating) }
     }
 
     /// An array of `T`'s dtype whose items are `parts` one after another.
@@ -620,11 +663,31 @@ pub fn write_members(path: &Path, members: &[Source], level: u32) -> Result<()> 
         })
         .collect::<Result<Vec<_>>>()?;
     atomic(path, |path| {
-        write_archive(path, &entries, |index, header, out| deflate_chunks(out, header, entries[index].2 as usize, &*members[index].fill, level))
+        write_archive(path, &entries, |index, header, out| match &members[index].body {
+            Body::Fill(fill) => deflate_chunks(out, header, entries[index].2 as usize, &**fill, level, true).map(|(n, crc)| (n, crc.sum())),
+            Body::Deflated(d) => {
+                if d.size != entries[index].2 {
+                    bail!("{}: {} bytes pushed for an array of {}", entries[index].0, d.size, entries[index].2);
+                }
+                let end = deflate_chunk(&[], level, true)?;
+                out.write_all(&d.bytes)?;
+                out.write_all(&end)?;
+                Ok(((d.bytes.len() + end.len()) as u64, d.crc.sum()))
+            }
+        })
     })
 }
 
-fn deflate_chunks(out: &mut dyn Write, header: &[u8], size: usize, fill: &(dyn Fn(usize, &mut [u8]) + Sync), level: u32) -> Result<(u64, u32)> {
+/// Deflate `header` then `size` bytes from `fill` into `out`, the last chunk finishing the stream
+/// when `finish`: (bytes written, CRC).
+fn deflate_chunks(
+    out: &mut dyn Write,
+    header: &[u8],
+    size: usize,
+    fill: &(dyn Fn(usize, &mut [u8]) + Sync),
+    level: u32,
+    finish: bool,
+) -> Result<(u64, Crc)> {
     use rayon::prelude::*;
     let total = header.len() + size;
     let chunks = total.div_ceil(CHUNK);
@@ -646,7 +709,7 @@ fn deflate_chunks(out: &mut dyn Write, header: &[u8], size: usize, fill: &(dyn F
                 }
                 let mut crc = Crc::new();
                 crc.update(&input);
-                let last = i + 1 == chunks;
+                let last = finish && i + 1 == chunks;
                 Ok((deflate_chunk(&input, level, last)?, crc))
             })
             .collect::<Result<_>>()?;
@@ -656,7 +719,7 @@ fn deflate_chunks(out: &mut dyn Write, header: &[u8], size: usize, fill: &(dyn F
             crc.combine(&part);
         }
     }
-    Ok((written, crc.sum()))
+    Ok((written, crc))
 }
 
 /// Raw deflate of `input` with a fresh window, ended by a sync flush, or finished when `last`.
