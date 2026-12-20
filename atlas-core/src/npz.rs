@@ -291,6 +291,39 @@ impl Archive {
         .with_context(|| format!("{}: reading {key}", path.display()))
     }
 
+    /// `key`'s items at the ascending flat indices `at`, as `T` (its dtype or one it widens),
+    /// with the array's shape; the member is streamed, never held whole.
+    pub fn read_at<T: Element>(&mut self, key: &str, at: &[u32]) -> Result<Values<T>> {
+        let path = self.path.clone();
+        self.read_member(key, |header, stream| {
+            let convert: fn(&[u8]) -> T = if header.descr == T::DESCR {
+                |b| bytemuck::pod_read_unaligned::<T>(b).to_le()
+            } else if let Some(&(_, widen)) = T::WIDENS.iter().find(|(d, _)| *d == header.descr) {
+                widen
+            } else {
+                bail!("expected {} or a dtype it widens, found {}", T::DESCR, header.descr);
+            };
+            if at.windows(2).any(|w| w[0] >= w[1]) || at.last().is_some_and(|&i| i as usize >= header.len()) {
+                bail!("indices must ascend within the array");
+            }
+            let size = item_size(&header.descr)?;
+            let mut chunk = vec![0u8; size * 65536];
+            let (mut data, mut next, mut start) = (Vec::with_capacity(at.len()), 0usize, 0usize);
+            while next < at.len() {
+                let n = 65536.min(header.len() - start);
+                stream.read_exact(&mut chunk[..n * size])?;
+                while next < at.len() && (at[next] as usize) < start + n {
+                    let i = at[next] as usize - start;
+                    data.push(convert(&chunk[i * size..(i + 1) * size]));
+                    next += 1;
+                }
+                start += n;
+            }
+            Ok(Values { shape: header.shape.clone(), data })
+        })
+        .with_context(|| format!("{}: reading {key}", path.display()))
+    }
+
     /// `key`'s values as bool, from a `|b1` array.
     pub fn read_bool(&mut self, key: &str) -> Result<Values<bool>> {
         let path = self.path.clone();
