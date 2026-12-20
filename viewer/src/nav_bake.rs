@@ -54,6 +54,7 @@
 //!   * Grid bounds use the same 0.5/99.5-percentile + 6 m pad as bake_nav (rejects skybox/backdrop
 //!     outliers), so they sit within/around the pack's manifest AABB rather than exactly on it.
 
+pub(crate) use atlas_core::bvh::{Bvh, BvhNode, Tri, LEAF_MAX};
 use crate::eftpack::Pack;
 use crate::nav::{NavGrid, Scratch};
 use anyhow::{anyhow, Context, Result};
@@ -189,6 +190,12 @@ fn pinned_bounds() -> Option<[f32; 4]> {
     (v.len() == 4).then(|| [v[0], v[1], v[2], v[3]])
 }
 
+/// `EFT_NAV_FAR_LOD_M=<metres>` (opt-in): leave out shells whose modelled first-draw distance
+/// exceeds this (see `Pack::far_only_shells`). Lighthouse's kitchen proxy is one such shell.
+fn far_lod_m() -> Option<f32> {
+    std::env::var("EFT_NAV_FAR_LOD_M").ok()?.trim().parse().ok().filter(|d: &f32| *d > 0.0)
+}
+
 fn load_agent() -> Option<NavAgent> {
     let txt = std::fs::read_to_string(crate::paths::shared_dir().join("nav_agents.json")).ok()?;
     let v: serde_json::Value = serde_json::from_str(&txt).ok()?;
@@ -225,7 +232,6 @@ const MIN_XZ_AREA2: f32 = 1.0e-6;
 /// Barycentric inclusion tolerance — a hair negative so a column landing exactly on a shared
 /// triangle edge/seam still registers a floor (avoids pinhole gaps between adjacent floor tris).
 const BARY_EPS: f32 = -1.0e-4;
-const LEAF_MAX: usize = 4;
 
 // ---- FIX 1: thin-wall edge mask (nav_blk.bin) — reuse walk_ground's player-capsule wall model ---
 /// A face with |normal.y| below this is a WALL (collision), matching `walk_ground::WALL_MAX_NY`.
@@ -289,22 +295,6 @@ const CAP_OFF: [f32; 5] = [-PLAYER_RADIUS, -PLAYER_RADIUS * 0.5, 0.0, PLAYER_RAD
 const CAP_H: [f32; 3] = [STEP_UP_NAV + 0.1, 1.0, PLAYER_HEIGHT_NAV - 0.15];
 /// 8-neighbour offsets — MUST match `nav.rs` NB order (block-mask bit d = the edge to NB_BAKE[d]).
 const NB_BAKE: [(i32, i32); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)];
-
-/// One world-space triangle. Shared with `sh_bake` (the wgpu lighting bake reuses the same
-/// world-triangle assembly + BVH), hence `pub(crate)`.
-#[derive(Clone, Copy)]
-pub(crate) struct Tri {
-    pub(crate) a: Vec3,
-    pub(crate) b: Vec3,
-    pub(crate) c: Vec3,
-    /// Normalised world-space normal Y (sign-corrected for mirror instances).
-    pub(crate) ny: f32,
-    /// Belongs to a DOOR-tagged mesh/root → transparent to the cast + stamps the door footprint.
-    pub(crate) door: bool,
-    /// SubMesh.material_id of the face — the `sh_bake` diffuse bounce reads it to look up per-material
-    /// albedo/emissive. `nav_bake` never reads it (it just travels with the tri through the BVH).
-    pub(crate) mat: u32,
-}
 
 /// A surface hit collected along one downward column ray.
 #[derive(Clone, Copy)]
@@ -438,13 +428,19 @@ fn instance_small_footprint(aff: &glam::Affine3A, lmin: Vec3, lmax: Vec3) -> boo
 ///   * `wall_tris` — the NEW near-vertical WALL faces (|ny| < WALL_MAX_NY, area >= WALL_MIN_AREA)
 ///     for the horizontal-segment wall BVH, EXCLUDING door panels (small door-tagged instances).
 pub(crate) fn build_tris(pack: &Pack) -> (Vec<Tri>, Vec<Tri>, f32, f32, usize) {
-    build_tris_tagged(pack, false)
+    build_tris_tagged(pack, false, false)
 }
 
 /// `build_tris`; with `tag_src` each triangle's `mat` holds its source id (see [`stages_dir`])
-/// instead of its material, which only `sh_bake` reads.
-fn build_tris_tagged(pack: &Pack, tag_src: bool) -> (Vec<Tri>, Vec<Tri>, f32, f32, usize) {
+/// instead of its material, which only `sh_bake` reads. `nav` applies the nav-only input switches.
+fn build_tris_tagged(pack: &Pack, tag_src: bool, nav: bool) -> (Vec<Tri>, Vec<Tri>, f32, f32, usize) {
     let skip = skip_roles();
+    let far_only = far_lod_m().filter(|_| nav).map(|d| {
+        let mask = pack.far_only_shells(d, crate::eftpack::GAME_MAX_FOV_DEG);
+        let n = mask.iter().zip(&pack.default_lod_mask).filter(|(f, d)| **f && **d).count();
+        eprintln!("  nav-bake: EFT_NAV_FAR_LOD_M={d}: {n} far-only default shell(s) left out");
+        mask
+    });
     let by_mesh = pack.instances_by_mesh();
     let mut tris: Vec<Tri> = Vec::new();
     let mut walls: Vec<Tri> = Vec::new();
@@ -492,6 +488,9 @@ fn build_tris_tagged(pack: &Pack, tag_src: bool) -> (Vec<Tri>, Vec<Tri>, f32, f3
             // All-LOD pack: bake nav from the default shell only (else the BVH soup has stacked
             // overlapping shells → slower bake + coarse-shell walkability artifacts).
             if !pack.is_default_lod(iid as usize) {
+                continue;
+            }
+            if far_only.as_ref().is_some_and(|m| m[iid as usize]) {
                 continue;
             }
             let inst = &pack.instances[iid as usize];
@@ -1132,184 +1131,31 @@ fn shape_capsule(center: Vec3, r: f32, height: f32, dir: u32, v: &mut Vec<Vec3>,
     }
 }
 
-// ---- BVH (median-split over XZ, for vertical-ray queries) -------------------------------------
+// ---- vertical column query over the shared BVH ----------------------------------------------
 
-#[derive(Clone, Copy)]
-pub(crate) struct BvhNode {
-    pub(crate) min: Vec3,
-    pub(crate) max: Vec3,
-    /// Leaf (count>0): tris[start..start+count]. Internal (count==0): children at start, start+1.
-    pub(crate) start: u32,
-    pub(crate) count: u32,
-}
-
-pub(crate) struct Bvh {
-    pub(crate) nodes: Vec<BvhNode>,
-    pub(crate) tris: Vec<Tri>,
-}
-
-impl Bvh {
-    pub(crate) fn build(tris: Vec<Tri>) -> Bvh {
-        Self::build_axes(tris, false, LEAF_MAX)
-    }
-
-    /// `with_y` also lets a node split on Y when that is its widest extent: for rays in every
-    /// direction (the SH bake). Without it, splits are on X or Z only, best for vertical columns.
-    /// `leaf_max` bounds a leaf's triangles; the node count halves each time it doubles.
-    pub(crate) fn build_axes(tris: Vec<Tri>, with_y: bool, leaf_max: usize) -> Bvh {
-        let leaf_max = leaf_max.max(1);
-        let n = tris.len();
-        if n == 0 {
-            return Bvh {
-                nodes: vec![BvhNode {
-                    min: Vec3::ZERO,
-                    max: Vec3::ZERO,
-                    start: 0,
-                    count: 0,
-                }],
-                tris,
-            };
+/// Gather every surface hit under the column (x,z) with hit-Y in [y_low, y_high] into `out`.
+fn column(bvh: &Bvh, x: f32, z: f32, y_low: f32, y_high: f32, out: &mut Vec<Hit>, stack: &mut Vec<u32>) {
+    out.clear();
+    stack.clear();
+    stack.push(0);
+    while let Some(ni) = stack.pop() {
+        let node = bvh.nodes[ni as usize];
+        // Vertical ray = a point in XZ: prune nodes the column can't pass through.
+        if x < node.min.x || x > node.max.x || z < node.min.z || z > node.max.z {
+            continue;
         }
-        // Per-triangle centroid XZ for split ordering.
-        let cx: Vec<f32> = tris.par_iter().map(|t| (t.a.x + t.b.x + t.c.x) / 3.0).collect();
-        let cz: Vec<f32> = tris.par_iter().map(|t| (t.a.z + t.b.z + t.c.z) / 3.0).collect();
-        let cy: Vec<f32> = if with_y {
-            tris.par_iter().map(|t| (t.a.y + t.b.y + t.c.y) / 3.0).collect()
-        } else {
-            Vec::new()
-        };
-        let mut idx: Vec<u32> = (0..n as u32).into_par_iter().collect();
-
-        // Every split is at the midpoint of its range, so the tree's shape, and with it each
-        // node's index and range, depends only on `n`. Lay it out first in the order a serial
-        // depth-first build allocates nodes (children of a node at consecutive indices, right
-        // subtree visited first), then fill bounds and partition subtrees in parallel.
-        let mut nodes: Vec<BvhNode> = Vec::with_capacity(2 * (n / leaf_max).max(1) + 8);
-        nodes.push(BvhNode { min: Vec3::ZERO, max: Vec3::ZERO, start: 0, count: 0 });
-        let mut stack: Vec<(usize, usize, usize)> = vec![(0usize, 0usize, n)];
-        while let Some((node, lo, hi)) = stack.pop() {
-            let count = hi - lo;
-            if count <= leaf_max {
-                nodes[node].start = lo as u32;
-                nodes[node].count = count as u32;
-                continue;
-            }
-            let mid = (lo + hi) / 2;
-            let l = nodes.len();
-            nodes.push(BvhNode { min: Vec3::ZERO, max: Vec3::ZERO, start: 0, count: 0 });
-            nodes.push(BvhNode { min: Vec3::ZERO, max: Vec3::ZERO, start: 0, count: 0 });
-            nodes[node].start = l as u32;
-            stack.push((l, lo, mid));
-            stack.push((l + 1, mid, hi));
-        }
-
-        let shape_starts: Vec<u32> = nodes.iter().map(|n| n.start).collect();
-        let shape_leaf: Vec<bool> = nodes.iter().map(|n| n.count > 0).collect();
-        struct Out(*mut BvhNode);
-        unsafe impl Sync for Out {}
-        let out = Out(nodes.as_mut_ptr());
-
-        // Writes only nodes[node] and recurses into disjoint subtrees and disjoint idx ranges.
-        fn fill(
-            node: usize,
-            idx: &mut [u32],
-            tris: &[Tri],
-            cx: &[f32],
-            cz: &[f32],
-            cy: &[f32],
-            starts: &[u32],
-            leaf: &[bool],
-            out: &Out,
-        ) {
-            let (mn, mx) = if idx.len() >= 1 << 16 {
-                idx.par_iter()
-                    .fold(
-                        || (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
-                        |(mn, mx), &ti| {
-                            let t = &tris[ti as usize];
-                            (mn.min(t.a).min(t.b).min(t.c), mx.max(t.a).max(t.b).max(t.c))
-                        },
-                    )
-                    .reduce(
-                        || (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
-                        |a, b| (a.0.min(b.0), a.1.max(b.1)),
-                    )
-            } else {
-                let mut mn = Vec3::splat(f32::INFINITY);
-                let mut mx = Vec3::splat(f32::NEG_INFINITY);
-                for &ti in idx.iter() {
-                    let t = &tris[ti as usize];
-                    mn = mn.min(t.a).min(t.b).min(t.c);
-                    mx = mx.max(t.a).max(t.b).max(t.c);
-                }
-                (mn, mx)
-            };
-            unsafe {
-                (*out.0.add(node)).min = mn;
-                (*out.0.add(node)).max = mx;
-            }
-            if leaf[node] {
-                return;
-            }
-            // Split on the wider of X/Z (the axes that matter for vertical-ray XZ pruning), or on
-            // Y when it is given and wider than both.
-            let (ex, ey, ez) = (mx.x - mn.x, mx.y - mn.y, mx.z - mn.z);
-            let keys = if !cy.is_empty() && ey > ex && ey > ez {
-                cy
-            } else if ex >= ez {
-                cx
-            } else {
-                cz
-            };
-            let key = |ti: u32| -> f32 { keys[ti as usize] };
-            let mid = idx.len() / 2;
-            idx.select_nth_unstable_by(mid, |&x, &y| key(x).total_cmp(&key(y)));
-            let (a, b) = idx.split_at_mut(mid);
-            let l = starts[node] as usize;
-            if a.len() + b.len() >= 1 << 12 {
-                rayon::join(
-                    || fill(l, a, tris, cx, cz, cy, starts, leaf, out),
-                    || fill(l + 1, b, tris, cx, cz, cy, starts, leaf, out),
-                );
-            } else {
-                fill(l, a, tris, cx, cz, cy, starts, leaf, out);
-                fill(l + 1, b, tris, cx, cz, cy, starts, leaf, out);
-            }
-        }
-        fill(0, &mut idx, &tris, &cx, &cz, &cy, &shape_starts, &shape_leaf, &out);
-
-        // Reorder triangles into leaf (idx) order so leaf ranges index `tris` directly.
-        let tris_ordered: Vec<Tri> = idx.par_iter().map(|&i| tris[i as usize]).collect();
-        Bvh {
-            nodes,
-            tris: tris_ordered,
-        }
-    }
-
-    /// Gather every surface hit under the column (x,z) with hit-Y in [y_low, y_high] into `out`.
-    fn column(&self, x: f32, z: f32, y_low: f32, y_high: f32, out: &mut Vec<Hit>, stack: &mut Vec<u32>) {
-        out.clear();
-        stack.clear();
-        stack.push(0);
-        while let Some(ni) = stack.pop() {
-            let node = self.nodes[ni as usize];
-            // Vertical ray = a point in XZ: prune nodes the column can't pass through.
-            if x < node.min.x || x > node.max.x || z < node.min.z || z > node.max.z {
-                continue;
-            }
-            if node.count > 0 {
-                let s = node.start as usize;
-                for t in &self.tris[s..s + node.count as usize] {
-                    if let Some(y) = tri_vertical_y(t, x, z) {
-                        if y >= y_low && y <= y_high {
-                            out.push(Hit { y, ny: t.ny, door: t.door, src: t.mat });
-                        }
+        if node.count > 0 {
+            let s = node.start as usize;
+            for t in &bvh.tris[s..s + node.count as usize] {
+                if let Some(y) = tri_vertical_y(t, x, z) {
+                    if y >= y_low && y <= y_high {
+                        out.push(Hit { y, ny: t.ny, door: t.door, src: t.mat });
                     }
                 }
-            } else {
-                stack.push(node.start);
-                stack.push(node.start + 1);
             }
+        } else {
+            stack.push(node.start);
+            stack.push(node.start + 1);
         }
     }
 }
@@ -2163,7 +2009,7 @@ fn write_stage_surfaces(
             |(hits, nstack, floors), (cell, ((rout, cout), (csout, cpout)))| {
                 let x = min_x + (cell % nx) as f32 * res;
                 let z = min_z + (cell / nx) as f32 * res;
-                bvh.column(x, z, y_low, y_high, hits, nstack);
+                column(bvh, x, z, y_low, y_high, hits, nstack);
                 let mut surfaces: Vec<(f32, u32)> =
                     hits.iter().filter(|h| !h.door && h.ny >= up).map(|h| (h.y, h.src)).collect();
                 surfaces.sort_unstable_by(|p, q| q.0.total_cmp(&p.0));
@@ -2276,7 +2122,7 @@ pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
 
     let t_tris = Instant::now();
     let stages = stages_dir();
-    let (tris, walls, min_y, max_y, door_tris) = build_tris_tagged(pack, stages.is_some());
+    let (tris, walls, min_y, max_y, door_tris) = build_tris_tagged(pack, stages.is_some(), true);
     let n_tris = tris.len();
     let n_walls = walls.len();
     eprintln!(
@@ -2373,7 +2219,7 @@ pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
                 let iz = cell / nx;
                 let x = min_x + ix as f32 * res;
                 let z = min_z + iz as f32 * res;
-                bvh.column(x, z, y_low, y_high, hits, nstack);
+                column(&bvh, x, z, y_low, y_high, hits, nstack);
                 let (n, is_door, found) = resolve_column(hits, k, hout, floors);
                 *dout = is_door as u8;
                 if found > k {
@@ -2404,7 +2250,7 @@ pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
                         }
                         let mut supported = true;
                         for &(ox, oz) in &FOOTPRINT_PROBES {
-                            bvh.column(x + ox, z + oz, y_low, y_high, hits, nstack);
+                            column(&bvh, x + ox, z + oz, y_low, y_high, hits, nstack);
                             let (sn, _, _) = resolve_column(hits, k, support, floors);
                             // Supported if ANY floor under the offset probe is within a climb step
                             // of this one -- the agent's edge still has ground beneath it.
@@ -4293,7 +4139,7 @@ mod tests {
                 let mut up = -2.5f32;
                 while up <= 2.5 {
                     let baker = walkable_step_bake(up, run, res);
-                    let router = grid.walkable_step_pub(up, run, false);
+                    let router = grid.walkable_step(up, run, false);
                     assert_eq!(
                         baker, router,
                         "disagree at res={res} up={up:.3} run={run:.3}:                          baker={baker} router={router} (step={step:.3})"
@@ -4302,7 +4148,7 @@ mod tests {
                     // prune flood's unbounded `up >= 0.0` survived: the one test that exists to
                     // catch baker/router divergence never looked at the branch that diverged.
                     let bf = (up >= 0.0 && up <= VAULT) || (up < 0.0 && -up <= free_step(res));
-                    let rf = grid.walkable_step_pub(up, run, true);
+                    let rf = grid.walkable_step(up, run, true);
                     assert_eq!(
                         bf, rf,
                         "FORCED disagree at res={res} up={up:.3} run={run:.3}:                          baker={bf} router={rf}"

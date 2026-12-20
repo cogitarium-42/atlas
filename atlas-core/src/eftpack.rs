@@ -54,6 +54,9 @@ pub mod flags {
 // ---------------------------------------------------------------------------
 // manifest.json
 // ---------------------------------------------------------------------------
+/// Assumed vertical field of view in degrees for estimating LOD transitions.
+pub const GAME_MAX_FOV_DEG: f32 = 75.0;
+
 /// A Unity LODGroup's runtime screen-height transition data, carried in the manifest for GPU
 /// distance-LOD. `instance.lodGroup` indexes this table (emitted by assemble_bevy; centers already
 /// conjugated into viewer world). Present in every shipped pack but ignored by the viewer until the
@@ -1048,6 +1051,66 @@ pub enum PackTier {
     Full,
 }
 
+/// What [`Pack::load_with`] reads of a tier's files.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct LoadOptions {
+    /// Read meshes.bin whole into [`Pack::meshes_bin`]. Otherwise it stays on disk:
+    /// [`Pack::mesh_geom`] and [`Pack::mesh_local_aabbs_of`] read the ranges they need, and
+    /// `meshes_bin` is empty, so [`Pack::vertex_bytes`], [`Pack::index_bytes`] and
+    /// [`Pack::bounding_spheres`] serve nothing.
+    pub meshes_in_memory: bool,
+    /// Load the physics colliders and collider_meshes.bin.
+    pub colliders: bool,
+}
+
+impl Default for LoadOptions {
+    /// Everything, as [`Pack::load`] reads it.
+    fn default() -> Self {
+        LoadOptions { meshes_in_memory: true, colliders: true }
+    }
+}
+
+impl LoadOptions {
+    /// What a geometry probe reads: meshes on demand, no colliders.
+    pub const PROBE: LoadOptions = LoadOptions { meshes_in_memory: false, colliders: false };
+}
+
+/// meshes.bin left on disk.
+struct MeshFile {
+    file: std::fs::File,
+    len: usize,
+}
+
+impl MeshFile {
+    fn read_at(&self, offset: usize, buf: &mut [u8]) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            self.file.read_exact_at(buf, offset as u64)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+            let mut done = 0;
+            while done < buf.len() {
+                match self.file.seek_read(&mut buf[done..], (offset + done) as u64) {
+                    Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                    Ok(n) => done += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn read(&self, start: usize, end: usize) -> Result<Vec<u8>> {
+        let mut buf = vec![0u8; end - start];
+        self.read_at(start, &mut buf).with_context(|| format!("reading meshes.bin [{start}, {end})"))?;
+        Ok(buf)
+    }
+}
+
 pub struct Pack {
     /// What was ACTUALLY loaded, which is what consumers must branch on -- not what the pack
     /// directory could have supported.
@@ -1080,6 +1143,8 @@ pub struct Pack {
     /// Raw collider_meshes.bin: positions (f32x3) then u32 indices, sliced by
     /// `manifest.collider_meshes` byte offsets.
     pub collider_meshes_bin: Vec<u8>,
+    /// meshes.bin, when it was left on disk.
+    mesh_file: Option<MeshFile>,
 }
 
 impl Pack {
@@ -1130,6 +1195,11 @@ impl Pack {
     /// ocean quad plus material plus instance BEFORE the mesh-count bail, so leaving it set walks
     /// the entire buffer and bind-group build around one giant water plane.
     pub fn load_tier(dir: impl AsRef<Path>, want: PackTier) -> Result<Pack> {
+        Self::load_with(dir, want, LoadOptions::default())
+    }
+
+    /// [`Pack::load_tier`], reading of its files what `options` asks for.
+    pub fn load_with(dir: impl AsRef<Path>, want: PackTier, options: LoadOptions) -> Result<Pack> {
         // Keep the pack root absolute from the moment it enters the loader.  Several rendering
         // sidecars are resolved in more than one stage (main world -> render world); a relative
         // root made an already-resolved path still look relative and produced paths such as
@@ -1151,12 +1221,20 @@ impl Pack {
         }
 
         let draw_world = want == PackTier::Full;
+        let mut mesh_file = None;
         let (materials, meshes_bin, instances) = if draw_world {
             let materials: Vec<Material> =
                 read_json(&root.join("materials.json")).context("reading materials.json")?;
 
-            let meshes_bin = std::fs::read(root.join("meshes.bin"))
-                .with_context(|| format!("reading {}", root.join("meshes.bin").display()))?;
+            let meshes_path = root.join("meshes.bin");
+            let meshes_bin = if options.meshes_in_memory {
+                std::fs::read(&meshes_path).with_context(|| format!("reading {}", meshes_path.display()))?
+            } else {
+                let file = std::fs::File::open(&meshes_path).with_context(|| format!("opening {}", meshes_path.display()))?;
+                let len = file.metadata().with_context(|| format!("reading {}", meshes_path.display()))?.len() as usize;
+                mesh_file = Some(MeshFile { file, len });
+                Vec::new()
+            };
             let inst_bin = std::fs::read(root.join("instances.bin"))
                 .with_context(|| format!("reading {}", root.join("instances.bin").display()))?;
 
@@ -1299,14 +1377,14 @@ impl Pack {
         // PHYSICS tier (optional). A pack without it loads exactly as before — the nav bake then
         // sees only render geometry, which is the pre-collider behaviour. Any failure here is
         // logged and degrades to "no colliders" rather than failing the whole map load.
-        let (colliders, collider_meshes_bin) = match manifest.collider.as_ref() {
+        let (colliders, collider_meshes_bin) = match manifest.collider.as_ref().filter(|_| options.colliders) {
             Some(layout) => {
                 let bin = std::fs::read(root.join("colliders.bin")).unwrap_or_default();
                 match parse_colliders(layout, &bin) {
                     Ok(c) => {
                         let geom = std::fs::read(root.join("collider_meshes.bin")).unwrap_or_default();
                         let solid = c.iter().filter(|x| !x.is_trigger()).count();
-                        bevy::log::info!(
+                        tracing::info!(
                             "pack: {} physics colliders ({} solid, {} trigger), {} collider meshes ({:.1} MB)",
                             c.len(),
                             solid,
@@ -1317,7 +1395,7 @@ impl Pack {
                         (c, geom)
                     }
                     Err(e) => {
-                        bevy::log::warn!("pack: colliders.bin unusable ({e}); nav will bake from render geometry only");
+                        tracing::warn!("pack: colliders.bin unusable ({e}); nav will bake from render geometry only");
                         (Vec::new(), Vec::new())
                     }
                 }
@@ -1340,6 +1418,7 @@ impl Pack {
             default_lod_mask,
             colliders,
             collider_meshes_bin,
+            mesh_file,
         };
         // Complete checked structural validation BEFORE the pack is exposed (finding 5): a malformed
         // manifest that parsed fine but whose offsets/ranges/ids are out of bounds would otherwise
@@ -1380,7 +1459,7 @@ impl Pack {
         }
         let mat_count = self.materials.len();
         let mesh_count = self.manifest.meshes.len();
-        let blen = self.meshes_bin.len();
+        let blen = self.meshes_len();
         for m in &self.manifest.meshes {
             // Mesh vertex + index byte ranges must fit meshes.bin.
             let vtx_end = m
@@ -1447,6 +1526,19 @@ impl Pack {
         Ok(())
     }
 
+    /// Length of meshes.bin, in memory or on disk.
+    fn meshes_len(&self) -> usize {
+        self.mesh_file.as_ref().map_or(self.meshes_bin.len(), |f| f.len)
+    }
+
+    /// Bytes `[start, end)` of meshes.bin, in range.
+    fn mesh_range(&self, start: usize, end: usize) -> Result<std::borrow::Cow<'_, [u8]>> {
+        Ok(match &self.mesh_file {
+            Some(f) => std::borrow::Cow::Owned(f.read(start, end)?),
+            None => std::borrow::Cow::Borrowed(&self.meshes_bin[start..end]),
+        })
+    }
+
     /// Interleaved vertex bytes for a mesh (length = vtxCount * vertex.stride).
     pub fn vertex_bytes(&self, m: &MeshEntry) -> &[u8] {
         let stride = self.manifest.vertex.stride as u64;
@@ -1497,7 +1589,7 @@ impl Pack {
         // returns an error the caller can skip, not a panic (Codex P2).
         let vtx_end = m.vtx_offset as usize + m.vtx_count as usize * stride;
         let idx_end = m.idx_offset as usize + m.idx_count as usize * 4;
-        let blen = self.meshes_bin.len();
+        let blen = self.meshes_len();
         if vtx_end > blen || idx_end > blen {
             return Err(anyhow!(
                 "mesh {} '{}' byte range out of bounds (vtx_end {}, idx_end {}, meshes.bin {})",
@@ -1508,7 +1600,8 @@ impl Pack {
                 blen
             ));
         }
-        let vb = self.vertex_bytes(m);
+        let vb = self.mesh_range(m.vtx_offset as usize, vtx_end)?;
+        let vb: &[u8] = &vb;
         let n = m.vtx_count as usize;
 
         let pos = vl
@@ -1553,7 +1646,8 @@ impl Pack {
             }
         }
 
-        let ib = self.index_bytes(m);
+        let ib = self.mesh_range(m.idx_offset as usize, idx_end)?;
+        let ib: &[u8] = &ib;
         let ni = m.idx_count as usize;
         let mut indices = Vec::with_capacity(ni);
         for i in 0..ni {
@@ -1660,7 +1754,7 @@ impl Pack {
     /// with an INTERNAL gap (present `{0,2}`, level 1 absent) `group_lod_range`'s bare `(min,max)`
     /// would leave `(far(0), far(1)]` undrawn (an invisible-geometry hole). On a lean pack every
     /// group is a single value so the map mirrors `group_lod_range` and the encoder never runs.
-    pub(crate) fn group_present_lods(&self) -> std::collections::HashMap<i32, Vec<i32>> {
+    pub fn group_present_lods(&self) -> std::collections::HashMap<i32, Vec<i32>> {
         let mut r: std::collections::HashMap<i32, Vec<i32>> = std::collections::HashMap::new();
         for inst in &self.instances {
             if inst.lod_group >= 0 {
@@ -1696,6 +1790,35 @@ impl Pack {
     /// lean pack this is every instance (mask all-true), so those call sites are unchanged.
     pub fn is_default_lod(&self, idx: usize) -> bool {
         self.default_lod_mask.get(idx).copied().unwrap_or(true)
+    }
+
+    /// Flags every instance in groups with an empty near slot whose finest available
+    /// level is estimated to first appear beyond `min_dist` metres.
+    pub fn far_only_shells(&self, min_dist: f32, fov_deg: f32) -> Vec<bool> {
+        let tan_half = (fov_deg.to_radians() * 0.5).tan();
+        let mut finest: std::collections::HashMap<i32, i32> = std::collections::HashMap::new();
+        for inst in &self.instances {
+            if inst.lod_group >= 0 {
+                let e = finest.entry(inst.lod_group).or_insert(inst.lod_index);
+                *e = (*e).min(inst.lod_index);
+            }
+        }
+        self.instances
+            .iter()
+            .map(|inst| {
+                let lo = finest.get(&inst.lod_group).copied().unwrap_or(0);
+                if inst.lod_group < 0 || lo <= 0 {
+                    return false;
+                }
+                let Some(g) = self.manifest.lod_groups.get(inst.lod_group as usize) else {
+                    return false;
+                };
+                match g.srh.get(lo as usize - 1) {
+                    Some(&h) if h > 0.0 => g.size / (2.0 * h * tan_half) > min_dist,
+                    _ => false,
+                }
+            })
+            .collect()
     }
 
     /// Per-mesh LOCAL bounding spheres, indexed to match `manifest.meshes`.
@@ -1752,6 +1875,12 @@ impl Pack {
     /// metres, which deletes ground. Meaningful in the mesh's own space; for a BAKED_WORLD mesh
     /// that space IS world space, which is why the caller transforms by the affine either way.
     pub fn mesh_local_aabbs(&self) -> Result<Vec<(Vec3, Vec3)>> {
+        let ids: Vec<usize> = (0..self.manifest.meshes.len()).collect();
+        self.mesh_local_aabbs_of(&ids)
+    }
+
+    /// [`Pack::mesh_local_aabbs`] of the meshes `ids`, in that order.
+    pub fn mesh_local_aabbs_of(&self, ids: &[usize]) -> Result<Vec<(Vec3, Vec3)>> {
         let pos = self
             .manifest
             .vertex
@@ -1762,25 +1891,28 @@ impl Pack {
         }
         let stride = self.manifest.vertex.stride as usize;
         let poff = pos.offset as usize;
-        let mut out = Vec::with_capacity(self.manifest.meshes.len());
-        for m in &self.manifest.meshes {
+        let blen = self.meshes_len();
+        let mut ranges = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let m = &self.manifest.meshes[id];
             let vtx_end = m.vtx_offset as usize + m.vtx_count as usize * stride;
-            if vtx_end > self.meshes_bin.len() {
+            if vtx_end > blen {
                 return Err(anyhow!(
                     "mesh {} '{}' vertex range out of bounds (end {}, meshes.bin {})",
                     m.id,
                     m.name,
                     vtx_end,
-                    self.meshes_bin.len()
+                    blen
                 ));
             }
-            let vb = self.vertex_bytes(m);
-            let n = m.vtx_count as usize;
+            ranges.push((m.vtx_offset as usize, vtx_end));
+        }
+        let aabb = |vb: &[u8]| {
             // An empty mesh collapses to a degenerate box at the origin, so the instance is tested
             // at its own translation rather than being silently kept or dropped.
             let mut lo = Vec3::ZERO;
             let mut hi = Vec3::ZERO;
-            for i in 0..n {
+            for i in 0..vb.len() / stride {
                 let v = read_vec3(vb, i * stride + poff);
                 if i == 0 {
                     lo = v;
@@ -1790,7 +1922,34 @@ impl Pack {
                     hi = hi.max(v);
                 }
             }
-            out.push((lo, hi));
+            (lo, hi)
+        };
+        let Some(file) = &self.mesh_file else {
+            return Ok(ranges.iter().map(|&(a, b)| aabb(&self.meshes_bin[a..b])).collect());
+        };
+        // On disk: nearby ranges are read together, in file order.
+        const GAP: usize = 64 << 10;
+        const RUN: usize = 64 << 20;
+        let mut order: Vec<usize> = (0..ids.len()).collect();
+        order.sort_by_key(|&k| ranges[k]);
+        let mut out = vec![(Vec3::ZERO, Vec3::ZERO); ids.len()];
+        let mut buf = Vec::new();
+        let mut k = 0;
+        while k < order.len() {
+            let start = ranges[order[k]].0;
+            let mut end = ranges[order[k]].1;
+            let mut j = k + 1;
+            while j < order.len() && ranges[order[j]].0 <= end + GAP && ranges[order[j]].1.max(end) - start <= RUN {
+                end = end.max(ranges[order[j]].1);
+                j += 1;
+            }
+            buf.resize(end - start, 0);
+            file.read_at(start, &mut buf).with_context(|| format!("reading meshes.bin [{start}, {end})"))?;
+            for &m in &order[k..j] {
+                let (a, b) = ranges[m];
+                out[m] = aabb(&buf[a - start..b - start]);
+            }
+            k = j;
         }
         Ok(out)
     }
@@ -1960,11 +2119,11 @@ fn parse_colliders(layout: &ColliderLayout, bin: &[u8]) -> Result<Vec<Collider>>
 // little-endian primitive readers (alignment-safe)
 // ---------------------------------------------------------------------------
 #[inline]
-pub(crate) fn read_f32(b: &[u8], o: usize) -> f32 {
+pub fn read_f32(b: &[u8], o: usize) -> f32 {
     f32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
 }
 #[inline]
-pub(crate) fn read_u32(b: &[u8], o: usize) -> u32 {
+pub fn read_u32(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
 }
 #[inline]
@@ -1972,7 +2131,7 @@ fn read_i32(b: &[u8], o: usize) -> i32 {
     i32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
 }
 #[inline]
-pub(crate) fn read_vec3(b: &[u8], o: usize) -> Vec3 {
+pub fn read_vec3(b: &[u8], o: usize) -> Vec3 {
     Vec3::new(read_f32(b, o), read_f32(b, o + 4), read_f32(b, o + 8))
 }
 

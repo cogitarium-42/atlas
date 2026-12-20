@@ -25,11 +25,14 @@
 //! Scratch uses per-query "generation" stamps instead of clearing M-sized arrays each call, so a
 //! single A* costs O(nodes visited), not O(grid) — important for big maps + N^2 chain matrices.
 
-use bevy::prelude::*;
+use anyhow::{bail, Context};
+use glam::Vec3;
+use std::io::Read;
 use std::path::Path;
+use tracing::{error, info, warn};
 
 /// 8-neighbour offsets — SAME order/semantics as `_route.js` NB and the bake's block-mask bit `d`.
-const NB: [(i32, i32); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)];
+pub const NB: [(i32, i32); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)];
 /// Vertical-movement cost multiplier: strongly prefers the flat floor (no roof/ceiling detours).
 const VERT: f32 = 6.0;
 /// Extra cost (× res) for entering a wall-adjacent cell — an agent-clearance nudge that biases
@@ -67,7 +70,7 @@ const CHORD_SAG_MAX: f32 = 0.40;
 /// How far a straightened chord may ride ABOVE the floor. Riding high is how a legitimate
 /// step-over/stair reads, so this one tracks the free step; it is the sag that must stay pinned.
 #[inline]
-pub(crate) fn chord_rise_max(step_up: f32) -> f32 {
+pub fn chord_rise_max(step_up: f32) -> f32 {
     step_up.max(CHORD_SAG_MAX)
 }
 
@@ -244,12 +247,25 @@ impl NavGrid {
     /// Load the nav grid from a directory holding nav.json + nav.bin (+ optional door/blk). Returns
     /// None (with a log) if no grid is present — the caller then reports "no route data for this map".
     pub fn load(dir: &Path) -> Option<NavGrid> {
-        let meta_txt = std::fs::read_to_string(dir.join("nav.json")).ok()?;
-        let meta: serde_json::Value = serde_json::from_str(&meta_txt).ok()?;
+        Self::try_load(dir).ok()
+    }
+
+    /// [`NavGrid::load`], saying why no grid could be loaded.
+    pub fn try_load(dir: &Path) -> anyhow::Result<NavGrid> {
+        let meta_path = dir.join("nav.json");
+        let meta_txt = std::fs::read_to_string(&meta_path).with_context(|| format!("reading {}", meta_path.display()))?;
+        let meta: serde_json::Value =
+            serde_json::from_str(&meta_txt).with_context(|| format!("parsing {}", meta_path.display()))?;
         let f = |k: &str| meta.get(k).and_then(|v| v.as_f64());
         let i = |k: &str| meta.get(k).and_then(|v| v.as_u64());
-        let (min_x, min_z, res) = (f("min_x")? as f32, f("min_z")? as f32, f("res")? as f32);
-        let (nx, nz, k) = (i("nx")? as usize, i("nz")? as usize, i("n_layers")? as usize);
+        let need = |v: Option<f64>, k: &str| v.with_context(|| format!("{} has no number `{k}`", meta_path.display()));
+        let need_u = |v: Option<u64>, k: &str| {
+            v.with_context(|| format!("{} has no non-negative integer `{k}`", meta_path.display()))
+        };
+        let (min_x, min_z, res) =
+            (need(f("min_x"), "min_x")? as f32, need(f("min_z"), "min_z")? as f32, need(f("res"), "res")? as f32);
+        let (nx, nz, k) =
+            (need_u(i("nx"), "nx")? as usize, need_u(i("nz"), "nz")? as usize, need_u(i("n_layers"), "n_layers")? as usize);
         let miss = f("miss").unwrap_or(-1.0e9) as f32;
         // Stale-data guard: a grid baked by older code loads perfectly and routes WRONGLY. Only the
         // version distinguishes the two, so report it at error level with the fix in the message.
@@ -339,7 +355,7 @@ impl NavGrid {
             step_up, slope_deg,
             dir.display()
         );
-        Some(NavGrid {
+        Ok(NavGrid {
             min_x, min_z, res, nx, nz, k, stale, miss, climb, drop_max, vault, step_up, slope_tan,
             h, door, blk, near_wall, wall_cell, expand_cap,
             comp: std::sync::OnceLock::new(),
@@ -351,7 +367,7 @@ impl NavGrid {
     /// walkable incline capped by both the vault ceiling AND the max slope. DOWN: any survivable
     /// drop. This is what keeps routes on terrain the player can actually scale.
     #[inline]
-    fn walkable_step(&self, up: f32, run: f32, forced: bool) -> bool {
+    pub fn walkable_step(&self, up: f32, run: f32, forced: bool) -> bool {
         if forced {
             // Doors bypass the step/slope/thin-wall rule so a threshold, sill or frame stays
             // passable — but "forced" USED TO MEAN `up >= 0.0`, i.e. an UNBOUNDED upward step.
@@ -385,16 +401,8 @@ impl NavGrid {
         }
     }
 
-    /// Test-only view of the walkability rule, so a unit test can prove the baker and the router
-    /// agree. A silent divergence here is unobservable at runtime but produces routes through walls.
-    #[cfg(test)]
-    pub fn walkable_step_pub(&self, up: f32, run: f32, forced: bool) -> bool {
-        self.walkable_step(up, run, forced)
-    }
-
     /// Test-only grid carrying just the walkability parameters, seeded exactly as `bake` writes
     /// them into nav.json (drop_max = climb, walk_slope_deg = agentSlope, vault = VAULT).
-    #[cfg(test)]
     /// `step` is the router's free step-up AND its drop allowance — the pair that must match the
     /// baker's `free_step(res)`. It is a PARAMETER rather than the old hardcoded 0.45 because that
     /// constant is precisely what let the baker and the router diverge in production while this
@@ -428,7 +436,7 @@ impl NavGrid {
     /// cell has a floor near `h_ref`, and that step is walkable from `h_ref`. `blk_c` is the block
     /// mask of the diagonal's SOURCE (cell,layer). `o` is the ortho neighbour dir index (0..4).
     #[inline]
-    fn ortho_ok(&self, ix: i64, iz: i64, h_ref: f32, blk_c: u8, o: usize) -> bool {
+    pub fn ortho_ok(&self, ix: i64, iz: i64, h_ref: f32, blk_c: u8, o: usize) -> bool {
         if (blk_c >> o) & 1 != 0 {
             return false; // the ortho edge itself is a wall
         }
@@ -453,7 +461,7 @@ impl NavGrid {
     /// so both must pass (combining the floor AND the block mask, since a wall reads as unblocked
     /// in blk when it only removes the far cell's floor).
     #[inline]
-    fn diag_ok(&self, ix: i64, iz: i64, h_ref: f32, blk_c: u8, d: usize) -> bool {
+    pub fn diag_ok(&self, ix: i64, iz: i64, h_ref: f32, blk_c: u8, d: usize) -> bool {
         // ortho pair composing diagonal d: o1 = (dx,0) step, o2 = (0,dz) step.
         let (o1, o2) = match d {
             4 => (0usize, 2usize), // (1,1)  -> +x, +z
@@ -468,6 +476,66 @@ impl NavGrid {
     /// Node count (nx*nz*K) — the size a `Scratch` must match.
     pub fn nodes(&self) -> usize {
         self.nx * self.nz * self.k
+    }
+
+    /// Floor heights per node (`cell * k + layer`), ascending within a cell, `miss` when empty.
+    pub fn heights(&self) -> &[f32] {
+        &self.h
+    }
+
+    /// Door flag per cell (1 = door, forced passable).
+    pub fn doors(&self) -> &[u8] {
+        &self.door
+    }
+
+    /// Edge-block mask per node: bit `d` blocks the step to neighbour `NB[d]`.
+    pub fn blocks(&self) -> &[u8] {
+        &self.blk
+    }
+
+    /// Wall flag per cell (1 = a wall triangle occupies its body column).
+    pub fn wall_cells(&self) -> &[u8] {
+        &self.wall_cell
+    }
+
+    /// Per cell: a blocked edge in it or a neighbouring cell.
+    pub fn near_wall(&self) -> &[bool] {
+        &self.near_wall
+    }
+
+    /// Height that marks an empty layer.
+    pub fn miss(&self) -> f32 {
+        self.miss
+    }
+
+    /// Highest rise scaled along a walkable incline.
+    pub fn climb(&self) -> f32 {
+        self.climb
+    }
+
+    /// Drop allowed without a slope.
+    pub fn drop_max(&self) -> f32 {
+        self.drop_max
+    }
+
+    /// Ceiling on any upward step, door-forced ones included.
+    pub fn vault(&self) -> f32 {
+        self.vault
+    }
+
+    /// Free step-up height.
+    pub fn step_up(&self) -> f32 {
+        self.step_up
+    }
+
+    /// Tangent of the steepest walkable incline.
+    pub fn slope_tan(&self) -> f32 {
+        self.slope_tan
+    }
+
+    /// A* node-expansion ceiling.
+    pub fn expand_cap(&self) -> u64 {
+        self.expand_cap
     }
 
     /// A reach in metres as a ring count for this grid's resolution. The snap radii are physical
@@ -721,13 +789,14 @@ impl NavGrid {
         best
     }
 
+    /// Height of layer `l` in cell `c` (`miss` when the layer is empty).
     #[inline]
-    fn h_lay(&self, c: usize, l: usize) -> f32 {
+    pub fn h_lay(&self, c: usize, l: usize) -> f32 {
         self.h[c * self.k + l]
     }
 
     /// Layer in cell `c` whose height is nearest `ref_y` (-1 if the cell has no floor).
-    fn best_layer(&self, c: usize, ref_y: f32) -> i32 {
+    pub fn best_layer(&self, c: usize, ref_y: f32) -> i32 {
         let (mut b, mut bd) = (-1i32, f32::MAX);
         for l in 0..self.k {
             let hh = self.h[c * self.k + l];
@@ -2092,18 +2161,22 @@ fn permute(items: &[usize], f: &mut impl FnMut(&[usize])) {
     go(&mut a, 0, f);
 }
 
-fn read_f32(path: &Path, n: usize) -> Option<Vec<f32>> {
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.len() < n * 4 {
-        warn!("nav: {} too small ({} bytes, need {})", path.display(), bytes.len(), n * 4);
-        return None;
+/// The first `n` little-endian f32s of `path`.
+fn read_f32(path: &Path, n: usize) -> anyhow::Result<Vec<f32>> {
+    let mut file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let len = file.metadata().with_context(|| format!("reading {}", path.display()))?.len();
+    if len < (n * 4) as u64 {
+        warn!("nav: {} too small ({} bytes, need {})", path.display(), len, n * 4);
+        bail!("{} too small ({len} bytes, need {})", path.display(), n * 4);
     }
     let mut out = vec![0.0f32; n];
-    for (i, o) in out.iter_mut().enumerate() {
-        let b = [bytes[i * 4], bytes[i * 4 + 1], bytes[i * 4 + 2], bytes[i * 4 + 3]];
-        *o = f32::from_le_bytes(b);
+    file.read_exact(bytemuck::cast_slice_mut(&mut out)).with_context(|| format!("reading {}", path.display()))?;
+    if cfg!(target_endian = "big") {
+        for v in &mut out {
+            *v = f32::from_bits(u32::from_le(v.to_bits()));
+        }
     }
-    Some(out)
+    Ok(out)
 }
 
 /// Parse an f32 from an env var (trimmed); None if unset or unparseable.
@@ -2111,10 +2184,13 @@ fn env_f32(key: &str) -> Option<f32> {
     std::env::var(key).ok().and_then(|s| s.trim().parse().ok())
 }
 
+/// The first `n` bytes of `path`.
 fn read_u8(path: &Path, n: usize) -> Option<Vec<u8>> {
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.len() < n {
+    let mut file = std::fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() < n as u64 {
         return None;
     }
-    Some(bytes[..n].to_vec())
+    let mut out = vec![0u8; n];
+    file.read_exact(&mut out).ok()?;
+    Some(out)
 }

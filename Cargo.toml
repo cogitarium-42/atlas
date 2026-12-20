@@ -7,7 +7,7 @@
 
 [workspace]
 resolver = "2"
-members = ["viewer"]
+members = ["atlas-core", "viewer"]
 
 # Shared, version-pinned dependencies. The engine is LOCKED to the Bevy 0.17
 # era (GPU-driven / best-performance path). wgpu is re-exported by Bevy at

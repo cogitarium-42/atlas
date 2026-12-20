@@ -16,16 +16,25 @@
 //! Faces whose XZ projection is a line are dropped, as in the nav bake: a vertical ray is
 //! parallel to them.
 
+use crate::bvh::{Bvh, Tri};
 use crate::eftpack::{GpuInstance, Pack};
-use crate::nav_bake::{Bvh, Tri};
 use glam::Vec3;
 use std::collections::{HashMap, HashSet};
 
 /// Smallest doubled XZ-projected triangle area kept (the nav bake's `MIN_XZ_AREA2`).
 const MIN_XZ_AREA2: f32 = 1.0e-6;
 
-/// Indices of the instances the Blender importer keeps at `lod=0` with no region filter.
-pub(crate) fn lod0_instances(pack: &Pack) -> Vec<usize> {
+/// `EFT_ORTHO_FAR_LOD_M=<metres>` (opt-in): shells `Pack::far_only_shells` flags at this distance,
+/// which Periscope's captures and probes leave out.
+pub fn ortho_far_only(pack: &Pack) -> Option<Vec<bool>> {
+    let d: f32 = std::env::var("EFT_ORTHO_FAR_LOD_M").ok()?.trim().parse().ok()?;
+    (d > 0.0).then(|| pack.far_only_shells(d, crate::eftpack::GAME_MAX_FOV_DEG))
+}
+
+/// Indices of the instances the Blender importer keeps at `lod=0` with no region filter, less
+/// [`ortho_far_only`] shells when that is set.
+pub fn lod0_instances(pack: &Pack) -> Vec<usize> {
+    let far_only = ortho_far_only(pack);
     let mut finest: HashMap<i32, i32> = HashMap::new();
     for inst in &pack.instances {
         if inst.lod_group >= 0 {
@@ -41,17 +50,19 @@ pub(crate) fn lod0_instances(pack: &Pack) -> Vec<usize> {
                 || inst.lod_index < 0
                 || (inst.lod_group >= 0 && finest.get(&inst.lod_group) == Some(&inst.lod_index)))
     };
-    (0..pack.instances.len()).filter(|&i| keep(&pack.instances[i])).collect()
+    (0..pack.instances.len())
+        .filter(|&i| keep(&pack.instances[i]) && !far_only.as_ref().is_some_and(|f| f[i]))
+        .collect()
 }
 
 /// One mesh as the importer builds it: mesh-space positions and its non-degenerate faces with
 /// their material ids.
-pub(crate) struct ImportedMesh {
+pub struct ImportedMesh {
     positions: Vec<Vec3>,
     faces: Vec<([u32; 3], u32)>,
 }
 
-pub(crate) fn import_mesh(pack: &Pack, mid: usize) -> Option<ImportedMesh> {
+pub fn import_mesh(pack: &Pack, mid: usize) -> Option<ImportedMesh> {
     let mesh = &pack.manifest.meshes[mid];
     if mesh.vtx_count == 0 || mesh.idx_count < 3 {
         return None;
@@ -97,7 +108,7 @@ fn place(mesh: &ImportedMesh, inst: &GpuInstance) -> Vec<Vec3> {
 }
 
 /// World-space triangles of `instances`, ready for [`Bvh::build`].
-pub(crate) fn render_tris(pack: &Pack, instances: &[usize]) -> Vec<Tri> {
+pub fn render_tris(pack: &Pack, instances: &[usize]) -> Vec<Tri> {
     let mut by_mesh: Vec<Vec<usize>> = vec![Vec::new(); pack.manifest.meshes.len()];
     for &i in instances {
         by_mesh[pack.instances[i].mesh_id as usize].push(i);
@@ -118,7 +129,7 @@ pub(crate) fn render_tris(pack: &Pack, instances: &[usize]) -> Vec<Tri> {
 }
 
 /// Hands each world-space triangle of one instance of `mesh` to `emit`, in face order.
-pub(crate) fn instance_tris(mesh: &ImportedMesh, inst: &GpuInstance, mut emit: impl FnMut(Tri)) {
+pub fn instance_tris(mesh: &ImportedMesh, inst: &GpuInstance, mut emit: impl FnMut(Tri)) {
     let world = place(mesh, inst);
     for &(t, mat) in &mesh.faces {
         let (a, b, c) = (world[t[0] as usize], world[t[1] as usize], world[t[2] as usize]);
@@ -135,13 +146,13 @@ pub(crate) fn instance_tris(mesh: &ImportedMesh, inst: &GpuInstance, mut emit: i
 }
 
 /// LOD-0 render geometry, no textures.
-pub(crate) struct RenderBvh {
+pub struct RenderBvh {
     bvh: Bvh,
 }
 
 impl RenderBvh {
     /// The scene without the faces of `ignored` materials.
-    pub(crate) fn lod0(pack: &Pack, ignored: &[u32]) -> RenderBvh {
+    pub fn lod0(pack: &Pack, ignored: &[u32]) -> RenderBvh {
         let instances = lod0_instances(pack);
         let mut tris = render_tris(pack, &instances);
         let before = tris.len();
@@ -159,12 +170,12 @@ impl RenderBvh {
         RenderBvh { bvh: Bvh::build(tris) }
     }
 
-    pub(crate) fn triangles(&self) -> usize {
+    pub fn triangles(&self) -> usize {
         self.bvh.tris.len()
     }
 
     /// Lowest Y in `[y_from, y_to]` where the vertical line through (x, z) crosses a triangle.
-    pub(crate) fn first_hit_up(&self, x: f32, z: f32, y_from: f32, y_to: f32, stack: &mut Vec<u32>) -> Option<f32> {
+    pub fn first_hit_up(&self, x: f32, z: f32, y_from: f32, y_to: f32, stack: &mut Vec<u32>) -> Option<f32> {
         let mut best = f32::INFINITY;
         stack.clear();
         stack.push(0);
@@ -199,7 +210,7 @@ impl RenderBvh {
 
 /// Y where the vertical line through (x, z) crosses `t`, edges included, or None.
 #[inline]
-pub(crate) fn vertical_crossing(t: &Tri, x: f32, z: f32) -> Option<f32> {
+pub fn vertical_crossing(t: &Tri, x: f32, z: f32) -> Option<f32> {
     let v0x = t.b.x - t.a.x;
     let v0z = t.b.z - t.a.z;
     let v1x = t.c.x - t.a.x;
