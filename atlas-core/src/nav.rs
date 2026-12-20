@@ -25,7 +25,9 @@
 //! Scratch uses per-query "generation" stamps instead of clearing M-sized arrays each call, so a
 //! single A* costs O(nodes visited), not O(grid) — important for big maps + N^2 chain matrices.
 
+use anyhow::{bail, Context};
 use glam::Vec3;
+use std::io::Read;
 use std::path::Path;
 use tracing::{error, info, warn};
 
@@ -245,12 +247,25 @@ impl NavGrid {
     /// Load the nav grid from a directory holding nav.json + nav.bin (+ optional door/blk). Returns
     /// None (with a log) if no grid is present — the caller then reports "no route data for this map".
     pub fn load(dir: &Path) -> Option<NavGrid> {
-        let meta_txt = std::fs::read_to_string(dir.join("nav.json")).ok()?;
-        let meta: serde_json::Value = serde_json::from_str(&meta_txt).ok()?;
+        Self::try_load(dir).ok()
+    }
+
+    /// [`NavGrid::load`], saying why no grid could be loaded.
+    pub fn try_load(dir: &Path) -> anyhow::Result<NavGrid> {
+        let meta_path = dir.join("nav.json");
+        let meta_txt = std::fs::read_to_string(&meta_path).with_context(|| format!("reading {}", meta_path.display()))?;
+        let meta: serde_json::Value =
+            serde_json::from_str(&meta_txt).with_context(|| format!("parsing {}", meta_path.display()))?;
         let f = |k: &str| meta.get(k).and_then(|v| v.as_f64());
         let i = |k: &str| meta.get(k).and_then(|v| v.as_u64());
-        let (min_x, min_z, res) = (f("min_x")? as f32, f("min_z")? as f32, f("res")? as f32);
-        let (nx, nz, k) = (i("nx")? as usize, i("nz")? as usize, i("n_layers")? as usize);
+        let need = |v: Option<f64>, k: &str| v.with_context(|| format!("{} has no number `{k}`", meta_path.display()));
+        let need_u = |v: Option<u64>, k: &str| {
+            v.with_context(|| format!("{} has no non-negative integer `{k}`", meta_path.display()))
+        };
+        let (min_x, min_z, res) =
+            (need(f("min_x"), "min_x")? as f32, need(f("min_z"), "min_z")? as f32, need(f("res"), "res")? as f32);
+        let (nx, nz, k) =
+            (need_u(i("nx"), "nx")? as usize, need_u(i("nz"), "nz")? as usize, need_u(i("n_layers"), "n_layers")? as usize);
         let miss = f("miss").unwrap_or(-1.0e9) as f32;
         // Stale-data guard: a grid baked by older code loads perfectly and routes WRONGLY. Only the
         // version distinguishes the two, so report it at error level with the fix in the message.
@@ -340,7 +355,7 @@ impl NavGrid {
             step_up, slope_deg,
             dir.display()
         );
-        Some(NavGrid {
+        Ok(NavGrid {
             min_x, min_z, res, nx, nz, k, stale, miss, climb, drop_max, vault, step_up, slope_tan,
             h, door, blk, near_wall, wall_cell, expand_cap,
             comp: std::sync::OnceLock::new(),
@@ -2146,18 +2161,22 @@ fn permute(items: &[usize], f: &mut impl FnMut(&[usize])) {
     go(&mut a, 0, f);
 }
 
-fn read_f32(path: &Path, n: usize) -> Option<Vec<f32>> {
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.len() < n * 4 {
-        warn!("nav: {} too small ({} bytes, need {})", path.display(), bytes.len(), n * 4);
-        return None;
+/// The first `n` little-endian f32s of `path`.
+fn read_f32(path: &Path, n: usize) -> anyhow::Result<Vec<f32>> {
+    let mut file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let len = file.metadata().with_context(|| format!("reading {}", path.display()))?.len();
+    if len < (n * 4) as u64 {
+        warn!("nav: {} too small ({} bytes, need {})", path.display(), len, n * 4);
+        bail!("{} too small ({len} bytes, need {})", path.display(), n * 4);
     }
     let mut out = vec![0.0f32; n];
-    for (i, o) in out.iter_mut().enumerate() {
-        let b = [bytes[i * 4], bytes[i * 4 + 1], bytes[i * 4 + 2], bytes[i * 4 + 3]];
-        *o = f32::from_le_bytes(b);
+    file.read_exact(bytemuck::cast_slice_mut(&mut out)).with_context(|| format!("reading {}", path.display()))?;
+    if cfg!(target_endian = "big") {
+        for v in &mut out {
+            *v = f32::from_bits(u32::from_le(v.to_bits()));
+        }
     }
-    Some(out)
+    Ok(out)
 }
 
 /// Parse an f32 from an env var (trimmed); None if unset or unparseable.
@@ -2165,10 +2184,13 @@ fn env_f32(key: &str) -> Option<f32> {
     std::env::var(key).ok().and_then(|s| s.trim().parse().ok())
 }
 
+/// The first `n` bytes of `path`.
 fn read_u8(path: &Path, n: usize) -> Option<Vec<u8>> {
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.len() < n {
+    let mut file = std::fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() < n as u64 {
         return None;
     }
-    Some(bytes[..n].to_vec())
+    let mut out = vec![0u8; n];
+    file.read_exact(&mut out).ok()?;
+    Some(out)
 }
