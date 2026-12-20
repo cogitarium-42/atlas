@@ -20,12 +20,14 @@
 //!
 //! [`RenderBvh::lod0`]: crate::render_bvh::RenderBvh::lod0
 
-use crate::eftpack::Pack;
+use crate::bvh::Tri;
+use crate::eftpack::{GpuInstance, Pack};
 use crate::render_bvh::{import_mesh, instance_tris, lod0_instances, vertical_crossing, ImportedMesh};
 use anyhow::{bail, Context, Result};
 use glam::{Mat3, Vec3};
+use rayon::prelude::*;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::Instant;
 
@@ -149,10 +151,19 @@ struct Candidate {
     extent: Vec3,
 }
 
+impl Candidate {
+    /// Whether the vertical line through pack-space (x, z) may cross the instance.
+    #[inline]
+    fn covers(&self, x: f32, z: f32) -> bool {
+        (x - self.center.x).abs() <= self.extent.x + SAME_SURFACE && (z - self.center.z).abs() <= self.extent.z + SAME_SURFACE
+    }
+}
+
 /// The instances of one pack a probe may place, selected once.
 pub struct ProbeScene<'a> {
     pack: &'a Pack,
     candidates: Vec<Candidate>,
+    boxes: BoxGrid,
     /// Instances dropped by an exclusion prefix.
     pub excluded: usize,
     /// Repeated placements of one mesh dropped.
@@ -198,7 +209,8 @@ impl<'a> ProbeScene<'a> {
             let extent = Mat3::from_cols(m.x_axis.abs(), m.y_axis.abs(), m.z_axis.abs()) * (0.5 * (hi - lo));
             candidates.push(Candidate { instance: i, mesh: mid, center, extent });
         }
-        Ok(ProbeScene { pack, candidates, excluded: n_excluded, duplicates: n_duplicate })
+        let boxes = BoxGrid::new(&candidates);
+        Ok(ProbeScene { pack, candidates, boxes, excluded: n_excluded, duplicates: n_duplicate })
     }
 
     /// Hits along the vertical line through each game-space `[x, z]` point (pack x is game -x),
@@ -212,58 +224,67 @@ impl<'a> ProbeScene<'a> {
         // Pack space: x is game -x.
         let points: Vec<(f32, f32)> = raw.iter().map(|p| (-p[0] as f32, p[1] as f32)).collect();
 
-        // Candidates by mesh, each with the points its world AABB contains.
-        let mut by_mesh: HashMap<usize, Vec<(usize, Vec<usize>)>> = HashMap::new();
-        let mut n_candidates = 0usize;
-        for c in &self.candidates {
-            let (center, extent) = (c.center, c.extent);
-            let inside: Vec<usize> = (0..points.len())
-                .filter(|&p| {
-                    let (x, z) = points[p];
-                    (x - center.x).abs() <= extent.x + SAME_SURFACE && (z - center.z).abs() <= extent.z + SAME_SURFACE
-                })
-                .collect();
-            if !inside.is_empty() {
-                n_candidates += 1;
-                by_mesh.entry(c.mesh).or_default().push((c.instance, inside));
+        // Each candidate's points, ascending, as CSR rows over the candidates.
+        let per_point: Vec<Vec<u32>> = points
+            .par_iter()
+            .map(|&(x, z)| {
+                let mut found: Vec<u32> = self.boxes.near(x, z).filter(|&c| self.candidates[c as usize].covers(x, z)).collect();
+                found.sort_unstable();
+                found
+            })
+            .collect();
+        let mut row = vec![0u32; self.candidates.len() + 1];
+        for found in &per_point {
+            for &c in found {
+                row[c as usize + 1] += 1;
             }
         }
-
-        let mut hits: Vec<Vec<Hit>> = (0..points.len()).map(|_| Vec::new()).collect();
-        for (mid, members) in &by_mesh {
-            let Some(mesh): Option<ImportedMesh> = import_mesh(pack, *mid) else {
-                continue;
-            };
-            for (i, inside) in members {
-                let mut own: Vec<Vec<Hit>> = inside.iter().map(|_| Vec::new()).collect();
-                instance_tris(&mesh, &pack.instances[*i], |t| {
-                    for (k, &p) in inside.iter().enumerate() {
-                        let (x, z) = points[p];
-                        if let Some(y) = vertical_crossing(&t, x, z) {
-                            own[k].push(Hit { y, instance: *i, material: t.mat, normal_up: t.ny });
-                        }
-                    }
-                });
-                for (k, mut found) in own.into_iter().enumerate() {
-                    found.sort_by(|a, b| b.y.total_cmp(&a.y));
-                    let mut kept: Vec<Hit> = Vec::with_capacity(found.len());
-                    for h in found {
-                        let repeat = kept.iter().any(|k| {
-                            k.material == h.material && (k.normal_up > 0.0) == (h.normal_up > 0.0) && k.y - h.y < SAME_SURFACE
-                        });
-                        if !repeat {
-                            kept.push(h);
-                        }
-                    }
-                    hits[inside[k]].extend(kept);
-                }
+        for c in 0..self.candidates.len() {
+            row[c + 1] += row[c];
+        }
+        let mut fill = row.clone();
+        let mut inside = vec![0u32; row[self.candidates.len()] as usize];
+        for (p, found) in per_point.iter().enumerate() {
+            for &c in found {
+                inside[fill[c as usize] as usize] = p as u32;
+                fill[c as usize] += 1;
             }
+        }
+        drop(per_point);
+        let mut placed: Vec<u32> = (0..self.candidates.len() as u32).filter(|&c| row[c as usize + 1] > row[c as usize]).collect();
+        let n_candidates = placed.len();
+        placed.sort_by_key(|&c| (self.candidates[c as usize].mesh, c));
+        let groups: Vec<&[u32]> = placed.chunk_by(|&a, &b| self.candidates[a as usize].mesh == self.candidates[b as usize].mesh).collect();
+
+        let found: Vec<Vec<(u32, Vec<Hit>)>> = groups
+            .par_iter()
+            .map(|group| {
+                let Some(mesh): Option<ImportedMesh> = import_mesh(pack, self.candidates[group[0] as usize].mesh) else {
+                    return Vec::new();
+                };
+                let mut out = Vec::new();
+                for &c in *group {
+                    let at = &inside[row[c as usize] as usize..row[c as usize + 1] as usize];
+                    let i = self.candidates[c as usize].instance;
+                    for (k, kept) in instance_hits(&mesh, i, &pack.instances[i], at, &points).into_iter().enumerate() {
+                        if !kept.is_empty() {
+                            out.push((at[k], kept));
+                        }
+                    }
+                }
+                out
+            })
+            .collect();
+        let mut hits: Vec<Vec<Hit>> = (0..points.len()).map(|_| Vec::new()).collect();
+        for (p, kept) in found.into_iter().flatten() {
+            hits[p as usize].extend(kept);
         }
 
         let roots = &pack.manifest.roots;
         let hits = hits
-            .into_iter()
+            .into_par_iter()
             .map(|mut found| {
+                // Stable: one instance's hits keep their order, as `instance_hits` returns them.
                 found.sort_by(|a, b| b.y.total_cmp(&a.y).then(a.instance.cmp(&b.instance)));
                 found.truncate(max_hits);
                 found
@@ -296,6 +317,261 @@ impl<'a> ProbeScene<'a> {
             })
             .collect();
         Ok(Probe { hits, placed: n_candidates })
+    }
+}
+
+/// Instances with at least this many points find each face's points through a [`PointGrid`];
+/// fewer test every face against every point.
+const POINT_GRID_MIN: usize = 16;
+
+/// The surfaces one instance puts on the vertical lines through `at`'s points, each line's top
+/// first with repeats of one surface merged. Every point's faces are visited in face order,
+/// whichever way they are found, so ties at one height keep face order.
+fn instance_hits(mesh: &ImportedMesh, index: usize, inst: &GpuInstance, at: &[u32], points: &[(f32, f32)]) -> Vec<Vec<Hit>> {
+    let mut own: Vec<Vec<Hit>> = at.iter().map(|_| Vec::new()).collect();
+    let test = |own: &mut Vec<Vec<Hit>>, k: usize, t: &Tri| {
+        let (x, z) = points[at[k] as usize];
+        if let Some(y) = vertical_crossing(t, x, z) {
+            own[k].push(Hit { y, instance: index, material: t.mat, normal_up: t.ny });
+        }
+    };
+    if at.len() < POINT_GRID_MIN {
+        instance_tris(mesh, inst, |t| {
+            for k in 0..at.len() {
+                test(&mut own, k, &t);
+            }
+        });
+    } else {
+        let grid = PointGrid::new(at.iter().map(|&p| points[p as usize]));
+        instance_tris(mesh, inst, |t| match crossing_reach(&t) {
+            Reach::Nowhere => {}
+            Reach::Everywhere => {
+                for k in 0..at.len() {
+                    test(&mut own, k, &t);
+                }
+            }
+            Reach::Within(b) => grid.visit(b, |k| test(&mut own, k, &t)),
+        });
+    }
+    for found in &mut own {
+        found.sort_by(|a, b| b.y.total_cmp(&a.y));
+        let mut kept: Vec<Hit> = Vec::with_capacity(found.len());
+        for h in found.drain(..) {
+            let repeat = kept
+                .iter()
+                .any(|k| k.material == h.material && (k.normal_up > 0.0) == (h.normal_up > 0.0) && k.y - h.y < SAME_SURFACE);
+            if !repeat {
+                kept.push(h);
+            }
+        }
+        *found = kept;
+    }
+    own
+}
+
+/// Where in XZ [`vertical_crossing`] can accept a face.
+enum Reach {
+    Nowhere,
+    Everywhere,
+    /// `[x0, x1, z0, z1]`: outside it every point is rejected.
+    Within([f64; 4]),
+}
+
+/// The face's XZ bounds grown by a bound on `vertical_crossing`'s f32 rounding. A point at
+/// distance D outside the bounds has a true barycentric of at most -D / 3s (s = width + depth);
+/// the computed ones are within E (1 + D / s) of the true, E = 20 eps k (1 + 2k), k = s² / |den|,
+/// so every D > 3Es / (1 - 3E) is rejected. Ill-conditioned faces test every point.
+fn crossing_reach(t: &Tri) -> Reach {
+    let (v0x, v0z, v1x, v1z) = (t.b.x - t.a.x, t.b.z - t.a.z, t.c.x - t.a.x, t.c.z - t.a.z);
+    let den = v0x * v1z - v1x * v0z;
+    if den.abs() < 1.0e-12 {
+        return Reach::Nowhere;
+    }
+    let xs = [t.a.x as f64, t.b.x as f64, t.c.x as f64];
+    let zs = [t.a.z as f64, t.b.z as f64, t.c.z as f64];
+    let (x0, x1) = (xs[0].min(xs[1]).min(xs[2]), xs[0].max(xs[1]).max(xs[2]));
+    let (z0, z1) = (zs[0].min(zs[1]).min(zs[2]), zs[0].max(zs[1]).max(zs[2]));
+    let s = (x1 - x0) + (z1 - z0);
+    let k = s * s / (den.abs() as f64);
+    let e = 64.0 * f32::EPSILON as f64 * k * (1.0 + 2.0 * k);
+    if !(e < 0.01 && den.is_finite() && t.a.y.is_finite() && t.b.y.is_finite() && t.c.y.is_finite()) {
+        return Reach::Everywhere;
+    }
+    let pad = 4.0 * e * s / (1.0 - 3.0 * e) + 1.0e-6 * (1.0 + x0.abs().max(x1.abs()).max(z0.abs()).max(z1.abs()));
+    Reach::Within([x0 - pad, x1 + pad, z0 - pad, z1 + pad])
+}
+
+/// Uniform XZ cells over `[x0, x0 + nx * cell) x [z0, z0 + nz * cell)`, each listing its items
+/// (CSR, ascending). Cell lookup is monotone in x and z, so an item listed in every cell meeting
+/// a box is found from every point in that box.
+struct Cells {
+    x0: f64,
+    z0: f64,
+    cell: f64,
+    nx: usize,
+    nz: usize,
+    start: Vec<u32>,
+    items: Vec<u32>,
+}
+
+impl Cells {
+    /// Cells of side at least `min_cell` over `bounds` (`[x0, x1, z0, z1]`), about `want` of them
+    /// and never more than `cap`.
+    fn frame(bounds: [f64; 4], want: usize, min_cell: f64, cap: usize) -> Cells {
+        let (w, h) = (bounds[1] - bounds[0], bounds[3] - bounds[2]);
+        let mut cell = (w * h / want.max(1) as f64).sqrt().max(w.max(h) / want.max(1) as f64).max(min_cell);
+        let count = |cell: f64| ((w / cell).floor() + 1.0) * ((h / cell).floor() + 1.0);
+        while count(cell) > cap as f64 {
+            cell *= 2.0;
+        }
+        Cells {
+            x0: bounds[0],
+            z0: bounds[2],
+            cell,
+            nx: (w / cell).floor() as usize + 1,
+            nz: (h / cell).floor() as usize + 1,
+            start: Vec::new(),
+            items: Vec::new(),
+        }
+    }
+
+    /// The cell index range meeting `[x0, x1, z0, z1]`, if any.
+    fn range(&self, b: [f64; 4]) -> Option<(usize, usize, usize, usize)> {
+        let ix = |x: f64| ((x - self.x0) / self.cell).floor();
+        let iz = |z: f64| ((z - self.z0) / self.cell).floor();
+        let (a, b_, c, d) = (ix(b[0]), ix(b[1]), iz(b[2]), iz(b[3]));
+        if !(b_ >= 0.0 && a < self.nx as f64 && d >= 0.0 && c < self.nz as f64) {
+            return None;
+        }
+        Some((a.max(0.0) as usize, (b_ as usize).min(self.nx - 1), c.max(0.0) as usize, (d as usize).min(self.nz - 1)))
+    }
+
+    /// Lists each item in the cells `reach` gives it (`None`: no cell), in item order.
+    fn fill(&mut self, n: usize, reach: impl Fn(usize) -> Option<(usize, usize, usize, usize)>) {
+        let mut start = vec![0u32; self.nx * self.nz + 1];
+        for i in 0..n {
+            if let Some((a, b, c, d)) = reach(i) {
+                for z in c..=d {
+                    for x in a..=b {
+                        start[z * self.nx + x + 1] += 1;
+                    }
+                }
+            }
+        }
+        for k in 0..self.nx * self.nz {
+            start[k + 1] += start[k];
+        }
+        let mut next = start.clone();
+        let mut items = vec![0u32; start[self.nx * self.nz] as usize];
+        for i in 0..n {
+            if let Some((a, b, c, d)) = reach(i) {
+                for z in c..=d {
+                    for x in a..=b {
+                        let k = z * self.nx + x;
+                        items[next[k] as usize] = i as u32;
+                        next[k] += 1;
+                    }
+                }
+            }
+        }
+        self.start = start;
+        self.items = items;
+    }
+
+    fn at(&self, k: usize) -> &[u32] {
+        &self.items[self.start[k] as usize..self.start[k + 1] as usize]
+    }
+}
+
+/// Candidate boxes in XZ cells; boxes that are not finite or span too many cells are tried
+/// from every point.
+struct BoxGrid {
+    cells: Option<Cells>,
+    everywhere: Vec<u32>,
+}
+
+/// Boxes spanning more cells than this are tried from every point.
+const BOX_CELLS_MAX: usize = 4096;
+
+impl BoxGrid {
+    fn new(candidates: &[Candidate]) -> BoxGrid {
+        // Wider than `Candidate::covers` by more than its f32 rounding.
+        let reach: Vec<Option<[f64; 4]>> = candidates
+            .iter()
+            .map(|c| {
+                let (cx, cz, ex, ez) = (c.center.x as f64, c.center.z as f64, c.extent.x as f64, c.extent.z as f64);
+                if !(cx.is_finite() && cz.is_finite() && ex.is_finite() && ez.is_finite()) {
+                    return None;
+                }
+                let slack = |v: f64, e: f64| e.abs() + 2.0 * SAME_SURFACE as f64 + 1.0e-6 * (v.abs() + e.abs());
+                let (sx, sz) = (slack(cx, ex), slack(cz, ez));
+                Some([cx - sx, cx + sx, cz - sz, cz + sz])
+            })
+            .collect();
+        let mut bounds = [f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY];
+        for b in reach.iter().flatten() {
+            bounds = [bounds[0].min(b[0]), bounds[1].max(b[1]), bounds[2].min(b[2]), bounds[3].max(b[3])];
+        }
+        let mut everywhere: Vec<u32> = (0..candidates.len() as u32).filter(|&c| reach[c as usize].is_none()).collect();
+        if !(bounds[0] <= bounds[1]) {
+            return BoxGrid { cells: None, everywhere };
+        }
+        let mut cells = Cells::frame(bounds, candidates.len(), 0.25, 1 << 22);
+        let spans: Vec<Option<(usize, usize, usize, usize)>> = reach
+            .iter()
+            .map(|b| b.and_then(|b| cells.range(b)))
+            .collect();
+        for (c, span) in spans.iter().enumerate() {
+            if let Some((a, b, z0, z1)) = span {
+                if (b - a + 1) * (z1 - z0 + 1) > BOX_CELLS_MAX {
+                    everywhere.push(c as u32);
+                }
+            }
+        }
+        everywhere.sort_unstable();
+        cells.fill(candidates.len(), |c| spans[c].filter(|(a, b, z0, z1)| (b - a + 1) * (z1 - z0 + 1) <= BOX_CELLS_MAX));
+        BoxGrid { cells: Some(cells), everywhere }
+    }
+
+    /// Candidates whose box may contain pack-space (x, z): a superset of those that do.
+    fn near(&self, x: f32, z: f32) -> impl Iterator<Item = u32> + '_ {
+        let (x, z) = (x as f64, z as f64);
+        let listed = self.cells.as_ref().and_then(|g| g.range([x, x, z, z]).map(|(a, _, c, _)| g.at(c * g.nx + a)));
+        listed.unwrap_or(&[]).iter().chain(&self.everywhere).copied()
+    }
+}
+
+/// One instance's points in XZ cells.
+struct PointGrid {
+    cells: Cells,
+}
+
+impl PointGrid {
+    fn new(points: impl Iterator<Item = (f32, f32)>) -> PointGrid {
+        let points: Vec<(f64, f64)> = points.map(|(x, z)| (x as f64, z as f64)).collect();
+        let mut bounds = [f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY];
+        for &(x, z) in &points {
+            bounds = [bounds[0].min(x), bounds[1].max(x), bounds[2].min(z), bounds[3].max(z)];
+        }
+        let mut cells = Cells::frame(bounds, points.len(), 1.0e-3, 4 * points.len() + 16);
+        let spans: Vec<Option<(usize, usize, usize, usize)>> = points.iter().map(|&(x, z)| cells.range([x, x, z, z])).collect();
+        cells.fill(points.len(), |k| spans[k]);
+        PointGrid { cells }
+    }
+
+    /// Calls `f` with every point in `[x0, x1, z0, z1]` (and perhaps some near it), once each.
+    fn visit(&self, b: [f64; 4], mut f: impl FnMut(usize)) {
+        let g = &self.cells;
+        let Some((a, b, c, d)) = g.range(b) else {
+            return;
+        };
+        for z in c..=d {
+            for x in a..=b {
+                for &k in g.at(z * g.nx + x) {
+                    f(k as usize);
+                }
+            }
+        }
     }
 }
 
