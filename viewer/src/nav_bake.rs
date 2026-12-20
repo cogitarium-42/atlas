@@ -4139,7 +4139,7 @@ mod tests {
                 let mut up = -2.5f32;
                 while up <= 2.5 {
                     let baker = walkable_step_bake(up, run, res);
-                    let router = grid.walkable_step_pub(up, run, false);
+                    let router = grid.walkable_step(up, run, false);
                     assert_eq!(
                         baker, router,
                         "disagree at res={res} up={up:.3} run={run:.3}:                          baker={baker} router={router} (step={step:.3})"
@@ -4148,7 +4148,7 @@ mod tests {
                     // prune flood's unbounded `up >= 0.0` survived: the one test that exists to
                     // catch baker/router divergence never looked at the branch that diverged.
                     let bf = (up >= 0.0 && up <= VAULT) || (up < 0.0 && -up <= free_step(res));
-                    let rf = grid.walkable_step_pub(up, run, true);
+                    let rf = grid.walkable_step(up, run, true);
                     assert_eq!(
                         bf, rf,
                         "FORCED disagree at res={res} up={up:.3} run={run:.3}:                          baker={bf} router={rf}"
