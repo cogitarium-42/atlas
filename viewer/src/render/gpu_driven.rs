@@ -1441,6 +1441,8 @@ fn geom_hash_enabled() -> bool {
 // CPU-assembled blob, built once in the main world, shipped to the render world by
 // Arc (cheap per-frame extract), uploaded to the GPU exactly once.
 // ===========================================================================
+type EarlyTex = std::sync::Mutex<(Vec<Option<bevy::tasks::Task<TexCpu>>>, Vec<Option<bevy::tasks::Task<TexCpu>>>)>;
+
 pub struct CpuData {
     /// Interleaved draw vertices (M3): [px,py,pz, nx,ny,nz, u,v, material_bits] per vertex,
     /// where `material_bits = f32::from_bits(material_id)` (read as Uint32 on the GPU).
@@ -1480,6 +1482,9 @@ pub struct CpuData {
     /// Whole-map ortho batch: (albedo, normal) slots no tile can sample, which keep a placeholder
     /// instead of loading. Indices and materials stay those of the whole map.
     tex_skip: Option<(Vec<bool>, Vec<bool>)>,
+    /// Texture prep a batch started before the geometry, by (albedo, normal) slot; taken by
+    /// the kickoff.
+    early_tex: Option<EarlyTex>,
     /// Phase 1 SH-GI: the baked irradiance volume, repacked into per-channel f16 texel buffers.
     /// `None` if the pack shipped no volume sidecar (render world synthesizes a flat-ambient
     /// dummy so group(3) stays valid).
@@ -2138,7 +2143,14 @@ fn unseen_textures(
     (albedo, normal)
 }
 
-fn compute_cpu_blob(pack: &Pack, lod: i32, show_disabled: bool) -> Option<CpuData> {
+/// `early_bc`: start the texture prep as soon as the material table is done, with this BC
+/// setting, instead of after the geometry (`prepare_gpu_buffers` picks the tasks up).
+fn compute_cpu_blob(
+    pack: &Pack,
+    lod: i32,
+    show_disabled: bool,
+    early_bc: Option<bool>,
+) -> Option<CpuData> {
     let build_t0 = std::time::Instant::now(); // STALL INSTRUMENTATION (off-thread now)
     // DISTANCE-LOD: a pack that ships more than one shell per group ("multi-LOD") packs EVERY shell
     // and lets the GPU cull select per-frame (ids.w window + ids.z bits); a lean pack keeps the old
@@ -2996,6 +3008,53 @@ fn compute_cpu_blob(pack: &Pack, lod: i32, show_disabled: bool) -> Option<CpuDat
     );
 
     let t_mats = build_t0.elapsed(); // phase mark: spheres + material/albedo/normal table done
+    // Slots added after this point (grass, sea) and slots no tile samples yet are left to the
+    // kickoff, which decides their skip with the final tables.
+    let early_tex = early_bc.map(|bc| {
+        let skip = mesh_seen.as_ref().map(|seen| {
+            unseen_textures(pack, seen, &materials_gpu, &vp_table, &terrain, albedo_paths.len(),
+                            normal_paths.len())
+        });
+        let pool = bevy::tasks::AsyncComputeTaskPool::get();
+        let mip_skip = TEX_MIP_SKIP.load(std::sync::atomic::Ordering::Relaxed) as u32;
+        let resolve = |s: &String| {
+            if std::path::Path::new(s.as_str()).is_absolute() { s.clone() } else { pack.resolve_path(s) }
+        };
+        let albedo: Vec<Option<bevy::tasks::Task<TexCpu>>> = albedo_paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                if skip.as_ref().is_some_and(|(a, _)| a[i]) {
+                    return None;
+                }
+                let path = resolve(p);
+                let data_linear = ctrl_tex_linear.contains(&(i as u32));
+                let no_downscale = no_downscale.contains(&(i as u32));
+                Some(pool.spawn(async move {
+                    prepare_tex_cpu(path, bc, data_linear, no_downscale, false, [255, 0, 255, 255], mip_skip)
+                }))
+            })
+            .collect();
+        let normal: Vec<Option<bevy::tasks::Task<TexCpu>>> = normal_paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                if skip.as_ref().is_some_and(|(_, n)| n[i]) {
+                    return None;
+                }
+                let path = resolve(p);
+                Some(pool.spawn(async move {
+                    prepare_tex_cpu(path, bc, false, false, true, [128, 128, 255, 255], mip_skip)
+                }))
+            })
+            .collect();
+        eprintln!(
+            "[stall] ortho batch: {} albedo + {} normal textures started before the geometry",
+            albedo.iter().flatten().count(),
+            normal.iter().flatten().count()
+        );
+        std::sync::Mutex::new((albedo, normal))
+    });
     let mut vertex_data: Vec<f32> = Vec::new();
     let mut index_data: Vec<u32> = Vec::new();
     let mut instances: Vec<InstanceGpuRecord> = Vec::new();
@@ -4024,6 +4083,7 @@ fn compute_cpu_blob(pack: &Pack, lod: i32, show_disabled: bool) -> Option<CpuDat
     });
     Some(CpuData {
         tex_skip,
+        early_tex,
         vertex_data,
         index_bytes,
         index_u16,
@@ -4111,10 +4171,13 @@ fn kick_cpu_build(
     lod: Res<crate::ForcedLod>,
     show_disabled: Res<crate::ShowDisabledGeom>,
     load_signal: Option<Res<GpuLoadSignal>>,
+    render_device: Option<Res<RenderDevice>>,
 ) {
     let Some(pack) = pack else {
         return;
     };
+    // A batch starts reading textures while the geometry is still being built.
+    let early_bc = render_device.filter(|_| crate::ortho::batch_active()).map(|d| bc_enabled(&d));
     // A new map's GPU build starts NOW: latch the loading flag so the indicator stays up through
     // the whole (off-thread) build + the (multi-frame) texture upload, not just the file load.
     // Cleared by `prepare_gpu_buffers` once the map is on-screen, or by `poll_cpu_build` on a
@@ -4133,7 +4196,7 @@ fn kick_cpu_build(
         .unwrap_or(false);
     if sync_load {
         commands.remove_resource::<PendingCpuBuild>();
-        match compute_cpu_blob(&pack_arc, lod, show_disabled) {
+        match compute_cpu_blob(&pack_arc, lod, show_disabled, None) {
             Some(cpu) => {
                 // Slim persistent copy for loot.rs: the blob itself is dropped after upload.
                 commands.insert_resource(crate::loot::LootModelIndex {
@@ -4154,7 +4217,7 @@ fn kick_cpu_build(
     }
 
     let task = bevy::tasks::AsyncComputeTaskPool::get()
-        .spawn(async move { compute_cpu_blob(&pack_arc, lod, show_disabled) });
+        .spawn(async move { compute_cpu_blob(&pack_arc, lod, show_disabled, early_bc) });
     // Inserting replaces (and thus cancels) any previous in-flight build for a superseded epoch.
     commands.insert_resource(PendingCpuBuild { task, epoch: ep });
 }
@@ -4873,6 +4936,11 @@ pub(crate) fn prepare_gpu_buffers(
             // Texture-quality mip skip, captured ONCE per map build so every texture of one map
             // agrees (a mid-build settings change applies to the next load, not half of this one).
             let mip_skip = TEX_MIP_SKIP.load(std::sync::atomic::Ordering::Relaxed) as u32;
+            let (mut early_albedo, mut early_normal) = cpu
+                .early_tex
+                .as_ref()
+                .and_then(|m| m.lock().ok().map(|mut g| std::mem::take(&mut *g)))
+                .unwrap_or_default();
             let albedo_tasks: Vec<Option<bevy::tasks::Task<TexCpu>>> = cpu
                 .albedo_paths
                 .iter()
@@ -4880,6 +4948,9 @@ pub(crate) fn prepare_gpu_buffers(
                 .map(|(i, path)| {
                     if cpu.tex_skip.as_ref().is_some_and(|(a, _)| a[i]) {
                         return Some(pool.spawn(async { placeholder_tex([255, 0, 255, 255]) }));
+                    }
+                    if let Some(task) = early_albedo.get_mut(i).and_then(Option::take) {
+                        return Some(task);
                     }
                     let path = path.clone();
                     // Terrain CONTROL maps are blend weights: load LINEAR + never BC (data_linear).
@@ -4897,6 +4968,9 @@ pub(crate) fn prepare_gpu_buffers(
                 .map(|(i, path)| {
                     if cpu.tex_skip.as_ref().is_some_and(|(_, n)| n[i]) {
                         return Some(pool.spawn(async { placeholder_tex([128, 128, 255, 255]) }));
+                    }
+                    if let Some(task) = early_normal.get_mut(i).and_then(Option::take) {
+                        return Some(task);
                     }
                     let path = path.clone();
                     Some(pool.spawn(async move {
