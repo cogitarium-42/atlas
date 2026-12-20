@@ -606,15 +606,24 @@ struct BatchState {
     times_ms: Vec<f32>,
 }
 
-/// How many frames to hold a new camera before reading it back. One would do -- the camera is
-/// extracted and drawn in the frame it is set, and with `EFT_HIZ=0` nothing in the capture path is
-/// temporal -- but a tile is compared against an accepted baseline, so the default leaves slack.
-/// `EFT_ORTHO_BATCH_ARM=<n>` tunes it.
+/// How many frames to hold a new camera before reading it back. Two match four in pixels; one
+/// moves soft translucent edges (Factory's Basement decal at (19, 24)), so something there lags
+/// a frame. `EFT_ORTHO_BATCH_ARM=<n>` tunes it.
 fn arm_frames() -> u32 {
     std::env::var("EFT_ORTHO_BATCH_ARM")
         .ok()
         .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(4)
+        .unwrap_or(2)
+}
+
+/// Frames to wait once everything has loaded, before the first tile. The load gate already
+/// covers what a tile draws, so one matches forty in pixels. `EFT_ORTHO_BATCH_SETTLE=<n>` tunes
+/// it; `EFT_SHOT_SETTLE` is the interactive screenshot's and does not apply here.
+fn batch_settle_frames() -> i32 {
+    std::env::var("EFT_ORTHO_BATCH_SETTLE")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(1)
 }
 
 /// Render every job in the batch from the one pack load: point the camera at a square, let it
@@ -664,11 +673,7 @@ fn drive_batch(
                 return;
             }
             st.settle += 1;
-            let want: i32 = std::env::var("EFT_SHOT_SETTLE")
-                .ok()
-                .and_then(|s| s.trim().parse().ok())
-                .unwrap_or(30);
-            if st.settle < want {
+            if st.settle < batch_settle_frames() {
                 return;
             }
             st.start = Some(Instant::now());
