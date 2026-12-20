@@ -1,14 +1,18 @@
-//! Minimal NumPy `.npz` reader and writer for the headless bakes that exchange arrays with
-//! Python tools (Periscope's raster pipeline).
+//! NumPy `.npz` reader and writer for the headless bakes and tools that exchange arrays with
+//! Python (Periscope's raster pipeline).
 //!
 //! Reads stored or deflated members of archives written by `np.savez` / `np.savez_compressed`,
-//! including the zip64 extra fields NumPy forces on every member. Writes deflated members, as
-//! `np.savez_compressed` does. Only little-endian C-order arrays of the dtypes below are handled.
+//! zip64 included: NumPy forces the zip64 extra field on every member, and Python's `zipfile`
+//! moves sizes, offsets and the end record to zip64 once they pass 2 GiB - 1. Members are
+//! streamed from the file, so reading an array holds one copy of it. Writes deflated members, as
+//! `np.savez_compressed` does, with zip64 records where `zipfile` would write them. Only
+//! little-endian C-order arrays of the dtypes below are handled.
 
 use anyhow::{anyhow, bail, Context, Result};
 use flate2::{Compression, Crc};
-use std::io::{Read, Write};
-use std::path::Path;
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 
 /// One array: its NumPy dtype string (`<f4`, `<i8`, `|b1`, ...), shape and raw bytes.
 pub struct Array {
@@ -29,6 +33,22 @@ impl Array {
         Ok(self.data.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
     }
 
+    /// Values of an `<f8` array.
+    pub fn f64(&self) -> Result<Vec<f64>> {
+        if self.descr != "<f8" {
+            bail!("expected <f8, found {}", self.descr);
+        }
+        Ok(self.data.chunks_exact(8).map(|b| f64::from_le_bytes(b.try_into().unwrap())).collect())
+    }
+
+    /// Values of an `<i4` array.
+    pub fn i32(&self) -> Result<Vec<i32>> {
+        if self.descr != "<i4" {
+            bail!("expected <i4, found {}", self.descr);
+        }
+        Ok(self.data.chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect())
+    }
+
     /// Signed integers of any width, widened to i64.
     pub fn i64(&self) -> Result<Vec<i64>> {
         let out = match self.descr.as_str() {
@@ -39,27 +59,150 @@ impl Array {
         Ok(out)
     }
 
-    pub fn from_f32(shape: &[usize], values: &[f32]) -> Array {
-        Array {
-            descr: "<f4".into(),
-            shape: shape.to_vec(),
-            data: values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+    /// Bytes of a `|u1` or `|b1` array.
+    pub fn u8(&self) -> Result<&[u8]> {
+        match self.descr.as_str() {
+            "|u1" | "|b1" => Ok(&self.data),
+            other => bail!("expected |u1 or |b1, found {other}"),
         }
+    }
+
+    /// Values of a `|b1` array.
+    pub fn bool(&self) -> Result<Vec<bool>> {
+        if self.descr != "|b1" {
+            bail!("expected |b1, found {}", self.descr);
+        }
+        Ok(self.data.iter().map(|&v| v != 0).collect())
+    }
+
+    pub fn from_f32(shape: &[usize], values: &[f32]) -> Array {
+        Array::from_values(shape, values)
+    }
+
+    /// An `<f8` array.
+    pub fn from_f64(shape: &[usize], values: &[f64]) -> Array {
+        Array::from_values(shape, values)
+    }
+
+    /// An `<i4` array.
+    pub fn from_i32(shape: &[usize], values: &[i32]) -> Array {
+        Array::from_values(shape, values)
+    }
+
+    /// An `<i8` array.
+    pub fn from_i64(shape: &[usize], values: &[i64]) -> Array {
+        Array::from_values(shape, values)
+    }
+
+    /// An `|i1` array.
+    pub fn from_i8(shape: &[usize], values: &[i8]) -> Array {
+        Array::from_values(shape, values)
+    }
+
+    /// A `|u1` array.
+    pub fn from_u8(shape: &[usize], values: &[u8]) -> Array {
+        Array::from_values(shape, values)
     }
 
     pub fn from_bool(shape: &[usize], values: &[bool]) -> Array {
         Array { descr: "|b1".into(), shape: shape.to_vec(), data: values.iter().map(|&v| v as u8).collect() }
     }
 
-    fn item_size(&self) -> Result<usize> {
-        match self.descr.as_str() {
-            "|b1" | "|u1" | "|i1" => Ok(1),
-            "<f4" | "<i4" | "<u4" => Ok(4),
-            "<f8" | "<i8" | "<u8" => Ok(8),
-            other => bail!("unsupported dtype {other}"),
+    /// An array of `T`'s dtype holding `values`.
+    pub fn from_values<T: Element>(shape: &[usize], values: &[T]) -> Array {
+        let mut data = Vec::with_capacity(std::mem::size_of_val(values));
+        for v in values {
+            data.extend_from_slice(bytemuck::bytes_of(&v.to_le()));
         }
+        Array { descr: T::DESCR.into(), shape: shape.to_vec(), data }
+    }
+
+    fn item_size(&self) -> Result<usize> {
+        item_size(&self.descr)
     }
 }
+
+fn item_size(descr: &str) -> Result<usize> {
+    match descr {
+        "|b1" | "|u1" | "|i1" => Ok(1),
+        "<f4" | "<i4" | "<u4" => Ok(4),
+        "<f8" | "<i8" | "<u8" => Ok(8),
+        other => bail!("unsupported dtype {other}"),
+    }
+}
+
+/// A numeric type an array can be read into directly, and written from.
+pub trait Element: bytemuck::Pod {
+    /// The dtype whose items are this type's little-endian bytes.
+    const DESCR: &'static str;
+    /// Other dtypes read into this type, each item converted from its little-endian bytes.
+    const WIDENS: &'static [(&'static str, fn(&[u8]) -> Self)] = &[];
+    /// The value with its bytes in little-endian order (or back).
+    fn to_le(self) -> Self;
+}
+
+macro_rules! element {
+    ($t:ty, $descr:literal, |$v:ident| $to_le:expr $(, $from:literal => $widen:expr)*) => {
+        impl Element for $t {
+            const DESCR: &'static str = $descr;
+            const WIDENS: &'static [(&'static str, fn(&[u8]) -> Self)] = &[$(($from, $widen)),*];
+            fn to_le(self) -> Self {
+                let $v = self;
+                $to_le
+            }
+        }
+    };
+}
+
+element!(f32, "<f4", |v| f32::from_bits(v.to_bits().to_le()));
+element!(f64, "<f8", |v| f64::from_bits(v.to_bits().to_le()));
+element!(i32, "<i4", |v| v.to_le());
+element!(i64, "<i8", |v| v.to_le(), "<i4" => |b| i32::from_le_bytes(b.try_into().unwrap()) as i64);
+element!(i8, "|i1", |v| v);
+element!(u8, "|u1", |v| v, "|b1" => |b| b[0]);
+
+/// A member's dtype and shape, from its npy header.
+pub struct Header {
+    pub descr: String,
+    pub shape: Vec<usize>,
+}
+
+impl Header {
+    /// Item count.
+    pub fn len(&self) -> usize {
+        self.shape.iter().product()
+    }
+}
+
+/// Typed values of one array and its shape.
+pub struct Values<T> {
+    pub shape: Vec<usize>,
+    pub data: Vec<T>,
+}
+
+struct Member {
+    key: String,
+    method: u16,
+    crc: u32,
+    compressed: u64,
+    size: u64,
+    local: u64,
+}
+
+/// An archive opened for reading: its member index is read once, members on demand.
+pub struct Archive {
+    path: PathBuf,
+    file: File,
+    members: Vec<Member>,
+}
+
+const EOCD: u32 = 0x0605_4b50;
+const EOCD64: u32 = 0x0606_4b50;
+const EOCD64_LOCATOR: u32 = 0x0706_4b50;
+const CENTRAL: u32 = 0x0201_4b50;
+const LOCAL: u32 = 0x0403_4b50;
+/// Python's `zipfile.ZIP64_LIMIT`: sizes and offsets above it go to zip64 fields.
+const ZIP64_LIMIT: u64 = (1 << 31) - 1;
 
 fn u16_at(b: &[u8], o: usize) -> Result<u16> {
     b.get(o..o + 2).map(|s| u16::from_le_bytes([s[0], s[1]])).ok_or_else(|| anyhow!("truncated zip"))
@@ -73,42 +216,204 @@ fn u64_at(b: &[u8], o: usize) -> Result<u64> {
     b.get(o..o + 8).map(|s| u64::from_le_bytes(s.try_into().unwrap())).ok_or_else(|| anyhow!("truncated zip"))
 }
 
-/// Every array in the archive, keyed by member name without `.npy`.
-pub fn read(path: &Path) -> Result<Vec<(String, Array)>> {
-    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    let eocd = (0..bytes.len().saturating_sub(21))
+fn read_at(file: &mut File, offset: u64, len: usize) -> Result<Vec<u8>> {
+    let mut buf = vec![0u8; len];
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+impl Archive {
+    /// Opens `path` and reads its member index.
+    pub fn open(path: &Path) -> Result<Archive> {
+        let mut file = File::open(path).with_context(|| format!("reading {}", path.display()))?;
+        let members = read_index(&mut file).with_context(|| format!("reading {}", path.display()))?;
+        Ok(Archive { path: path.to_path_buf(), file, members })
+    }
+
+    /// Member names without `.npy`, in archive order.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.members.iter().map(|m| m.key.as_str())
+    }
+
+    /// Whether the archive has a member `key`.
+    pub fn contains(&self, key: &str) -> bool {
+        self.members.iter().any(|m| m.key == key)
+    }
+
+    /// Dtype and shape of `key`, reading only its npy header.
+    pub fn header(&mut self, key: &str) -> Result<Header> {
+        let path = self.path.clone();
+        let (_, _, mut stream) = self.open_member(key)?;
+        read_npy_header(&mut stream).with_context(|| format!("{}: parsing {key}", path.display()))
+    }
+
+    /// `key` with its raw bytes.
+    pub fn read(&mut self, key: &str) -> Result<Array> {
+        let path = self.path.clone();
+        self.read_member(key, |header, stream| {
+            let mut data = vec![0u8; header.len() * item_size(&header.descr)?];
+            stream.read_exact(&mut data)?;
+            Ok(Array { descr: header.descr.clone(), shape: header.shape.clone(), data })
+        })
+        .with_context(|| format!("{}: reading {key}", path.display()))
+    }
+
+    /// `key`'s values as `T`, read straight from the archive into the returned vector. Accepts
+    /// `T::DESCR` and the dtypes `T` widens.
+    pub fn read_as<T: Element>(&mut self, key: &str) -> Result<Values<T>> {
+        let path = self.path.clone();
+        self.read_member(key, |header, stream| {
+            let n = header.len();
+            let mut data: Vec<T> = vec![T::zeroed(); n];
+            if header.descr == T::DESCR {
+                stream.read_exact(bytemuck::cast_slice_mut(&mut data))?;
+                if cfg!(target_endian = "big") {
+                    data.iter_mut().for_each(|v| *v = v.to_le());
+                }
+            } else if let Some(&(_, widen)) = T::WIDENS.iter().find(|(d, _)| *d == header.descr) {
+                let size = item_size(&header.descr)?;
+                let mut chunk = vec![0u8; size * 65536];
+                for out in data.chunks_mut(65536) {
+                    let bytes = &mut chunk[..out.len() * size];
+                    stream.read_exact(bytes)?;
+                    for (o, b) in out.iter_mut().zip(bytes.chunks_exact(size)) {
+                        *o = widen(b);
+                    }
+                }
+            } else {
+                let mut accepted = vec![T::DESCR];
+                accepted.extend(T::WIDENS.iter().map(|(d, _)| *d));
+                bail!("expected {}, found {}", accepted.join(" or "), header.descr);
+            }
+            Ok(Values { shape: header.shape.clone(), data })
+        })
+        .with_context(|| format!("{}: reading {key}", path.display()))
+    }
+
+    /// `key`'s values as bool, from a `|b1` array.
+    pub fn read_bool(&mut self, key: &str) -> Result<Values<bool>> {
+        let path = self.path.clone();
+        self.read_member(key, |header, stream| {
+            if header.descr != "|b1" {
+                bail!("expected |b1, found {}", header.descr);
+            }
+            let mut data = vec![0u8; header.len()];
+            stream.read_exact(&mut data)?;
+            if let Some(bad) = data.iter().find(|&&v| v > 1) {
+                bail!("bool byte {bad}");
+            }
+            let mut data = std::mem::ManuallyDrop::new(data);
+            // SAFETY: bool has u8's size and alignment, and every byte is 0 or 1.
+            let data = unsafe { Vec::from_raw_parts(data.as_mut_ptr() as *mut bool, data.len(), data.capacity()) };
+            Ok(Values { shape: header.shape.clone(), data })
+        })
+        .with_context(|| format!("{}: reading {key}", path.display()))
+    }
+
+    /// The member's CRC, uncompressed size and its decompressed bytes from the start.
+    fn open_member(&mut self, key: &str) -> Result<(u32, u64, Box<dyn Read + '_>)> {
+        let m = self
+            .members
+            .iter()
+            .find(|m| m.key == key)
+            .ok_or_else(|| anyhow!("{} has no '{key}'", self.path.display()))?;
+        let (method, crc, compressed, size, local) = (m.method, m.crc, m.compressed, m.size, m.local);
+        let head = read_at(&mut self.file, local, 30)?;
+        if u32_at(&head, 0)? != LOCAL {
+            bail!("bad local header for {key}");
+        }
+        let start = local + 30 + u16_at(&head, 26)? as u64 + u16_at(&head, 28)? as u64;
+        self.file.seek(SeekFrom::Start(start))?;
+        let raw = (&mut self.file).take(compressed);
+        let stream: Box<dyn Read> = match method {
+            0 => Box::new(raw),
+            8 => Box::new(flate2::bufread::DeflateDecoder::new(BufReader::with_capacity(1 << 20, raw))),
+            other => bail!("{key}: unsupported zip method {other}"),
+        };
+        Ok((crc, size, stream))
+    }
+
+    /// Runs `body` on the member's stream after its npy header, then reads the rest of the
+    /// member and checks its size and CRC.
+    fn read_member<R>(&mut self, key: &str, body: impl FnOnce(&Header, &mut dyn Read) -> Result<R>) -> Result<R> {
+        let (crc, size, stream) = self.open_member(key)?;
+        let mut stream = flate2::CrcReader::new(stream);
+        let header = read_npy_header(&mut stream)?;
+        let left = size.saturating_sub(stream.crc().amount() as u64);
+        let need = item_size(&header.descr)
+            .ok()
+            .and_then(|item| header.shape.iter().try_fold(item as u64, |a, &d| a.checked_mul(d as u64)));
+        if need.is_some_and(|n| n > left) {
+            bail!("{key}: shape {:?} needs more bytes than the member holds", header.shape);
+        }
+        let out = body(&header, &mut stream)?;
+        std::io::copy(&mut stream, &mut std::io::sink())?;
+        let got = stream.crc();
+        if got.sum() != crc || (got.amount() as u64) != (size & 0xFFFF_FFFF) {
+            bail!("{key}: CRC or size mismatch, the archive is damaged");
+        }
+        Ok(out)
+    }
+}
+
+/// The central directory, located from the end record (zip64 when present).
+fn read_index(file: &mut File) -> Result<Vec<Member>> {
+    let len = file.seek(SeekFrom::End(0))?;
+    let tail_len = len.min(22 + 65535 + 20) as usize;
+    let tail_at = len - tail_len as u64;
+    let tail = read_at(file, tail_at, tail_len)?;
+    let eocd = (0..tail_len.saturating_sub(21))
         .rev()
-        .find(|&o| bytes[o..o + 4] == [0x50, 0x4b, 0x05, 0x06])
-        .ok_or_else(|| anyhow!("{} is not a zip archive", path.display()))?;
-    let entries = u16_at(&bytes, eocd + 10)? as usize;
-    let mut at = u32_at(&bytes, eocd + 16)? as usize;
-    let mut out = Vec::with_capacity(entries);
+        .find(|&o| {
+            u32_at(&tail, o).ok() == Some(EOCD)
+                && u16_at(&tail, o + 20).is_ok_and(|c| o + 22 + c as usize <= tail_len)
+        })
+        .ok_or_else(|| anyhow!("not a zip archive"))?;
+    let mut entries = u16_at(&tail, eocd + 10)? as u64;
+    let mut cd_size = u32_at(&tail, eocd + 12)? as u64;
+    let mut cd_offset = u32_at(&tail, eocd + 16)? as u64;
+    if eocd >= 20 && u32_at(&tail, eocd - 20)? == EOCD64_LOCATOR {
+        let at = u64_at(&tail, eocd - 20 + 8)?;
+        let rec = read_at(file, at, 56)?;
+        if u32_at(&rec, 0)? != EOCD64 {
+            bail!("bad zip64 end record");
+        }
+        entries = u64_at(&rec, 32)?;
+        cd_size = u64_at(&rec, 40)?;
+        cd_offset = u64_at(&rec, 48)?;
+    }
+    let cd = read_at(file, cd_offset, cd_size as usize)?;
+    let mut members = Vec::with_capacity(entries as usize);
+    let mut at = 0usize;
     for _ in 0..entries {
-        if u32_at(&bytes, at)? != 0x0201_4b50 {
+        if u32_at(&cd, at)? != CENTRAL {
             bail!("bad central directory entry");
         }
-        let method = u16_at(&bytes, at + 10)?;
-        let mut compressed = u32_at(&bytes, at + 20)? as u64;
-        let mut size = u32_at(&bytes, at + 24)? as u64;
-        let name_len = u16_at(&bytes, at + 28)? as usize;
-        let extra_len = u16_at(&bytes, at + 30)? as usize;
-        let comment_len = u16_at(&bytes, at + 32)? as usize;
-        let mut local = u32_at(&bytes, at + 42)? as u64;
-        let name = String::from_utf8_lossy(
-            bytes.get(at + 46..at + 46 + name_len).ok_or_else(|| anyhow!("truncated zip"))?,
-        )
-        .into_owned();
+        if u16_at(&cd, at + 8)? & 1 != 0 {
+            bail!("encrypted members are not supported");
+        }
+        let method = u16_at(&cd, at + 10)?;
+        let crc = u32_at(&cd, at + 16)?;
+        let mut compressed = u32_at(&cd, at + 20)? as u64;
+        let mut size = u32_at(&cd, at + 24)? as u64;
+        let name_len = u16_at(&cd, at + 28)? as usize;
+        let extra_len = u16_at(&cd, at + 30)? as usize;
+        let comment_len = u16_at(&cd, at + 32)? as usize;
+        let mut local = u32_at(&cd, at + 42)? as u64;
+        let name = String::from_utf8_lossy(cd.get(at + 46..at + 46 + name_len).ok_or_else(|| anyhow!("truncated zip"))?)
+            .into_owned();
         // Zip64: the saturated 32-bit fields are given, in this order, in extra field 0x0001.
         let mut e = at + 46 + name_len;
         let extra_end = e + extra_len;
         while e + 4 <= extra_end {
-            let id = u16_at(&bytes, e)?;
-            let len = u16_at(&bytes, e + 2)? as usize;
+            let id = u16_at(&cd, e)?;
+            let len = u16_at(&cd, e + 2)? as usize;
             if id == 1 {
                 let mut f = e + 4;
                 for field in [&mut size, &mut compressed, &mut local] {
                     if *field == 0xFFFF_FFFF {
-                        *field = u64_at(&bytes, f)?;
+                        *field = u64_at(&cd, f)?;
                         f += 8;
                     }
                 }
@@ -116,28 +421,22 @@ pub fn read(path: &Path) -> Result<Vec<(String, Array)>> {
             e += 4 + len;
         }
         at = extra_end + comment_len;
-
-        let local = local as usize;
-        if u32_at(&bytes, local)? != 0x0403_4b50 {
-            bail!("bad local header for {name}");
-        }
-        let start = local + 30 + u16_at(&bytes, local + 26)? as usize + u16_at(&bytes, local + 28)? as usize;
-        let raw = bytes
-            .get(start..start + compressed as usize)
-            .ok_or_else(|| anyhow!("truncated member {name}"))?;
-        let data = match method {
-            0 => raw.to_vec(),
-            8 => {
-                let mut data = Vec::with_capacity(size as usize);
-                flate2::read::DeflateDecoder::new(raw).read_to_end(&mut data)?;
-                data
-            }
-            other => bail!("{name}: unsupported zip method {other}"),
-        };
         let key = name.strip_suffix(".npy").unwrap_or(&name).to_string();
-        out.push((key.clone(), parse_npy(&data).with_context(|| format!("parsing {name}"))?));
+        members.push(Member { key, method, crc, compressed, size, local });
     }
-    Ok(out)
+    Ok(members)
+}
+
+/// Every array in the archive, keyed by member name without `.npy`.
+pub fn read(path: &Path) -> Result<Vec<(String, Array)>> {
+    let mut archive = Archive::open(path)?;
+    let keys: Vec<String> = archive.keys().map(str::to_string).collect();
+    keys.into_iter()
+        .map(|key| {
+            let array = archive.read(&key)?;
+            Ok((key, array))
+        })
+        .collect()
 }
 
 /// The value text after `'key':` in a NumPy header dict.
@@ -147,16 +446,24 @@ fn header_value<'a>(header: &'a str, key: &str) -> Result<&'a str> {
     Ok(header[at + tag.len()..].trim_start())
 }
 
-fn parse_npy(data: &[u8]) -> Result<Array> {
-    if data.len() < 10 || &data[..6] != b"\x93NUMPY" {
+fn read_npy_header(stream: &mut dyn Read) -> Result<Header> {
+    let mut lead = [0u8; 10];
+    stream.read_exact(&mut lead).context("not an npy array")?;
+    if &lead[..6] != b"\x93NUMPY" {
         bail!("not an npy array");
     }
-    let (header_len, offset) = match data[6] {
-        1 => (u16_at(data, 8)? as usize, 10),
-        2 | 3 => (u32_at(data, 8)? as usize, 12),
+    let header_len = match lead[6] {
+        1 => u16_at(&lead, 8)? as usize,
+        2 | 3 => {
+            let mut rest = [0u8; 2];
+            stream.read_exact(&mut rest)?;
+            u32::from_le_bytes([lead[8], lead[9], rest[0], rest[1]]) as usize
+        }
         v => bail!("npy version {v}"),
     };
-    let header = std::str::from_utf8(data.get(offset..offset + header_len).ok_or_else(|| anyhow!("truncated npy"))?)?;
+    let mut text = vec![0u8; header_len];
+    stream.read_exact(&mut text).context("truncated npy")?;
+    let header = std::str::from_utf8(&text)?;
     let descr = header_value(header, "descr")?;
     let descr = descr
         .strip_prefix('\'')
@@ -177,17 +484,11 @@ fn parse_npy(data: &[u8]) -> Result<Array> {
         .filter(|s| !s.is_empty())
         .map(|s| s.parse::<usize>().map_err(|e| anyhow!("shape {s}: {e}")))
         .collect::<Result<Vec<_>>>()?;
-    let mut array = Array { descr, shape, data: Vec::new() };
-    let body = &data[offset + header_len..];
-    let want = array.len() * array.item_size()?;
-    if body.len() < want {
-        bail!("npy body has {} bytes, shape needs {want}", body.len());
-    }
-    array.data = body[..want].to_vec();
-    Ok(array)
+    Ok(Header { descr, shape })
 }
 
-pub fn npy_bytes(array: &Array) -> Result<Vec<u8>> {
+/// The npy header of `array`, padded as NumPy pads it.
+fn npy_header(array: &Array) -> Result<Vec<u8>> {
     if array.data.len() != array.len() * array.item_size()? {
         bail!("array data does not match its shape");
     }
@@ -201,73 +502,171 @@ pub fn npy_bytes(array: &Array) -> Result<Vec<u8>> {
         header.push(' ');
     }
     header.push('\n');
-    let mut out = Vec::with_capacity(10 + header.len() + array.data.len());
+    let mut out = Vec::with_capacity(10 + header.len());
     out.extend_from_slice(b"\x93NUMPY\x01\x00");
     out.extend_from_slice(&(header.len() as u16).to_le_bytes());
     out.extend_from_slice(header.as_bytes());
+    Ok(out)
+}
+
+pub fn npy_bytes(array: &Array) -> Result<Vec<u8>> {
+    let mut out = npy_header(array)?;
     out.extend_from_slice(&array.data);
     Ok(out)
 }
 
+/// Counts the bytes written through it.
+struct Counted<W> {
+    inner: W,
+    n: u64,
+}
+
+impl<W: Write> Write for Counted<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.n += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 /// Write `arrays` as a deflated archive, atomically: to `<path>.building`, then renamed.
 pub fn write(path: &Path, arrays: &[(&str, &Array)]) -> Result<()> {
-    let mut zip: Vec<u8> = Vec::new();
+    let mut building = path.as_os_str().to_owned();
+    building.push(".building");
+    let building = PathBuf::from(building);
+    write_archive(&building, arrays).with_context(|| format!("writing {}", building.display()))?;
+    std::fs::rename(&building, path).with_context(|| format!("renaming to {}", path.display()))?;
+    Ok(())
+}
+
+fn write_archive(path: &Path, arrays: &[(&str, &Array)]) -> Result<()> {
+    let mut out = BufWriter::with_capacity(1 << 20, File::create(path)?);
+    // Fixed 1980-01-01 timestamps: the bytes depend only on the arrays.
     let mut central: Vec<u8> = Vec::new();
+    let mut offset = 0u64;
     for (key, array) in arrays {
         let name = format!("{key}.npy");
-        let raw = npy_bytes(array)?;
+        let header = npy_header(array)?;
+        let size = (header.len() + array.data.len()) as u64;
+        // Deflate can grow incompressible data a little; reserve zip64 sizes for any member
+        // that may end up over the limit, as the sizes are only known once it is written.
+        let zip64_local = size + size / 1000 + 1024 > ZIP64_LIMIT;
         let mut crc = Crc::new();
-        crc.update(&raw);
-        let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), Compression::new(6));
-        encoder.write_all(&raw)?;
-        let packed = encoder.finish()?;
-        let offset = zip.len();
-        if raw.len() > u32::MAX as usize || packed.len() > u32::MAX as usize || offset > u32::MAX as usize {
-            bail!("{name} needs zip64, which this writer does not produce");
-        }
-        // Fixed 1980-01-01 timestamp: the bytes depend only on the arrays.
-        let common = |b: &mut Vec<u8>| {
-            b.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        crc.update(&header);
+        crc.update(&array.data);
+        let crc = crc.sum();
+
+        let fixed = |b: &mut Vec<u8>, version: u16, compressed: u32, size: u32, extra_len: u16| {
+            b.extend_from_slice(&version.to_le_bytes()); // version needed
             b.extend_from_slice(&0u16.to_le_bytes()); // flags
             b.extend_from_slice(&8u16.to_le_bytes()); // deflate
             b.extend_from_slice(&0u16.to_le_bytes()); // time
             b.extend_from_slice(&0x21u16.to_le_bytes()); // date
-            b.extend_from_slice(&crc.sum().to_le_bytes());
-            b.extend_from_slice(&(packed.len() as u32).to_le_bytes());
-            b.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+            b.extend_from_slice(&crc.to_le_bytes());
+            b.extend_from_slice(&compressed.to_le_bytes());
+            b.extend_from_slice(&size.to_le_bytes());
             b.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            b.extend_from_slice(&0u16.to_le_bytes()); // extra length
+            b.extend_from_slice(&extra_len.to_le_bytes());
         };
-        zip.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
-        common(&mut zip);
-        zip.extend_from_slice(name.as_bytes());
-        zip.extend_from_slice(&packed);
 
-        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-        central.extend_from_slice(&20u16.to_le_bytes()); // version made by
-        common(&mut central);
+        let mut local = Vec::with_capacity(30 + name.len() + 20);
+        local.extend_from_slice(&LOCAL.to_le_bytes());
+        if zip64_local {
+            fixed(&mut local, 45, 0xFFFF_FFFF, 0xFFFF_FFFF, 20);
+        } else {
+            fixed(&mut local, 20, 0, size as u32, 0);
+        }
+        local.extend_from_slice(name.as_bytes());
+        if zip64_local {
+            local.extend_from_slice(&1u16.to_le_bytes());
+            local.extend_from_slice(&16u16.to_le_bytes());
+            local.extend_from_slice(&size.to_le_bytes());
+            local.extend_from_slice(&0u64.to_le_bytes());
+        }
+        out.write_all(&local)?;
+
+        let mut encoder = flate2::write::DeflateEncoder::new(Counted { inner: &mut out, n: 0 }, Compression::new(6));
+        encoder.write_all(&header)?;
+        encoder.write_all(&array.data)?;
+        let compressed = encoder.finish()?.n;
+        let end = offset + local.len() as u64 + compressed;
+        if compressed > ZIP64_LIMIT && !zip64_local {
+            bail!("{name}: deflated size {compressed} needs zip64, not reserved");
+        }
+        // The compressed size is known now: patch it into the local header.
+        if zip64_local {
+            out.seek(SeekFrom::Start(offset + 30 + name.len() as u64 + 12))?;
+            out.write_all(&compressed.to_le_bytes())?;
+        } else {
+            out.seek(SeekFrom::Start(offset + 18))?;
+            out.write_all(&(compressed as u32).to_le_bytes())?;
+        }
+        out.seek(SeekFrom::Start(end))?;
+
+        // Central directory entry, with zip64 fields where `zipfile._write_end_record` puts them.
+        let mut extra: Vec<u64> = Vec::new();
+        let (mut c32, mut s32, mut o32) = (compressed as u32, size as u32, offset as u32);
+        if size > ZIP64_LIMIT || compressed > ZIP64_LIMIT {
+            extra.extend([size, compressed]);
+            (c32, s32) = (0xFFFF_FFFF, 0xFFFF_FFFF);
+        }
+        if offset > ZIP64_LIMIT {
+            extra.push(offset);
+            o32 = 0xFFFF_FFFF;
+        }
+        let version: u16 = if extra.is_empty() { 20 } else { 45 };
+        let extra_len = if extra.is_empty() { 0 } else { 4 + 8 * extra.len() as u16 };
+        central.extend_from_slice(&CENTRAL.to_le_bytes());
+        central.extend_from_slice(&version.to_le_bytes()); // version made by
+        fixed(&mut central, version, c32, s32, extra_len);
         central.extend_from_slice(&0u16.to_le_bytes()); // comment length
         central.extend_from_slice(&0u16.to_le_bytes()); // disk
         central.extend_from_slice(&0u16.to_le_bytes()); // internal attributes
         central.extend_from_slice(&0u32.to_le_bytes()); // external attributes
-        central.extend_from_slice(&(offset as u32).to_le_bytes());
+        central.extend_from_slice(&o32.to_le_bytes());
         central.extend_from_slice(name.as_bytes());
+        if !extra.is_empty() {
+            central.extend_from_slice(&1u16.to_le_bytes());
+            central.extend_from_slice(&(8 * extra.len() as u16).to_le_bytes());
+            for v in extra {
+                central.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        offset = end;
     }
-    let central_offset = zip.len();
-    zip.extend_from_slice(&central);
-    zip.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
-    zip.extend_from_slice(&0u16.to_le_bytes());
-    zip.extend_from_slice(&0u16.to_le_bytes());
-    zip.extend_from_slice(&(arrays.len() as u16).to_le_bytes());
-    zip.extend_from_slice(&(arrays.len() as u16).to_le_bytes());
-    zip.extend_from_slice(&(central.len() as u32).to_le_bytes());
-    zip.extend_from_slice(&(central_offset as u32).to_le_bytes());
-    zip.extend_from_slice(&0u16.to_le_bytes());
-
-    let mut building = path.as_os_str().to_owned();
-    building.push(".building");
-    let building = std::path::PathBuf::from(building);
-    std::fs::write(&building, &zip).with_context(|| format!("writing {}", building.display()))?;
-    std::fs::rename(&building, path).with_context(|| format!("renaming to {}", path.display()))?;
+    let cd_offset = offset;
+    let cd_size = central.len() as u64;
+    let entries = arrays.len() as u64;
+    out.write_all(&central)?;
+    if entries > 0xFFFF || cd_offset > ZIP64_LIMIT || cd_size > ZIP64_LIMIT {
+        let eocd64_at = cd_offset + cd_size;
+        out.write_all(&EOCD64.to_le_bytes())?;
+        out.write_all(&44u64.to_le_bytes())?; // record size after this field
+        out.write_all(&45u16.to_le_bytes())?; // version made by
+        out.write_all(&45u16.to_le_bytes())?; // version needed
+        out.write_all(&0u32.to_le_bytes())?; // disk
+        out.write_all(&0u32.to_le_bytes())?; // disk of the central directory
+        out.write_all(&entries.to_le_bytes())?;
+        out.write_all(&entries.to_le_bytes())?;
+        out.write_all(&cd_size.to_le_bytes())?;
+        out.write_all(&cd_offset.to_le_bytes())?;
+        out.write_all(&EOCD64_LOCATOR.to_le_bytes())?;
+        out.write_all(&0u32.to_le_bytes())?;
+        out.write_all(&eocd64_at.to_le_bytes())?;
+        out.write_all(&1u32.to_le_bytes())?;
+    }
+    out.write_all(&EOCD.to_le_bytes())?;
+    out.write_all(&0u16.to_le_bytes())?;
+    out.write_all(&0u16.to_le_bytes())?;
+    out.write_all(&(entries.min(0xFFFF) as u16).to_le_bytes())?;
+    out.write_all(&(entries.min(0xFFFF) as u16).to_le_bytes())?;
+    out.write_all(&(cd_size.min(0xFFFF_FFFF) as u32).to_le_bytes())?;
+    out.write_all(&(cd_offset.min(0xFFFF_FFFF) as u32).to_le_bytes())?;
+    out.write_all(&0u16.to_le_bytes())?;
+    out.flush()?;
     Ok(())
 }
