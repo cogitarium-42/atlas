@@ -606,14 +606,14 @@ struct BatchState {
     times_ms: Vec<f32>,
 }
 
-/// How many frames to hold a new camera before reading it back. Two match four in pixels; one
-/// moves soft translucent edges (Factory's Basement decal at (19, 24)), so something there lags
-/// a frame. `EFT_ORTHO_BATCH_ARM=<n>` tunes it.
+/// How many frames to hold a new camera before reading it back. One does: the camera is
+/// extracted and drawn in the frame it is set, and with `EFT_HIZ=0` nothing in the capture path
+/// is temporal (one matches four in pixels). `EFT_ORTHO_BATCH_ARM=<n>` tunes it.
 fn arm_frames() -> u32 {
     std::env::var("EFT_ORTHO_BATCH_ARM")
         .ok()
         .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(2)
+        .unwrap_or(1)
 }
 
 /// Frames to wait once everything has loaded, before the first tile. The load gate already
