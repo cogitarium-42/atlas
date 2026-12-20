@@ -16,12 +16,13 @@
 //! and facing the same way are one hit, as where the line runs along an edge they share.
 //!
 //! In process, [`ProbeScene`] selects the instances once and [`ProbeScene::probe`] returns the
-//! same hits as [`ProbeHit`]s.
+//! same hits as [`ProbeHit`]s. A pack loaded with [`LoadOptions::PROBE`] serves both while
+//! meshes.bin stays on disk.
 //!
 //! [`RenderBvh::lod0`]: crate::render_bvh::RenderBvh::lod0
 
 use crate::bvh::Tri;
-use crate::eftpack::{GpuInstance, Pack};
+use crate::eftpack::{GpuInstance, LoadOptions, Pack, PackTier};
 use crate::render_bvh::{import_mesh, instance_tris, lod0_instances, vertical_crossing, ImportedMesh};
 use anyhow::{bail, Context, Result};
 use glam::{Mat3, Vec3};
@@ -174,7 +175,6 @@ impl<'a> ProbeScene<'a> {
     /// `pack`'s LOD-0 instances less those whose albedo file name starts with an `exclude`
     /// prefix and repeated placements of one mesh.
     pub fn new(pack: &'a Pack, exclude: &[String]) -> Result<ProbeScene<'a>> {
-        let aabbs = pack.mesh_local_aabbs()?;
         let excluded = |mid: usize| -> bool {
             !exclude.is_empty()
                 && pack.manifest.meshes[mid].submeshes.iter().any(|sm| {
@@ -188,7 +188,7 @@ impl<'a> ProbeScene<'a> {
                 })
         };
         let mut seen: HashSet<(u32, [i64; 12])> = HashSet::new();
-        let mut candidates = Vec::new();
+        let mut kept = Vec::new();
         let (mut n_excluded, mut n_duplicate) = (0usize, 0usize);
         // In instance order, so the first placement is kept, as the importer keeps it.
         for i in lod0_instances(pack) {
@@ -203,12 +203,24 @@ impl<'a> ProbeScene<'a> {
                 n_duplicate += 1;
                 continue;
             }
-            let (lo, hi) = aabbs[mid];
-            let m = Mat3::from_cols(Vec3::new(a[0], a[4], a[8]), Vec3::new(a[1], a[5], a[9]), Vec3::new(a[2], a[6], a[10]));
-            let center = m * (0.5 * (lo + hi)) + Vec3::new(a[3], a[7], a[11]);
-            let extent = Mat3::from_cols(m.x_axis.abs(), m.y_axis.abs(), m.z_axis.abs()) * (0.5 * (hi - lo));
-            candidates.push(Candidate { instance: i, mesh: mid, center, extent });
+            kept.push(i);
         }
+        let mut meshes: Vec<usize> = kept.iter().map(|&i| pack.instances[i].mesh_id as usize).collect();
+        meshes.sort_unstable();
+        meshes.dedup();
+        let aabbs = pack.mesh_local_aabbs_of(&meshes)?;
+        let candidates: Vec<Candidate> = kept
+            .into_iter()
+            .map(|i| {
+                let a = &pack.instances[i].affine;
+                let mid = pack.instances[i].mesh_id as usize;
+                let (lo, hi) = aabbs[meshes.binary_search(&mid).expect("a kept instance's mesh")];
+                let m = Mat3::from_cols(Vec3::new(a[0], a[4], a[8]), Vec3::new(a[1], a[5], a[9]), Vec3::new(a[2], a[6], a[10]));
+                let center = m * (0.5 * (lo + hi)) + Vec3::new(a[3], a[7], a[11]);
+                let extent = Mat3::from_cols(m.x_axis.abs(), m.y_axis.abs(), m.z_axis.abs()) * (0.5 * (hi - lo));
+                Candidate { instance: i, mesh: mid, center, extent }
+            })
+            .collect();
         let boxes = BoxGrid::new(&candidates);
         Ok(ProbeScene { pack, candidates, boxes, excluded: n_excluded, duplicates: n_duplicate })
     }
@@ -583,7 +595,8 @@ fn probe(pack_dir: &Path, points_path: &Path, output: &Path, exclude: &[String],
         bail!("{} holds a non-finite coordinate", points_path.display());
     }
 
-    let pack = Pack::load(pack_dir).with_context(|| format!("loading pack {}", pack_dir.display()))?;
+    let pack = Pack::load_with(pack_dir, PackTier::Full, LoadOptions::PROBE)
+        .with_context(|| format!("loading pack {}", pack_dir.display()))?;
     let scene = ProbeScene::new(&pack, exclude)?;
     let t_load = t0.elapsed().as_secs_f32();
     let found = scene.probe(&raw, max_hits)?;
