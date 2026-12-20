@@ -12,6 +12,7 @@ build = "build.rs"
 winresource = "0.1"
 
 [dependencies]
+atlas-core = { path = "../atlas-core" }
 bevy = { workspace = true }
 # Direct wgpu dep, pinned EXACTLY to the version Bevy 0.17.3 vendors (26.0.1) with
 # default-features off: Cargo feature-unifies it into Bevy's single wgpu build, so there is

@@ -25,8 +25,9 @@
 //! Scratch uses per-query "generation" stamps instead of clearing M-sized arrays each call, so a
 //! single A* costs O(nodes visited), not O(grid) — important for big maps + N^2 chain matrices.
 
-use bevy::prelude::*;
+use glam::Vec3;
 use std::path::Path;
+use tracing::{error, info, warn};
 
 /// 8-neighbour offsets — SAME order/semantics as `_route.js` NB and the bake's block-mask bit `d`.
 const NB: [(i32, i32); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)];
@@ -67,7 +68,7 @@ const CHORD_SAG_MAX: f32 = 0.40;
 /// How far a straightened chord may ride ABOVE the floor. Riding high is how a legitimate
 /// step-over/stair reads, so this one tracks the free step; it is the sag that must stay pinned.
 #[inline]
-pub(crate) fn chord_rise_max(step_up: f32) -> f32 {
+pub fn chord_rise_max(step_up: f32) -> f32 {
     step_up.max(CHORD_SAG_MAX)
 }
 
@@ -387,14 +388,12 @@ impl NavGrid {
 
     /// Test-only view of the walkability rule, so a unit test can prove the baker and the router
     /// agree. A silent divergence here is unobservable at runtime but produces routes through walls.
-    #[cfg(test)]
     pub fn walkable_step_pub(&self, up: f32, run: f32, forced: bool) -> bool {
         self.walkable_step(up, run, forced)
     }
 
     /// Test-only grid carrying just the walkability parameters, seeded exactly as `bake` writes
     /// them into nav.json (drop_max = climb, walk_slope_deg = agentSlope, vault = VAULT).
-    #[cfg(test)]
     /// `step` is the router's free step-up AND its drop allowance — the pair that must match the
     /// baker's `free_step(res)`. It is a PARAMETER rather than the old hardcoded 0.45 because that
     /// constant is precisely what let the baker and the router diverge in production while this

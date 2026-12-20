@@ -345,6 +345,7 @@ name = "atlas"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "atlas-core",
  "bevy",
  "bevy_egui",
  "bytemuck",
@@ -362,6 +363,20 @@ dependencies = [
  "ureq",
  "wgpu",
  "winresource",
+]
+
+[[package]]
+name = "atlas-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "flate2",
+ "glam",
+ "rayon",
+ "serde",
+ "serde_json",
+ "tracing",
 ]
 
 [[package]]

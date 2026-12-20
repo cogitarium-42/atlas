@@ -1,0 +1,16 @@
+[package]
+name = "atlas-core"
+version = "0.1.0"
+edition = "2021"
+description = "Pack loader, nav grid, render BVH and geometry probe, without Bevy or a GPU"
+publish = false
+
+[dependencies]
+anyhow = { workspace = true }
+bytemuck = { workspace = true }
+glam = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+rayon = "1"
+flate2 = "1"
+tracing = { version = "0.1", default-features = false, features = ["std"] }

@@ -1309,7 +1309,7 @@ impl Pack {
                     Ok(c) => {
                         let geom = std::fs::read(root.join("collider_meshes.bin")).unwrap_or_default();
                         let solid = c.iter().filter(|x| !x.is_trigger()).count();
-                        bevy::log::info!(
+                        tracing::info!(
                             "pack: {} physics colliders ({} solid, {} trigger), {} collider meshes ({:.1} MB)",
                             c.len(),
                             solid,
@@ -1320,7 +1320,7 @@ impl Pack {
                         (c, geom)
                     }
                     Err(e) => {
-                        bevy::log::warn!("pack: colliders.bin unusable ({e}); nav will bake from render geometry only");
+                        tracing::warn!("pack: colliders.bin unusable ({e}); nav will bake from render geometry only");
                         (Vec::new(), Vec::new())
                     }
                 }
@@ -1663,7 +1663,7 @@ impl Pack {
     /// with an INTERNAL gap (present `{0,2}`, level 1 absent) `group_lod_range`'s bare `(min,max)`
     /// would leave `(far(0), far(1)]` undrawn (an invisible-geometry hole). On a lean pack every
     /// group is a single value so the map mirrors `group_lod_range` and the encoder never runs.
-    pub(crate) fn group_present_lods(&self) -> std::collections::HashMap<i32, Vec<i32>> {
+    pub fn group_present_lods(&self) -> std::collections::HashMap<i32, Vec<i32>> {
         let mut r: std::collections::HashMap<i32, Vec<i32>> = std::collections::HashMap::new();
         for inst in &self.instances {
             if inst.lod_group >= 0 {
@@ -1992,11 +1992,11 @@ fn parse_colliders(layout: &ColliderLayout, bin: &[u8]) -> Result<Vec<Collider>>
 // little-endian primitive readers (alignment-safe)
 // ---------------------------------------------------------------------------
 #[inline]
-pub(crate) fn read_f32(b: &[u8], o: usize) -> f32 {
+pub fn read_f32(b: &[u8], o: usize) -> f32 {
     f32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
 }
 #[inline]
-pub(crate) fn read_u32(b: &[u8], o: usize) -> u32 {
+pub fn read_u32(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
 }
 #[inline]
@@ -2004,7 +2004,7 @@ fn read_i32(b: &[u8], o: usize) -> i32 {
     i32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
 }
 #[inline]
-pub(crate) fn read_vec3(b: &[u8], o: usize) -> Vec3 {
+pub fn read_vec3(b: &[u8], o: usize) -> Vec3 {
     Vec3::new(read_f32(b, o), read_f32(b, o + 4), read_f32(b, o + 8))
 }
 
