@@ -45,6 +45,8 @@ mod pathfind;
 mod paths;
 mod pick;
 mod probe_geometry;
+mod probe_grid;
+mod probe_pixels;
 mod planner;
 mod poi;
 mod progress;
@@ -882,6 +884,14 @@ fn main() {
         if argv.get(1).map(String::as_str) == Some("probe-geometry") {
             std::process::exit(probe_geometry::run_cli(&argv[2..]));
         }
+        // The same surfaces on a regular grid over a box, as arrays (probe_grid.rs).
+        if argv.get(1).map(String::as_str) == Some("probe-grid") {
+            std::process::exit(probe_grid::run_cli(&argv[2..]));
+        }
+        // What each pixel of a capture drew, for Periscope's object trim (probe_pixels.rs).
+        if argv.get(1).map(String::as_str) == Some("probe-pixels") {
+            std::process::exit(probe_pixels::run_cli(&argv[2..]));
+        }
         // Projected decals for the pack build's decal stage (decal_project.rs).
         if argv.get(1).map(String::as_str) == Some("project-decals") {
             std::process::exit(decal_project::run_cli(&argv[2..]));
@@ -900,6 +910,8 @@ fn main() {
                  atlas bake-nav <pack-dir> [--res 1.0] [--layers 8]  (headless CPU nav baker)\n\
                  atlas bake-coverage <pack-dir> --surfaces <npz> --output <npz>  (Periscope coverage)\n\
                  atlas probe-geometry <pack-dir> --points <json> --output <json>  (Periscope probe)\n\
+                 atlas probe-grid <pack-dir> --box X0 Z0 X1 Z1 --step <m> --output <npz>  (Periscope probe)\n\
+                 atlas probe-pixels <pack-dir> --job <json>  (Periscope object trim)\n\
                  atlas project-decals <dataset> --job <npz> --names <json> --output <json>  (decal stage)\n\
                  no args: start menu (scans <exe>/packs).  env: EFT_PACK, EFT_RENDER, EFT_SHADOWS,\n\
                  EFT_GRADE/EFT_GRADE_EXPOSURE, EFT_FOG, EFT_UNCAPPED, EFT_HIDDEN, EFT_SHOT,\n\
