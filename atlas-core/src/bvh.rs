@@ -17,6 +17,8 @@ pub struct Tri {
     pub ny: f32,
     /// Belongs to a DOOR-tagged mesh/root → transparent to the cast + stamps the door footprint.
     pub door: bool,
+    /// Belongs to a terrain mesh or the terrain's collider.
+    pub terrain: bool,
     /// SubMesh.material_id of the face — the `sh_bake` diffuse bounce reads it to look up per-material
     /// albedo/emissive. `nav_bake` never reads it (it just travels with the tri through the BVH).
     pub mat: u32,

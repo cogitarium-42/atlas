@@ -190,12 +190,6 @@ fn pinned_bounds() -> Option<[f32; 4]> {
     (v.len() == 4).then(|| [v[0], v[1], v[2], v[3]])
 }
 
-/// `EFT_NAV_FAR_LOD_M=<metres>` (opt-in): leave out shells whose modelled first-draw distance
-/// exceeds this (see `Pack::far_only_shells`). Lighthouse's kitchen proxy is one such shell.
-fn far_lod_m() -> Option<f32> {
-    std::env::var("EFT_NAV_FAR_LOD_M").ok()?.trim().parse().ok().filter(|d: &f32| *d > 0.0)
-}
-
 fn load_agent() -> Option<NavAgent> {
     let txt = std::fs::read_to_string(crate::paths::shared_dir().join("nav_agents.json")).ok()?;
     let v: serde_json::Value = serde_json::from_str(&txt).ok()?;
@@ -296,12 +290,27 @@ const CAP_H: [f32; 3] = [STEP_UP_NAV + 0.1, 1.0, PLAYER_HEIGHT_NAV - 0.15];
 /// 8-neighbour offsets — MUST match `nav.rs` NB order (block-mask bit d = the edge to NB_BAKE[d]).
 const NB_BAKE: [(i32, i32); 8] = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1)];
 
+/// Points of a cell where the agent may stand, as shares of its side from the centre, nearest first.
+const SPOTS: [(f32, f32); 9] = [
+    (0.0, 0.0), (0.25, 0.0), (-0.25, 0.0), (0.0, 0.25), (0.0, -0.25),
+    (0.25, 0.25), (0.25, -0.25), (-0.25, 0.25), (-0.25, -0.25),
+];
+
+/// Floor this close to the terrain is the terrain, whose own gaps are not restored.
+const ON_TERRAIN: f32 = 0.1;
+
+/// `EFT_NAV_OFF_CENTRE=0` keeps only nodes the agent can stand on at the cell centre, for A/B.
+fn off_centre_on() -> bool {
+    std::env::var("EFT_NAV_OFF_CENTRE").as_deref() != Ok("0")
+}
+
 /// A surface hit collected along one downward column ray.
 #[derive(Clone, Copy)]
 struct Hit {
     y: f32,
     ny: f32,
     door: bool,
+    terrain: bool,
     /// The triangle's `mat`: a source id when `EFT_NAV_STAGES` tags triangles, else the material.
     src: u32,
 }
@@ -428,19 +437,13 @@ fn instance_small_footprint(aff: &glam::Affine3A, lmin: Vec3, lmax: Vec3) -> boo
 ///   * `wall_tris` — the NEW near-vertical WALL faces (|ny| < WALL_MAX_NY, area >= WALL_MIN_AREA)
 ///     for the horizontal-segment wall BVH, EXCLUDING door panels (small door-tagged instances).
 pub(crate) fn build_tris(pack: &Pack) -> (Vec<Tri>, Vec<Tri>, f32, f32, usize) {
-    build_tris_tagged(pack, false, false)
+    build_tris_tagged(pack, false)
 }
 
 /// `build_tris`; with `tag_src` each triangle's `mat` holds its source id (see [`stages_dir`])
-/// instead of its material, which only `sh_bake` reads. `nav` applies the nav-only input switches.
-fn build_tris_tagged(pack: &Pack, tag_src: bool, nav: bool) -> (Vec<Tri>, Vec<Tri>, f32, f32, usize) {
+/// instead of its material, which only `sh_bake` reads.
+fn build_tris_tagged(pack: &Pack, tag_src: bool) -> (Vec<Tri>, Vec<Tri>, f32, f32, usize) {
     let skip = skip_roles();
-    let far_only = far_lod_m().filter(|_| nav).map(|d| {
-        let mask = pack.far_only_shells(d, crate::eftpack::GAME_MAX_FOV_DEG);
-        let n = mask.iter().zip(&pack.default_lod_mask).filter(|(f, d)| **f && **d).count();
-        eprintln!("  nav-bake: EFT_NAV_FAR_LOD_M={d}: {n} far-only default shell(s) left out");
-        mask
-    });
     let by_mesh = pack.instances_by_mesh();
     let mut tris: Vec<Tri> = Vec::new();
     let mut walls: Vec<Tri> = Vec::new();
@@ -490,9 +493,6 @@ fn build_tris_tagged(pack: &Pack, tag_src: bool, nav: bool) -> (Vec<Tri>, Vec<Tr
             if !pack.is_default_lod(iid as usize) {
                 continue;
             }
-            if far_only.as_ref().is_some_and(|m| m[iid as usize]) {
-                continue;
-            }
             let inst = &pack.instances[iid as usize];
             let root_is_door = pack
                 .manifest
@@ -503,6 +503,7 @@ fn build_tris_tagged(pack: &Pack, tag_src: bool, nav: bool) -> (Vec<Tri>, Vec<Tr
             let door_tagged = mesh_is_door || root_is_door;
             let aff = inst.affine3a();
             let mirror = inst.is_mirror();
+            let terrain = inst.flags & crate::eftpack::flags::TERRAIN != 0;
             // Footprint cap: a door tag only opens a hole (transparent + door-cell stamp, and drops
             // its faces from `walls`) when the instance is door-panel sized. A big gate still blocks.
             let door = door_tagged && instance_small_footprint(&aff, lmin, lmax);
@@ -558,7 +559,7 @@ fn build_tris_tagged(pack: &Pack, tag_src: bool, nav: bool) -> (Vec<Tri>, Vec<Tr
                     && ny.abs() < WALL_MAX_NY
                     && (0.5 * nlen >= WALL_MIN_AREA || span_y >= WALL_MIN_SPAN_Y)
                 {
-                    walls.push(Tri { a, b, c, ny, door: false, mat });
+                    walls.push(Tri { a, b, c, ny, door: false, terrain, mat });
                 }
                 // Column BVH input — UNCHANGED: drop only the vertical faces (XZ projection ~ a
                 // line, a vertical ray can't register them); keep floors AND ceilings for headroom.
@@ -571,7 +572,7 @@ fn build_tris_tagged(pack: &Pack, tag_src: bool, nav: bool) -> (Vec<Tri>, Vec<Tr
                 if door {
                     door_tris += 1;
                 }
-                tris.push(Tri { a, b, c, ny, door, mat });
+                tris.push(Tri { a, b, c, ny, door, terrain, mat });
             }
         }
     }
@@ -732,6 +733,7 @@ fn add_collider_tris(
         // own layer, so this needs no name matching at all. Without it every mall door became a
         // solid wall and interior reachability fell off a cliff.
         let is_door = pack.layer_name(c.layer) == "DoorLowPolyCollider";
+        let terrain = pack.layer_name(c.layer) == "Terrain";
         for t in &idx {
             let (i0, i1, i2) = (t[0] as usize, t[1] as usize, t[2] as usize);
             if i0 >= verts.len() || i1 >= verts.len() || i2 >= verts.len() {
@@ -757,7 +759,7 @@ fn add_collider_tris(
                 && ny.abs() < WALL_MAX_NY
                 && (0.5 * nlen >= WALL_MIN_AREA || span_y >= WALL_MIN_SPAN_Y)
             {
-                walls.push(Tri { a, b, c: cc, ny, door: false, mat });
+                walls.push(Tri { a, b, c: cc, ny, door: false, terrain, mat });
             }
             let xz_area2 = (e1.x * e2.z - e1.z * e2.x).abs();
             if xz_area2 < MIN_XZ_AREA2 {
@@ -765,7 +767,7 @@ fn add_collider_tris(
             }
             *min_y = min_y.min(a.y.min(b.y.min(cc.y)));
             *max_y = max_y.max(a.y.max(b.y.max(cc.y)));
-            tris.push(Tri { a, b, c: cc, ny, door: is_door, mat });
+            tris.push(Tri { a, b, c: cc, ny, door: is_door, terrain, mat });
         }
     }
     eprintln!(
@@ -871,6 +873,7 @@ fn prune_small_regions(
     heights: &mut [f32],
     door: &[u8],
     blk: &mut [u8],
+    spot: &mut [u8],
     nx: usize,
     nz: usize,
     k: usize,
@@ -1019,22 +1022,26 @@ fn prune_small_regions(
         // together or not at all.
         let mut keep: Vec<f32> = Vec::with_capacity(k);
         let mut keep_blk: Vec<u8> = Vec::with_capacity(k);
+        let mut keep_spot: Vec<u8> = Vec::with_capacity(k);
         for c in 0..cells {
             if !(0..k).any(|l| kill[c * k + l]) {
                 continue;
             }
             keep.clear();
             keep_blk.clear();
+            keep_spot.clear();
             for l in 0..k {
                 let h = heights[c * k + l];
                 if h > MISS_HALF && !kill[c * k + l] {
                     keep.push(h);
                     keep_blk.push(blk[c * k + l]);
+                    keep_spot.push(spot[c * k + l]);
                 }
             }
             for l in 0..k {
                 heights[c * k + l] = keep.get(l).copied().unwrap_or(MISS);
                 blk[c * k + l] = keep_blk.get(l).copied().unwrap_or(0);
+                spot[c * k + l] = keep_spot.get(l).copied().unwrap_or(0);
             }
         }
     }
@@ -1149,7 +1156,7 @@ fn column(bvh: &Bvh, x: f32, z: f32, y_low: f32, y_high: f32, out: &mut Vec<Hit>
             for t in &bvh.tris[s..s + node.count as usize] {
                 if let Some(y) = tri_vertical_y(t, x, z) {
                     if y >= y_low && y <= y_high {
-                        out.push(Hit { y, ny: t.ny, door: t.door, src: t.mat });
+                        out.push(Hit { y, ny: t.ny, door: t.door, terrain: t.terrain, src: t.mat });
                     }
                 }
             }
@@ -2122,7 +2129,7 @@ pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
 
     let t_tris = Instant::now();
     let stages = stages_dir();
-    let (tris, walls, min_y, max_y, door_tris) = build_tris_tagged(pack, stages.is_some(), true);
+    let (tris, walls, min_y, max_y, door_tris) = build_tris_tagged(pack, stages.is_some());
     let n_tris = tris.len();
     let n_walls = walls.len();
     eprintln!(
@@ -2491,6 +2498,8 @@ pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
         write_stage_clearance(dir, &wall_bvh, before, &heights, &door, (nx, k), (min_x, min_z, res))?;
     }
 
+    let mut spot = vec![0u8; m];
+
     // `blk`/`wall_cell` exist to stop routes squeezing past walls the cell-centre sample missed.
     // With the clearance pass on they are redundant by construction (see above), and they are the
     // main cost to connectivity, so allow turning them off: `EFT_NAV_BLK=0`.
@@ -2505,7 +2514,7 @@ pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
     // Runs over whatever `heights` currently holds. It has to be repeatable because pruning below
     // changes `heights`, and every bit in `blk` encodes a test against a SPECIFIC neighbour layer.
     // `only` limits it to the cells it marks; the others keep their values.
-    let capsule_pass = |heights: &[f32], blk: &mut [u8], wall_cell: &mut [u8], only: Option<&[bool]>| {
+    let capsule_pass = |heights: &[f32], spot: &[u8], blk: &mut [u8], wall_cell: &mut [u8], only: Option<&[bool]>| {
         blk.par_chunks_mut(k).zip(wall_cell.par_iter_mut()).enumerate().for_each_init(
             || Vec::<u32>::with_capacity(64),
             |wstack, (c, (bout, wc))| {
@@ -2550,9 +2559,10 @@ pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
                         if door_c || door[nc] != 0 {
                             continue; // doors stay transparent (never blocked)
                         }
-                        let ncx = min_x + jx as f32 * res;
-                        let ncz = min_z + jz as f32 * res;
-                        if capsule_blocked(cx, cz, floor_c, ncx, ncz, floor_nc, &wall_bvh, wstack) {
+                        let (s0, s1) = (SPOTS[spot[c * k + l] as usize], SPOTS[spot[nc * k + nl as usize] as usize]);
+                        let ncx = min_x + (jx as f32 + s1.0) * res;
+                        let ncz = min_z + (jz as f32 + s1.1) * res;
+                        if capsule_blocked(cx + s0.0 * res, cz + s0.1 * res, floor_c, ncx, ncz, floor_nc, &wall_bvh, wstack) {
                             mask |= 1u8 << d;
                         }
                     }
@@ -2589,7 +2599,7 @@ pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
         );
     };
     if blk_on && !wall_bvh.tris.is_empty() {
-        capsule_pass(&heights, &mut blk, &mut wall_cell, None);
+        capsule_pass(&heights, &spot, &mut blk, &mut wall_cell, None);
     }
     let blocked_edges = blk.iter().map(|b| b.count_ones() as usize).sum::<usize>();
     let wall_cells = wall_cell.iter().filter(|&&w| w != 0).count();
@@ -2612,8 +2622,30 @@ pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
     //
     // Run AFTER the capsule pass so connectivity is measured over the edges the ROUTER will
     // actually traverse (blocked edges included), not over raw floor adjacency.
+    let around_changes = |before: &[f32], after: &[f32]| -> Vec<bool> {
+        let changed: Vec<bool> = (0..cells)
+            .into_par_iter()
+            .map(|c| {
+                let r = c * k..(c + 1) * k;
+                before[r.clone()].iter().zip(&after[r]).any(|(a, b)| a.to_bits() != b.to_bits())
+            })
+            .collect();
+        (0..cells)
+            .into_par_iter()
+            .map(|c| {
+                let (ix, iz) = ((c % nx) as i64, (c / nx) as i64);
+                (-1..=1i64).any(|dz| {
+                    (-1..=1i64).any(|dx| {
+                        let (jx, jz) = (ix + dx, iz + dz);
+                        jx >= 0 && jz >= 0 && jx < nx as i64 && jz < nz as i64
+                            && changed[jz as usize * nx + jx as usize]
+                    })
+                })
+            })
+            .collect()
+    };
     let pre_prune = heights.clone();
-    let n_pruned = prune_small_regions(&mut heights, &door, &mut blk, nx, nz, k, res);
+    let n_pruned = prune_small_regions(&mut heights, &door, &mut blk, &mut spot, nx, nz, k, res);
     if n_pruned > 0 {
         let a = agent();
         eprintln!(
@@ -2634,28 +2666,9 @@ pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
             // A cell's bits and wall flag depend only on its own column and its 8 neighbours', so
             // only cells next to a pruned column can change.
             let t_re = Instant::now();
-            let changed: Vec<bool> = (0..cells)
-                .into_par_iter()
-                .map(|c| {
-                    let r = c * k..(c + 1) * k;
-                    heights[r.clone()].iter().zip(&pre_prune[r]).any(|(a, b)| a.to_bits() != b.to_bits())
-                })
-                .collect();
-            let dirty: Vec<bool> = (0..cells)
-                .into_par_iter()
-                .map(|c| {
-                    let (ix, iz) = ((c % nx) as i64, (c / nx) as i64);
-                    (-1..=1i64).any(|dz| {
-                        (-1..=1i64).any(|dx| {
-                            let (jx, jz) = (ix + dx, iz + dz);
-                            jx >= 0 && jz >= 0 && jx < nx as i64 && jz < nz as i64
-                                && changed[jz as usize * nx + jx as usize]
-                        })
-                    })
-                })
-                .collect();
+            let dirty = around_changes(&pre_prune, &heights);
             let n_dirty = dirty.iter().filter(|&&d| d).count();
-            capsule_pass(&heights, &mut blk, &mut wall_cell, Some(&dirty));
+            capsule_pass(&heights, &spot, &mut blk, &mut wall_cell, Some(&dirty));
             eprintln!(
                 "  nav-bake: capsule pass re-run on {n_dirty} cell(s) around the pruned ones: {} blocked edge-bits, {} wall cells in {:.2}s",
                 blk.iter().map(|b| b.count_ones() as usize).sum::<usize>(),
@@ -2663,6 +2676,155 @@ pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
                 t_re.elapsed().as_secs_f32()
             );
         }
+    }
+
+    // OFF-CENTRE NODES. Erosion and clearance ask whether the agent can stand at the cell's CENTRE.
+    // A 1 m flight leaves a 0.4 m band of standing room, which passes between 0.5 m cell centres:
+    // the flight comes out as nothing, or as fragments `minRegionArea` deletes. Where built floor
+    // kept no node within a step, ask the same two questions at the other points of the cell, and
+    // join the result to the nodes around it. Floor that has nodes is left alone: more of them on
+    // a flight that works only joins levels that are apart.
+    if off_centre_on() && clearance_on && !wall_bvh.tris.is_empty() {
+        let t_off = Instant::now();
+        let a = agent();
+        let foot = free_step(res).max(0.05);
+        // (cell, height, spot, built) per floor without a node, cells ascending.
+        let lost: Vec<(u32, f32, u8, bool)> = (0..cells)
+            .into_par_iter()
+            .map_init(
+                || (Vec::<Hit>::with_capacity(64), Vec::<u32>::with_capacity(64), Vec::<f32>::with_capacity(16),
+                    vec![MISS; k], vec![MISS; k]),
+                |(hits, stack, floors, centre, near), c| {
+                    let mut found = Vec::new();
+                    if door[c] != 0 {
+                        return found;
+                    }
+                    let hs = &heights[c * k..(c + 1) * k];
+                    let cx = min_x + (c % nx) as f32 * res;
+                    let cz = min_z + (c / nx) as f32 * res;
+                    column(&bvh, cx, cz, y_low, y_high, hits, stack);
+                    let (n, _, _) = resolve_column(hits, k, centre, floors);
+                    for &y in centre[..n].iter().filter(|&&y| hs.iter().all(|h| (h - y).abs() > a.climb)) {
+                        let mut best: Option<(u32, f32, u8, bool)> = None;
+                        for (i, s) in SPOTS.iter().enumerate() {
+                            let (x, z) = (cx + s.0 * res, cz + s.1 * res);
+                            let mut floor_at = |x: f32, z: f32, y: f32| -> Option<(f32, bool)> {
+                                column(&bvh, x, z, y_low, y_high, hits, stack);
+                                let (n, _, _) = resolve_column(hits, k, near, floors);
+                                let h = near[..n].iter().copied().filter(|h| (h - y).abs() <= a.climb)
+                                    .min_by(|p, q| (p - y).abs().total_cmp(&(q - y).abs()))?;
+                                Some((h, !hits.iter().any(|t| t.terrain && (t.y - h).abs() <= ON_TERRAIN)))
+                            };
+                            let Some((h, built)) = floor_at(x, z, y) else { continue };
+                            let whole = FOOTPRINT_PROBES.iter().all(|&(ox, oz)| floor_at(x + ox, z + oz, h).is_some());
+                            if !whole || (!built && best.is_some()) {
+                                continue;
+                            }
+                            let bmin = Vec3::new(x - a.radius, h + foot, z - a.radius);
+                            let bmax = Vec3::new(x + a.radius, h + a.height, z + a.radius);
+                            if !wall_bvh.box_overlaps(bmin, bmax, stack) {
+                                best = Some((c as u32, h, i as u8, built));
+                                if built {
+                                    break;
+                                }
+                            }
+                        }
+                        found.extend(best);
+                    }
+                    found
+                },
+            )
+            .flatten_iter()
+            .collect();
+        let around = |c: usize| {
+            let (ix, iz) = ((c % nx) as i32, (c / nx) as i32);
+            NB_BAKE.iter().chain(&[(0, 0)]).filter_map(move |&(dx, dz)| {
+                let (x, z) = (ix + dx, iz + dz);
+                (x >= 0 && z >= 0 && x < nx as i32 && z < nz as i32)
+                    .then(|| (z as usize * nx + x as usize, ((dx * dx + dz * dz) as f32).sqrt() * res))
+            }).collect::<Vec<_>>()
+        };
+        let within = |p: f32, q: f32, run: f32| (p - q).abs() <= a.max_step(run).max(a.climb);
+        let apart: Vec<bool> = lost
+            .par_iter()
+            .map(|&(c, y, _, built)| {
+                built && !around(c as usize).iter().any(|&(n, run)| {
+                    heights[n * k..(n + 1) * k].iter().any(|&h| h > MISS_HALF && within(h, y, run))
+                })
+            })
+            .collect();
+        // The floor beside it joins it to the nodes around.
+        let mut keep: Vec<bool> = lost
+            .par_iter()
+            .enumerate()
+            .map(|(i, &(c, y, _, _))| {
+                apart[i] || around(c as usize).iter().any(|&(n, run)| {
+                    let from = lost.partition_point(|f| (f.0 as usize) < n);
+                    lost[from..].iter().zip(&apart[from..]).take_while(|(f, _)| f.0 as usize == n)
+                        .any(|(f, &core)| core && within(f.1, y, run))
+                })
+            })
+            .collect();
+        // A flight joins floors more than a vault apart; rubble, trucks and branches do not.
+        let mut seen = vec![false; lost.len()];
+        for i0 in 0..lost.len() {
+            if !keep[i0] || seen[i0] {
+                continue;
+            }
+            seen[i0] = true;
+            let mut patch = vec![i0];
+            let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
+            let mut next = 0;
+            while next < patch.len() {
+                let (c, y, _, _) = lost[patch[next]];
+                next += 1;
+                for (n, run) in around(c as usize) {
+                    for &h in heights[n * k..(n + 1) * k].iter().filter(|&&h| h > MISS_HALF && within(h, y, run)) {
+                        (low, high) = (low.min(h), high.max(h));
+                    }
+                    let from = lost.partition_point(|f| (f.0 as usize) < n);
+                    for j in (from..lost.len()).take_while(|&j| lost[j].0 as usize == n) {
+                        if keep[j] && !seen[j] && within(lost[j].1, y, run) {
+                            seen[j] = true;
+                            patch.push(j);
+                        }
+                    }
+                }
+            }
+            if high - low <= VAULT {
+                patch.iter().for_each(|&i| keep[i] = false);
+            }
+        }
+        let before = heights.clone();
+        let mut added = 0usize;
+        for (&(c, h, i, _), _) in lost.iter().zip(&keep).filter(|(_, &kept)| kept) {
+            let r = c as usize * k..(c as usize + 1) * k;
+            let (hs, sp) = (&mut heights[r.clone()], &mut spot[r]);
+            let n = hs.iter().take_while(|h| **h > MISS_HALF).count();
+            if n == k || hs[..n].iter().any(|o| (o - h).abs() <= a.climb) {
+                continue;
+            }
+            let l = hs[..n].partition_point(|o| *o < h);
+            hs[l..=n].rotate_right(1);
+            sp[l..=n].rotate_right(1);
+            hs[l] = h;
+            sp[l] = i;
+            added += 1;
+        }
+        // The capsule bits of a changed column are recomputed whole, so their order needs no repair.
+        let recheck = |heights: &[f32], spot: &[u8], blk: &mut [u8], wall_cell: &mut [u8], old: &[f32]| {
+            if blk_on {
+                capsule_pass(heights, spot, blk, wall_cell, Some(&around_changes(old, heights)));
+            }
+        };
+        recheck(&heights, &spot, &mut blk, &mut wall_cell, &before);
+        let whole = heights.clone();
+        let cut = prune_small_regions(&mut heights, &door, &mut blk, &mut spot, nx, nz, k, res);
+        recheck(&heights, &spot, &mut blk, &mut wall_cell, &whole);
+        eprintln!(
+            "  nav-bake: off-centre nodes: {added} on built floor that had none ({cut} pruned again), in {:.2}s",
+            t_off.elapsed().as_secs_f32()
+        );
     }
 
     Ok(Baked {
