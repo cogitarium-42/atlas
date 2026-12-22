@@ -23,10 +23,10 @@ const USAGE: &str =
 
 const SURFACE_OFFSET_M: f64 = 0.012;
 const MAX_BOX_M: f64 = 200.0;
-/// A decal past this many triangles keeps the receivers it paints most per triangle: floors and walls
-/// before the small dense props in its box. One painting `MAJOR_SHARE` of its area always stays.
+/// Past this many triangles, a decal keeps only receivers it paints at `MIN_AREA_PER_TRI` (m²) or
+/// more: floors and walls stay, small dense props in its box go.
 const TRI_BUDGET: usize = 1500;
-const MAJOR_SHARE: f64 = 0.20;
+const MIN_AREA_PER_TRI: f64 = 0.01;
 const WORLD_CACHE_VERTS: usize = 50000;
 const MSH_MAGIC: &[u8; 8] = b"EMSH1\x00\x00\x00";
 
@@ -543,7 +543,7 @@ fn project_one(di: usize, dec: &Decal, recv: &Receivers) -> Outcome {
         parts.sort_by(|a, b| worth(b).total_cmp(&worth(a)));
         let mut used = 0;
         parts.retain(|p| {
-            let keep = used + p.faces <= TRI_BUDGET || p.area >= painted * MAJOR_SHARE;
+            let keep = used + p.faces <= TRI_BUDGET || worth(p) >= MIN_AREA_PER_TRI;
             used += if keep { p.faces } else { 0 };
             keep
         });
