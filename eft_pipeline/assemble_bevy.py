@@ -883,6 +883,13 @@ def main():
     if rep['kept'] == 0 or rep['kept'] < rep['raw'] * 0.005:
         raise SystemExit(f"[bevy] FATAL: cull kept only {rep['kept']}/{rep['raw']} for '{MAP}'. Fix cull config.")
 
+    far_only = culls.far_only_groups(scene['instances'])
+    far = [it for it in inst if it.get('lod') and (it.get('lv'), it['lod']['g']) in far_only]
+    if far:
+        inst = [it for it in inst if not (it.get('lod') and (it.get('lv'), it['lod']['g']) in far_only)]
+        print(f"[bevy] far-only stand-ins: dropped {len(far)} instance(s) of LOD groups with an empty near slot: "
+              f"{sorted({it['mesh'].split('__')[0] for it in far})[:40]}")
+
     # ---- STEP 2: DECAL normal-map albedo drop (correctness fix -- port) ---------------------------------------
     # MARK, never REMOVE. The geometry loop walks `subs` in order carrying a running FACE cursor
     # (`f0 += n`), so a sub deleted here takes its `n` out of that walk: every later sub then reads

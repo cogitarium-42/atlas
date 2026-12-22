@@ -7,11 +7,14 @@ that carries what the game's shader needs (see `extract_decals.py` for the mater
 import json
 import os
 import subprocess
+import sys
 import tempfile
 
 import numpy as np
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.append(_ROOT)
+from eft_pipeline.tarkmap_core.culls import far_only_groups
 
 # Drawn after the G-buffer the game's decals paint into, so nothing lands on them.
 FORWARD_ROLES = {"glass", "water"}
@@ -29,7 +32,9 @@ def _atlas_exe():
 
 def receivers(instances):
     """The instances a decal can land on: placed, drawn into the G-buffer, and of each LOD group the
-    finest level only. A coarser shell lies close to the finest, so paint on both would show twice."""
+    finest level only. A coarser shell lies close to the finest, so paint on both would show twice.
+    Far-only stand-ins are not in the pack."""
+    far_only = far_only_groups(instances)
     placed = [it for it in instances if it.get("mesh") and it.get("m") and not it.get("drop")]
     finest = {}
     for it in placed:
@@ -40,7 +45,7 @@ def receivers(instances):
     out = []
     for it in placed:
         lod = it.get("lod")
-        if lod and lod["i"] != finest[(it.get("lv"), lod["g"])]:
+        if lod and ((it.get("lv"), lod["g"]) in far_only or lod["i"] != finest[(it.get("lv"), lod["g"])]):
             continue
         roles = {s.get("role") for s in it.get("subs") or []}
         if roles and roles <= FORWARD_ROLES:
