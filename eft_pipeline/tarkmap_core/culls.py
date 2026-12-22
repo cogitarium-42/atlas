@@ -46,6 +46,19 @@ BILLBOARD_SHADERS = {"hidden/tree billboard lod"}
 FOG_SUBSTR = ("fogsheet", "billboard_fog")
 
 
+def far_only_groups(instances):
+    """LOD groups, as (lv, g), whose nearest slot is empty: a stand-in the game draws only from a
+    distance, for something that has its own objects up close (one mesh for a whole building or for
+    a facade's windows). Reads every instance, dropped ones too: a dropped near level is not empty."""
+    nearest = {}
+    for it in instances:
+        lod = it.get('lod')
+        if lod:
+            key = (it.get('lv'), lod['g'])
+            nearest[key] = min(nearest.get(key, lod['i']), lod['i'])
+    return {key for key, level in nearest.items() if level > 0}
+
+
 class Culls:
     """Compiled, reusable cull predicate built from a config `cull` block."""
 

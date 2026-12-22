@@ -350,6 +350,9 @@ pub const MAT_FLAG_WATER_MATTE: u32 = 1 << 9;
 /// `GpuMaterial::flags` bit: plain surface decal. Transparent texels mask every lighting term;
 /// glass intentionally keeps its reflection outside that coverage mask.
 pub const MAT_FLAG_DECAL: u32 = 1 << 10;
+/// `GpuMaterial::flags` bit: projected decal (`Material::decal`). `vp` = [normalClip, normalFade,
+/// edgeClip, edgeFade], COLOR_0 their inputs, tint.a carries the alpha multiplier.
+pub const MAT_FLAG_PROJECTED: u32 = 1 << 15;
 /// `GpuMaterial::flags` bit: parallax (steep/occlusion) mapping — offset the base albedo/normal UV
 /// along the tangent-space view vector using `parallax_index`'s height map. Set only when a valid
 /// height map is present; skipped entirely otherwise (byte-identical to the pre-parallax path).
@@ -2006,7 +2009,6 @@ fn capture_select(
                 })
         })
         .collect();
-    let far_only = crate::render_bvh::ortho_far_only(pack);
 
     // Dedupe: some scenes place the same object twice and translucent copies would stack their
     // coverage. Keyed on (meshId, affine rounded to 1e-3) exactly as `select_bounded` does, and
@@ -2025,10 +2027,6 @@ fn capture_select(
         let local_extent = 0.5 * (local_hi - local_lo);
         let mut keep = Vec::with_capacity(ids.len());
         for i in ids {
-            if far_only.as_ref().is_some_and(|f| f[i as usize]) {
-                n_excl += 1;
-                continue;
-            }
             let inst = &pack.instances[i as usize];
             let a = &inst.affine;
             let m = Mat3::from_cols(
@@ -2441,6 +2439,9 @@ fn compute_cpu_blob(
         if mat.role == "decal" {
             flags |= MAT_FLAG_DECAL;
         }
+        if mat.decal.is_some() {
+            flags |= MAT_FLAG_PROJECTED;
+        }
         // Legacy Transparent/Reflective/Specular glass: the game's OWN semantics, captured at
         // extraction (glassTRS + _ReflectColor/_SpecColor/_Shininess). Supersedes both the RFA
         // rule and the per-texture mask probe below — tex.a is transparency for the whole family.
@@ -2770,8 +2771,13 @@ fn compute_cpu_blob(
                 mat.roughness.unwrap_or(0.55).clamp(0.03, 1.0)
             },
             uv_xform: mat.uv_xform, // reference only (uvTilingBaked=true); shader must NOT apply
-            tint: mat.tint,
-            vp: vp_params.unwrap_or([0.0; 4]),
+            tint: {
+                let [r, g, b, a] = mat.tint;
+                [r, g, b, a * mat.decal.map_or(1.0, |d| d.alpha_multiplier)]
+            },
+            vp: vp_params
+                .or(mat.decal.map(|d| [d.normal_clip, d.normal_fade, d.edge_clip, d.edge_fade]))
+                .unwrap_or([0.0; 4]),
             // Phase 2b normal mapping.
             normal_index,
             normal_flags,

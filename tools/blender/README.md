@@ -146,7 +146,6 @@ stagings stay runnable.
 | `examples/sequence_game_render.py` | in Blender | a whole patrol as a SEQUENCE in game mode, on the previous ZonePowerStation staging, with `cinematic_render_settings` and motion blur. Grade with the stock `eft_grade.py` |
 | `examples/mode_comparison.py` | in Blender | one frame of one mode, from a camera FORCED to be the same one in both. Run it twice |
 | `examples/mode_comparison_compose.py` | outside Blender | finishes each half the way its own mode intends and composes them side by side |
-| `examples/verify_decal_bake.py` | outside Blender | audits a pack and its dataset for the two decal claims every frame here depends on: that the 60 degree facing cull was applied (falsified by a pair of kept normals more than 120 degrees apart, which needs no knowledge of the projector axis) and that the SoftCutout flag survived into `materials.json`. numpy only |
 | `examples/verify_glass_bounds.py` | in Blender | imports one small region in each glass mode and asserts STRUCTURALLY that the legacy `glassTRS` reflection is bounded: no BSDF in either additive lobe, the environment entering as a value through a `E/(1+E)` Reinhard, and a ceiling of `_ReflectColor`. Nothing on the photoreal path exercises this, which is why it is a separate check |
 
 ### Shooting an interior

@@ -359,6 +359,8 @@ class MaterialFactory:
             "roughnessFromAlbedoAlpha": bool(sb.get('smA')),          # roughness = 1 - albedo.a
             "specMap": self._tex(sb.get('spec')),                     # roughness from _SpecMap luma
             "vp": self._vp(sb.get('vp')),
+            # a projected decal's fades (extract_decals.py); COLOR_0 carries their inputs.
+            "decal": sb.get('decal'),
             # #6 DETAIL MAPS: name-keyed up-close detail albedo/normal (ANGRYMESH rocks etc.).
             # RAW Unity _Detail*Map_ST is emitted here; the shader re-expresses it RELATIVE to the
             # baked+V-flipped base UV (uvXform) and applies the Unity-Standard x2 (x4.5948) mean-
@@ -737,7 +739,7 @@ def _recover_roles(mname, subs, tex):
 def _group_geometry(task):
     """STEP 6's per-submesh geometry for one (mesh, material) group, run in a worker process.
 
-    `task` is (dataset, mesh name, one (n, skip, uv tiling, vert-paint) per sub, as the main
+    `task` is (dataset, mesh name, one (n, skip, uv tiling, uses COLOR_0) per sub, as the main
     process resolved them). Returns ('missing' | 'nofaces' | 'ok', [(sub index, pos, nrm, uv,
     inv, col)] for the subs that emit geometry, warnings to print), the arrays exactly as the
     serial loop built them."""
@@ -750,7 +752,7 @@ def _group_geometry(task):
         return 'nofaces', None, []
     vcol = load_vcol(ds, mname)
     emitted, notes, f0 = [], [], 0
-    for index, (n, skip, uv_st, vp) in enumerate(specs):
+    for index, (n, skip, uv_st, painted) in enumerate(specs):
         n = (len(F) - f0) if n < 0 else n
         if n <= 0 or f0 + n > len(F):
             if f0 + n > len(F):
@@ -773,8 +775,9 @@ def _group_geometry(task):
         nv = int(inv.max()) + 1
         nrm = _accumulate_normals(inv, fnr, nv)            # F4: bincount per-axis (== np.add.at, byte-identical)
         ln = np.linalg.norm(nrm, axis=1, keepdims=True); nrm = (nrm / np.where(ln > 0, ln, 1)).astype(np.float32)
-        # COLOR_0 = vert-paint blend weights (do NOT collapse white/unpainted). Non-vp -> opaque white.
-        if vp:
+        # COLOR_0 = vert-paint blend weights (do NOT collapse white/unpainted) or a projected decal's
+        # fade inputs. Everything else -> opaque white.
+        if painted:
             if vcol is not None and len(vcol) == len(V):
                 cc = vcol[vi][idx0].astype(np.float32)
             else:
@@ -879,6 +882,13 @@ def main():
         print(f"[bevy] off-map backdrop cull: dropped {rep['offmap_backdrop']} distant-skyline instances")
     if rep['kept'] == 0 or rep['kept'] < rep['raw'] * 0.005:
         raise SystemExit(f"[bevy] FATAL: cull kept only {rep['kept']}/{rep['raw']} for '{MAP}'. Fix cull config.")
+
+    far_only = culls.far_only_groups(scene['instances'])
+    far = [it for it in inst if it.get('lod') and (it.get('lv'), it['lod']['g']) in far_only]
+    if far:
+        inst = [it for it in inst if not (it.get('lod') and (it.get('lv'), it['lod']['g']) in far_only)]
+        print(f"[bevy] far-only stand-ins: dropped {len(far)} instance(s) of LOD groups with an empty near slot: "
+              f"{sorted({it['mesh'].split('__')[0] for it in far})[:40]}")
 
     # ---- STEP 2: DECAL normal-map albedo drop (correctness fix -- port) ---------------------------------------
     # MARK, never REMOVE. The geometry loop walks `subs` in order carrying a running FACE cursor
@@ -1067,7 +1077,7 @@ def main():
         recovered.append(subs)
         tasks.append((DS, mkey[0], [
             (sb.get('n', -1), bool(sb.get('drop_nm_decal') or not CULLS.keep_submesh(sb)),
-             sb.get('uv', [1, 1, 0, 0]), bool(sb.get('vp')))
+             sb.get('uv', [1, 1, 0, 0]), bool(sb.get('vp') or sb.get('decal')))
             for sb in subs]))
     workers = _asm_workers()
     pool = multiprocessing.Pool(workers) if workers > 1 else None

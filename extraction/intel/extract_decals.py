@@ -7,21 +7,33 @@ to any MeshRenderer walk — which is why the geometry extractor never saw them 
 could find them (the projector GameObjects have recycled names; the one painting the writings
 atlas at Interchange's checkpoint shields is literally called "decal_carshadow (70)").
 
-PAYLOAD (verified against live decals, level62):
+PAYLOAD (72 bytes; order checked on all 37,494 projectors of 12 maps):
     [f32 x1, f32 y1, f32 x2, f32 y2]      atlas-PIXEL rect selecting the cell (which word/stain)
+    [f32 w, f32 h]                        texture size the rect is in
     [i32 fileID, i64 pathID]              PPtr<Material> through the level's externals
-The GameObject's world transform is the projection box; the decal image spans the box's local XY
-and projects along local Z.
+    [i32 order]                           draw order
+    [f32 normalClip, f32 normalFade]      angle fade
+    [f32 edgeClip, f32 edgeFade]          fade towards the box's faces
+    [f32 r, g, b, a]                      tint, times the material's _Color
+The GameObject's world transform is the projection box; the decal image spans the box's local X and Z
+and projects along local Y.
+
+SHADING, read from the bytecode of `Decal/DeferredDecalDiffuseNormalsDynamicEditor`, which 37,461 of
+them use. With p the point in the box (-0.5..0.5) and d the surface normal along the box's Y:
+    n     = saturate(((d - normalClip) / (1 - normalClip))^2 * normalFade), nothing where d < normalClip
+    e     = 0.5 - max(|p.x|, |p.y|, |p.z|)
+    edge  = e < edgeClip ? saturate((e / edgeClip)^2 * edgeFade) : 1
+    rgb   = tex.rgb * _Color.rgb * tint.rgb
+    alpha = saturate(tex.a * _Color.a * tint.a * _AlphaMultiplier * n * edge)
+    uv    = rect cell * _MainTex_ST
+The projection bakes p and d per vertex; `gpu_draw.wgsl` does the rest. `_NormalPower`,
+`_NormalClip` and `_NormalAlphaFadeoff` on the material are leftovers that shader does not read.
 
 OUTPUT (into the DATASET, so the normal assemble pipeline ships everything untouched):
-    meshes/decal_quad__gen.obj   one shared two-sided unit quad (extractor vertex convention:
-                                 X-negated locals, both windings emitted so face culling can
-                                 never hide a decal)
+    meshes/decal_bake_<i>__gen.obj, .vcol.npy   each decal clipped out of its receivers
     tex/<name>__<src>_<pid>.png  every referenced atlas, exported once, dataset naming scheme
-    decals.json                  {"instances": [...]} in scene.json's instance schema, one quad
-                                 per projector: mesh=the shared quad, m=the projector's RAW
-                                 Unity-space world matrix (the assembler owns handedness),
-                                 subs=[{tex, role: "decal", uv: [su, sv, ou, ov], ...}]
+    decals.json                  {"instances": [...]} in scene.json's instance schema:
+                                 subs=[{tex, role: "decal", uv: [su, sv, ou, ov], decal: {...}}]
 
 Usage: extract_decals.py <map> --dataset=<dataset_dir> [--levels=a,b,c]
 Env:   EFT_GAME_DATA (default Battlestate install), EFT_TARKMAP_ROOT (map configs, like
@@ -68,33 +80,15 @@ if LEVELS is None:
 if not LEVELS:
     raise SystemExit("extract_decals: no levels (pass --levels= or provide the map config)")
 
-QUAD_NAME = "decal_quad__gen.obj"
+def srgb_product(a, b):
+    """Two Unity colours multiplied as the shader does, in linear light, back in sRGB."""
+    def lin(c):
+        c = min(max(c, 0.0), 1.0)
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
 
-# The map's global_matrix (constant X-flip; same default as extract_gamedata).
-G3 = np.diag([-1.0, 1.0, 1.0])
-
-
-def write_quad(path):
-    """Two-sided unit quad in the XZ PLANE, facing +/-Y.
-
-    The projector's box spans local X and Z and projects along local Y, not the XY/along-Z that
-    "decal projector" naively suggests. Measured, not assumed: across all 1,269 Interchange
-    projectors the atlas cell's aspect matches |colX|/|colZ| about three times better than
-    |colX|/|colY| (mean |log| error 0.43 vs 1.34), and the checkpoint's own sprays sit in a box
-    scaled (3.53, 0.63, 1.13) against a 469x149 cell whose 3.15 aspect matches 3.53/1.13 = 3.12.
-    Building the quad in XY laid every decal on its side.
-
-    Verts lift +0.01 along Y against z-fighting; X-NEGATED like every extractor OBJ, and both
-    windings are written so the decal shows regardless of the receiving pipeline's cull mode."""
-    with open(path, "w", encoding="utf-8") as f:
-        f.write("g decal_quad__gen\n")
-        for x, z in ((-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)):
-            f.write("v %g 0.01 %g\n" % (-x, z))  # X-negated local frame, XZ plane
-        for u, v in ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)):
-            f.write("vt %g %g\n" % (u, v))
-        # front (as-negated winding) + back, both referencing the same vt
-        f.write("f 1/1 3/3 2/2\nf 1/1 4/4 3/3\n")
-        f.write("f 1/1 2/2 3/3\nf 1/1 3/3 4/4\n")
+    def enc(c):
+        return c * 12.92 if c <= 0.0031308 else 1.055 * c ** (1 / 2.4) - 0.055
+    return [round(enc(lin(x) * lin(y)), 6) for x, y in zip(a, b)]
 
 
 def trs4(lp, lr, ls):
@@ -123,7 +117,6 @@ def trs4(lp, lr, ls):
 def main():
     os.makedirs(os.path.join(DS, "tex"), exist_ok=True)
     os.makedirs(os.path.join(DS, "meshes"), exist_ok=True)
-    write_quad(os.path.join(DS, "meshes", QUAD_NAME))
 
     script_cache = {}
 
@@ -174,30 +167,13 @@ def main():
             mo = byid.get(pid)
             if mo is not None and mo.type.name == "Material":
                 md = mo.read_typetree()
+                props = md.get("m_SavedProperties", {})
+                floats = dict(props.get("m_Floats") or [])
+                color = dict(props.get("m_Colors") or []).get("_Color") or {}
                 out = {"name": md.get("m_Name"), "tex": None, "nrm": None, "w": 0, "h": 0,
-                       "opacity": 1.0, "opaque_albedo": False}
-                # The decal shader (Decal/DeferredDecalDiffuseNormalsDynamicEditor) resolves
-                # opacity as albedo.a * _Color.a * _AlphaMultiplier. Read the two material terms;
-                # the albedo term is measured from the exported PNG below. The other alpha-ish
-                # floats a decal material may carry (_NormalAlphaFadeoff, _NormalClip, _Cutoff)
-                # are NOT declared by that shader -- they are stale leftovers from whatever
-                # shader the material was authored against, and acting on them paints fiction.
-                _sp = md.get("m_SavedProperties", {})
-                _fl = {}
-                for _f in (_sp.get("m_Floats") or []):
-                    _k = _f[0] if isinstance(_f, (list, tuple)) else _f.get("first")
-                    _v = _f[1] if isinstance(_f, (list, tuple)) else _f.get("second")
-                    _fl[_k] = _v
-                _ca = 1.0
-                for _c in (_sp.get("m_Colors") or []):
-                    _k = _c[0] if isinstance(_c, (list, tuple)) else _c.get("first")
-                    _v = _c[1] if isinstance(_c, (list, tuple)) else _c.get("second")
-                    if _k == "_Color" and isinstance(_v, dict):
-                        _ca = float(_v.get("a", 1.0))
-                out["opacity"] = max(0.0, min(1.0, _ca * float(_fl.get("_AlphaMultiplier", 1.0) or 1.0)))
-                # The shader's angle term: the decal fades as the receiving surface turns away
-                # from the projection axis, raised to this exponent. Unity's default is 3.0.
-                out["normalPower"] = max(0.01, float(_fl.get("_NormalPower", 3.0) or 3.0))
+                       "color": [float(color.get(k, 1.0)) for k in "rgba"],
+                       "alphaMultiplier": float(floats.get("_AlphaMultiplier", 1.0)),
+                       "st": [1.0, 1.0, 0.0, 0.0], "clamp": (False, False)}
                 mat_ext = None
                 for f in menv.files.values():
                     try:
@@ -233,7 +209,8 @@ def main():
                         tex_src = fname2
                     if to is None or to.type.name != "Texture2D":
                         continue
-                    tname = to.read_typetree().get("m_Name", "tex")
+                    tt = to.read_typetree()
+                    tname = tt.get("m_Name", "tex")
                     src = os.path.basename(tex_src).replace(".assets", "")
                     ds_name = "%s__%s_%d" % (tname, src, tp)
                     png = os.path.join(DS, "tex", ds_name + ".png")
@@ -245,20 +222,12 @@ def main():
                             continue
                     if k == "_MainTex":
                         from PIL import Image
-                        import numpy as _np
                         with Image.open(png) as im:
                             out["w"], out["h"] = im.size
-                            # A decal's coverage normally lives in the albedo's alpha. Six of the
-                            # 181 decal albedos on Interchange are stored in a format with no
-                            # alpha at all (sand_tread01 and friends are DXT1), so they have NO
-                            # coverage signal and would paint the whole projector box solid.
-                            # Measure it rather than assuming: the answer decides whether this
-                            # decal needs the vertex-feather path below.
-                            try:
-                                _a = _np.asarray(im.convert("RGBA"))[..., 3]
-                                out["opaque_albedo"] = bool(_a.min() >= 250)
-                            except Exception:
-                                out["opaque_albedo"] = False
+                        sc, of = v["m_Scale"], v["m_Offset"]
+                        out["st"] = [sc["x"], sc["y"], of["x"], of["y"]]
+                        wrap = tt.get("m_TextureSettings") or {}
+                        out["clamp"] = (wrap.get("m_WrapU") == 1, wrap.get("m_WrapV") == 1)
                         out["tex"] = ds_name
                     elif k == "_BumpMap":
                         out["nrm"] = ds_name
@@ -419,20 +388,16 @@ def main():
             pl = raw[hsize:]
             if _trace:
                 print("  [trace] %s: payload %dB" % (_tname, len(pl)))
-            if len(pl) < 28:
+            if len(pl) != 72:
                 n_bad_payload += 1
                 continue
-            x1, y1, x2, y2 = struct.unpack_from("<4f", pl, 0)
-            mfid, mpid = struct.unpack_from("<iq", pl, 16)
-            # Current builds store the texture size (two floats) between the rect and the material.
-            if (mfid <= 0 or not ext or mfid > len(ext)) and len(pl) >= 36:
-                mfid, mpid = struct.unpack_from("<iq", pl, 24)
-            # Rects legitimately carry small NEGATIVE insets (-2, -8 px are common) and can
-            # overrun the texture by a pixel: they are authored bleed, not corruption. Rejecting
-            # on `0 <= v` threw away whole atlas families, the writings sprays among them.
-            # Accept a modest out-of-range margin and let the UV clamp below handle the rest.
+            x1, y1, x2, y2, tw, th = struct.unpack_from("<6f", pl, 0)
+            mfid, mpid, order = struct.unpack_from("<iqi", pl, 24)
+            nclip, nfade, eclip, efade, *tint = struct.unpack_from("<8f", pl, 40)
+            # Rects legitimately carry small negative insets (-2, -8 px are common) and can overrun
+            # the texture by a pixel: authored bleed, not corruption.
             bad_rect = (not all(math.isfinite(v) and -64 <= v <= 16384 for v in (x1, y1, x2, y2))
-                        or x2 <= x1 or y2 <= y1)
+                        or x2 <= x1 or y2 <= y1 or not (tw > 0 and th > 0))
             bad_ptr = mfid <= 0 or not ext or mfid > len(ext)
             if _trace and (bad_rect or bad_ptr):
                 print("  [trace] %s: REJECTED (%s)" % (_tname, "rect" if bad_rect else "pptr"))
@@ -472,74 +437,56 @@ def main():
                 w[2, 0], w[2, 1], w[2, 2], w[2, 3],
                 0.0, 0.0, 0.0, 1.0,
             ]
-            W, H = mat["w"], mat["h"]
-            # Clamp the authored bleed into the texture before deriving UVs.
-            cx1, cy1 = max(0.0, x1), max(0.0, y1)
-            cx2, cy2 = min(float(W), x2), min(float(H), y2)
-            if cx2 <= cx1 or cy2 <= cy1:
+            # Bleed wraps on a repeating texture; a clamped one has nothing past its edge.
+            (cu, cv), (kx, ky, kox, koy) = mat["clamp"], mat["st"]
+            u1, u2, v1, v2 = x1 / tw, x2 / tw, y1 / th, y2 / th
+            if cu:
+                u1, u2 = max(0.0, u1), min(1.0, u2)
+            if cv:
+                v1, v2 = max(0.0, v1), min(1.0, v2)
+            if u2 <= u1 or v2 <= v1:
                 n_bad_payload += 1
                 continue
-            su, sv = (cx2 - cx1) / W, (cy2 - cy1) / H
             # The rect's Y origin is the texture's BOTTOM-left -- Unity's own texture convention,
             # NOT the top-left image convention -- so V passes through unflipped. Flipping it
             # mirrored the row selection: the checkpoint plates rendered the atlas's top rows
             # ("НЕ ПРОЕХАТЬ", "ЖОПА ОБЪЕЗД") where the game paints its bottom rows ("СТОП STOP",
             # "UNTAR GO HOME"). Confirmed against a photograph of the real checkpoint.
-            ou, ov = cx1 / W, cy1 / H
+            uv = [(u2 - u1) * kx, (v2 - v1) * ky, u1 * kx + kox, v1 * ky + koy]
             if _trace:
                 print("  [trace] %s: EMITTED at (%.1f, %.1f, %.1f)" % (_tname, w[0, 3], w[1, 3], w[2, 3]))
             instances.append({
-                "mesh": QUAD_NAME,
                 "m": [round(float(v), 6) for v in m],
                 "kind": "mesh",
                 "root": "DECALS_PROJECTED",
                 "lv": lv,
                 "drop": not active,
+                "order": order,
                 "subs": [{
                     "tex": mat["tex"],
                     "nrm": mat.get("nrm"),
-                    "col": None,
+                    "col": srgb_product(mat["color"][:3], tint[:3]) + [round(mat["color"][3] * tint[3], 6)],
                     "sh": "p0/DeferredDecal",
-                    "uv": [round(su, 6), round(sv, 6), round(ou, 6), round(ov, 6)],
+                    "uv": [round(v, 6) for v in uv],
                     "cut": None,
                     "n": 4,
                     "role": "decal",
-                    # COVERAGE. A decal normally gets its shape from the albedo's alpha, and 175
-                    # of Interchange's 181 decal albedos do. The remaining few are stored in a
-                    # format with no alpha channel, so nothing bounds them and they paint the
-                    # projector box as a solid rectangle with a hard edge.
-                    #
-                    # The game feathers its road and track decals through the SoftCutout path:
-                    # coverage comes from per-vertex COLOR_0.a, not from the texture. Reuse it.
-                    # `decal_project` writes that vertex alpha from each vertex's distance to the
-                    # projector box edge, and these params make the shader read it straight
-                    # through (coverage = color.a^2, a smooth quadratic border).
-                    #
-                    # ONLY for the alpha-less ones. A SoftCutout material's tex.a is treated as
-                    # SMOOTHNESS, so flagging a decal that does carry a real mask would throw its
-                    # shape away and replace it with a plain rounded rectangle.
-                    **({"vp": {"softCutout": [1.0, 0.0, 0.0]},
-                        "featherOpacity": round(float(mat.get("opacity", 1.0)), 4),
-                        "normalPower": round(float(mat.get("normalPower", 3.0)), 4)}
-                       if mat.get("opaque_albedo") else {}),
+                    "decal": {"normalClip": round(nclip, 5), "normalFade": round(nfade, 5),
+                              "edgeClip": round(eclip, 5), "edgeFade": round(efade, 5),
+                              "alphaMultiplier": round(mat["alphaMultiplier"], 5)},
                 }],
             })
             lv_count += 1
         if lv_count:
             print("  [decals] level%d: %d projector(s)" % (lv, lv_count))
 
-    # PROJECT: clip each decal against the geometry inside its box, the way Unity's deferred pass
-    # does per-frame. These are Static decals on static geometry, so once is enough -- and it is
-    # the only way a decal spanning surfaces at different depths (the checkpoint's two staggered
-    # plates) paints all of them instead of just the nearest. EFT_DECAL_FLAT=1 keeps the old flat
-    # quads for comparison.
-    if os.environ.get("EFT_DECAL_FLAT") != "1":
-        try:
-            from decal_project import project_decals
-        except ImportError:
-            sys.path.insert(0, HERE)
-            from decal_project import project_decals
-        instances = project_decals(DS, instances)
+    # Painted in the authored order: equal depths draw in pack order.
+    instances.sort(key=lambda d: d["order"])
+    # Static decals on static geometry, so projecting once is enough, and only projecting paints a
+    # decal spanning surfaces at different depths (the checkpoint's two staggered plates) on all.
+    sys.path.insert(0, HERE)
+    from decal_project import project_decals
+    instances = project_decals(DS, instances)
 
     out = os.path.join(DS, "decals.json")
     with open(out, "w", encoding="utf-8") as f:
