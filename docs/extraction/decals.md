@@ -1,19 +1,8 @@
-## Contents
+# Projected decals
 
-- [1. What a StaticDeferredDecal is](#1-what-a-staticdeferreddecal-is)
-- [2. Finding the projectors without typetrees](#2-finding-the-projectors-without-typetrees)
-- [3. The MonoBehaviour payload - exact byte layout](#3-the-monobehaviour-payload---exact-byte-layout)
-- [4. Material and texture resolution (one-hop external table)](#4-material-and-texture-resolution-one-hop-external-table)
-- [5. The projector transform](#5-the-projector-transform)
-- [6. The projector box: axes, atlas rect, UV](#6-the-projector-box-axes-atlas-rect-uv)
-- [7. The projection bake](#7-the-projection-bake)
-- [8. The emitted mesh convention](#8-the-emitted-mesh-convention)
-- [9. Instance record schema and downstream UV composition](#9-instance-record-schema-and-downstream-uv-composition)
-- [10. Invariants and failure signatures](#10-invariants-and-failure-signatures)
-- [11. Tunables](#11-tunables)
-- [12. Old patterns](#12-old-patterns)
-
-**Marking convention.** Figures and observations tagged **[unverified]** are restatements of measurements recorded in source comments. They are not reproducible from the code itself and were not re-measured; treat them as provenance, not as data.
+How `extract_decals.py`, `decal_project.py`, `atlas project-decals` and the viewer's shader turn
+the game's `StaticDeferredDecal` projectors into geometry that looks as the game draws it.
+Figures tagged **[unverified]** restate source comments and were not re-measured.
 
 ---
 
@@ -28,8 +17,6 @@ Consequences for extraction:
 - **The image is not on the receiving surface's material.** The receiving wall/plate/road has its own untouched material. Nothing about the receiver records that a decal is painted on it.
 
 The extraction goal is to convert each projector into ordinary geometry: triangles that lie on the receiving surfaces, with UVs into the atlas cell, so a downstream importer needs no projector support at all.
-
----
 
 ## 2. Finding the projectors without typetrees
 
@@ -57,74 +44,40 @@ The **externals table is 1-based**: `m_FileID == 0` means "this file", `m_FileID
 
 The externals table is fetched off the first sub-file that exposes one (`extraction/intel/extract_decals.py:228-234`); MonoScript maps per external file are cached by filename (`extraction/intel/extract_decals.py:113-128`).
 
----
+## 3. The payload
 
-## 3. The MonoBehaviour payload - exact byte layout
+After the 32-byte-plus-name MonoBehaviour header (`(12 + 4 + 12 + 4 + len(m_Name) + 3) & ~3`) come 72
+bytes, little-endian, no alignment padding:
 
-The derived fields are read directly out of the object's raw serialized bytes. Little-endian, Unity's 4-byte serialization alignment, **no 8-byte alignment on the i64**.
-
-Field *semantics* below are inferred from the reader, not confirmed against a parsed game asset **[unverified]**. The layout is internally consistent: `<4f` at 0 plus `<iq` at 16 is exactly the 28 bytes the length gate demands.
-
-**Header size** (`extraction/intel/extract_decals.py:351`):
-
-```
-hsize = (12 + 4 + 12 + 4 + len(m_Name.encode("utf-8")) + 3) & ~3
-         │    │    │    │    │
-         │    │    │    │    └── m_Name UTF-8 bytes
-         │    │    │    └─────── i32 string length prefix
-         │    │    └──────────── PPtr<MonoScript>  : i32 fileID + i64 pathID = 12
-         │    └───────────────── m_Enabled          : u8 + 3 pad = 4
-         └────────────────────── PPtr<GameObject>   : i32 fileID + i64 pathID = 12
-                                 ( + 3 ) & ~3  = round the total up to a 4-byte boundary
-```
-
-`pl = raw[hsize:]` (`extraction/intel/extract_decals.py:352`), minimum length **28 bytes** (`if len(pl) < 28:`, `extraction/intel/extract_decals.py:355`).
-
-**Payload** (`extraction/intel/extract_decals.py:358-359`):
-
-| offset | dtype | field |
+| offset | type | field |
 |---|---|---|
-| 0  | `<f4` | `x1` - atlas rect left, in **texture PIXELS** |
-| 4  | `<f4` | `y1` - atlas rect bottom, in pixels, **origin bottom-left** |
-| 8  | `<f4` | `x2` - atlas rect right |
-| 12 | `<f4` | `y2` - atlas rect top |
-| 16 | `<i4` | `PPtr<Material>.m_FileID` |
-| 20 | `<i8` | `PPtr<Material>.m_PathID` |
-| 28 | - | end of the fields this pipeline consumes |
+| 0 | 4 × f32 | atlas rect x1, y1, x2, y2 in texture pixels, origin **bottom-left** |
+| 16 | 2 × f32 | the texture size the rect was authored against |
+| 24 | i32, i64 | material PPtr: file id, path id |
+| 36 | i32 | draw order, ascending |
+| 40 | f32 | normal clip, on the cosine between surface normal and box Y |
+| 44 | f32 | normal fade |
+| 48 | f32 | edge clip, in box units |
+| 52 | f32 | edge fade |
+| 56 | 4 × f32 | tint RGBA |
 
-Unpacked as `struct.unpack_from("<4f", pl, 0)` and `struct.unpack_from("<iq", pl, 16)`. The `<` prefix selects **standard size, no native alignment**, which is what puts the i64 at offset 20 rather than 24. Using native `@`/`=` alignment reads the pathID from offset 24 and yields garbage pointers on every decal.
+Read this way, 0.3% of the 37,494 projectors on the twelve maps are invisible head on; reading the
+clip values without the shader's normalisation (§7) makes it 10.6%.
 
-**Validity gates** (`extraction/intel/extract_decals.py:364-366`), verbatim, where `ext` is the file's externals table:
-
-```
-bad_rect = not all(isfinite(v) and -64 <= v <= 16384 for v in (x1,y1,x2,y2))
-           or x2 <= x1 or y2 <= y1
-bad_ptr  = mfid <= 0 or not ext or mfid > len(ext)
-```
-
-`not ext` is a **falsiness** test, not an identity test, and that matters: UnityPy's `SerializedFile` initialises `externals` to an empty list, not `None` (`venv/Lib/site-packages/UnityPy/files/SerializedFile.py:244`). Rewriting the gate as `ext is None` lets an empty table through to `len(ext)` and indexes `ext[mfid - 1]` on nothing.
-
-The rect range is deliberately loose on the low end. Authored cells routinely carry small **negative insets** (−2, −8 px are common) and can overrun the texture by a pixel; this is authored bleed, not corruption. Rejecting on `0 <= v` discards whole atlas families (`extraction/intel/extract_decals.py:360-363`). Clamping happens later, at UV time.
-
-`mfid <= 0` means only **external** material pointers are accepted; a decal whose material lives in the same file as the projector is currently dropped as a bad pointer.
+Rects carry small negative insets and can overrun the texture by a pixel: authored bleed. It wraps on
+a repeating texture and is cut on a clamped one. Only external material pointers (file id > 0) are
+accepted.
 
 ---
 
-## 4. Material and texture resolution (one-hop external table)
+## 4. Material and texture
 
-Given `(material_file, material_pathID)`:
+The material gives `_Color`, `_AlphaMultiplier`, `_MainTex` with its scale and offset, and
+`_BumpMap`. Most textures resolve through **one hop**: the material file's own externals table names
+the file that holds the Texture2D.
 
-1. Load `material_file`, index its objects by `path_id`, confirm the object type is `Material`, read its typetree (`extraction/intel/extract_decals.py:146-151`).
-2. Take that **material file's own** externals table (`extraction/intel/extract_decals.py:154-159`).
-3. Walk `m_SavedProperties.m_TexEnvs`. Entries arrive either as `(key, value)` pairs or as `{"first":…, "second":…}` depending on reader version - handle both (`extraction/intel/extract_decals.py:161-162`).
-4. Keep **only** `_MainTex` and `_BumpMap` (`extraction/intel/extract_decals.py:167-168`). Array/auxiliary slots reuse pathIDs and collide in the export naming scheme.
-5. Resolve `m_Texture = (m_FileID, m_PathID)`:
-   - `m_FileID == 0` → the Texture2D is in `material_file`.
-   - `m_FileID == n > 0` → **one hop**: `externals[n-1].name` is the file holding the Texture2D; load it and index by pathID (`extraction/intel/extract_decals.py:173-185`). **Most decal materials resolve only this way.**
-6. Decode and write the texture once as `tex/<m_Name>__<srcfile without ".assets">_<pathID>.png` (`extraction/intel/extract_decals.py:189-197`).
-7. Read `(W, H)` from the written PNG for `_MainTex` (`extraction/intel/extract_decals.py:199-202`). These pixel dimensions are what the atlas rect is measured against; getting them from anywhere else (a header field, a guess) desynchronises every UV.
-
-**Scoping hazard.** The per-material loader must bind the material's own asset environment to a **local name distinct from the level-loop variable**. Naming it `env` inside a nested function makes Python resolve it from the enclosing scope at call time, after the level loop has rebound `env` - so material lookups search the *level* file instead of the material's file and silently return `None`. The signature is a large "unresolved materials" count with no exception (`extraction/intel/extract_decals.py:135-140`).
+`col` is `_Color` × tint. Both are read as sRGB, Unity's convention for colour properties; the
+bytecode does not prove it.
 
 ---
 
@@ -179,405 +132,59 @@ This is **RAW Unity space**, exactly like every other instance matrix in the sce
 
 ---
 
-## 6. The projector box: axes, atlas rect, UV
+## 6. The projector box
 
-### Which axis is which
+The box spans **local X and local Z as the image plane** and projects along **local Y**. Across the
+reference map's projectors the atlas cell's aspect ratio matches |X| / |Z| about three times better
+than |X| / |Y| **[unverified]**.
 
-The box spans **local X and local Z as the image plane** and projects along **local Y**. This is *not* the XY-plane/along-Z that "decal projector" suggests, and it was measured rather than assumed (`extraction/intel/extract_decals.py:76-85`). The measurements themselves are **[unverified]**:
-
-- Across all 1,269 projectors on the reference map, the atlas cell's aspect ratio matches `|col_X| / |col_Z|` about three times better than `|col_X| / |col_Y|` - mean absolute log-ratio error **0.43 vs 1.34**.
-- The reference checkpoint's sprays sit in a box scaled `(3.53, 0.63, 1.13)` against a `469 × 149` px cell; cell aspect `3.15` versus `3.53 / 1.13 = 3.12`.
-
-Column roles in the bake (`extraction/intel/decal_project.py:172-174`):
-
-```
-ax = M[:,0]   image across   -> U
-ay = M[:,1]   projection axis (the depth/"thickness" axis)
-az = M[:,2]   image along-V
-```
-
-Half extents and unit axes (`extraction/intel/decal_project.py:175`, `:178-179`; the degenerate/oversize reject at `:176-177` sits between them - Step 2 of §7):
-
-```
-hx, hy, hz = |ax|/2, |ay|/2, |az|/2                # :175
-ux, uy, uz = ax/(2hx), ay/(2hy), az/(2hz)          # :178  unit vectors
-reach      = ‖(hx, hy, hz)‖                        # :179  box half-diagonal, for broad-phase
-```
-
-**Failure signature if you build the image plane in XY:** every decal lies on its side - words run vertically down walls, road markings stand up out of the tarmac.
-
-### Atlas rect → UV
-
-`(x1,y1,x2,y2)` are **pixels**, and `y` is measured from the texture's **BOTTOM** edge (Unity's texture convention, not the image/raster top-left convention).
-
-Clamp the authored bleed into the texture first (`extraction/intel/extract_decals.py:406-410`):
-
-```
-cx1 = max(0, x1);  cy1 = max(0, y1)
-cx2 = min(W, x2);  cy2 = min(H, y2)
-reject if cx2 <= cx1 or cy2 <= cy1
-```
-
-Then (`extraction/intel/extract_decals.py:411-417`):
-
-```
-su = (cx2 - cx1) / W        # U scale
-sv = (cy2 - cy1) / H        # V scale
-ou =  cx1 / W               # U offset
-ov =  cy1 / H               # V offset   -- NO FLIP
-```
-
-`ov` passes through **unflipped**. Applying `ov = 1 - cy2/H` selects the mirrored row band: on the reference atlas the top rows render where the game paints the bottom rows (`extraction/intel/extract_decals.py:413-416`; the confirming photograph of the real location is a field observation, **[unverified]**).
-
-### U orientation under conjugation
-
-The map's global orientation fix is a similarity conjugation, but **the bake and the assembler get their matrix from different places**:
-
-- The bake **hardcodes** `G = diag(-1, 1, 1)` (`extraction/intel/decal_project.py:21`) and applies `M' = G · M · G`, `T' = G · T`.
-- The assembler hardcodes nothing: it reads `coordinates.global_matrix` from the map config (`eft_pipeline/assemble_bevy.py:902` → `eft_pipeline/tarkmap_core/config.py:121-126`, defaulting to `diag(-1,1,1,1)` when the key is absent) and conjugates as `M' = G4 · M · G4⁻¹` (`eft_pipeline/tarkmap_core/instmath.py:15`, `:21-22`).
-
-The two agree only because the **default** `G` is its own inverse. A config that sets `coordinates.global_matrix` to anything else silently desynchronises the hardcoded bake from the assembler - no error, decals simply land in a different frame from the geometry.
-
-For the default `G` (`G = G⁻¹`, `det G = -1`), because `G e0 = -e0` while `G e1 = e1` and `G e2 = e2`:
-
-```
-M'[:,0] = -(G · M[:,0])       <-- X column reverses direction
-M'[:,1] =   G · M[:,1]
-M'[:,2] =   G · M[:,2]
-```
-
-**The flip is in X only.** So the bake's U must run *against* the conjugated box X, and V passes straight through (`extraction/intel/decal_project.py:251-255`):
-
-```
-u = 0.5 - (p · ux) / (2·hx)
-v = 0.5 + (p · uz) / (2·hz)
-```
-
-with `p` the vertex position **relative to the box centre**, in the conjugated frame. Both land in `[0,1]` because the polygon has already been clipped to the box.
-
-**Failure signature if U is read directly (`0.5 + …`):** every glyph is mirrored - the text reads backwards ("ЯATNU" for "UNTAR"). Geometry, placement and depth are all correct; only the lettering is reversed. That is diagnostic: a mirrored *image* with correct *placement* is a U-axis sign error, not a matrix error.
+- UV scale is rect size ÷ payload size, UV offset rect corner ÷ payload size, then `_MainTex_ST`. **V is not flipped**: the rect's origin and Unity's textures are both bottom-left.
+- The pack's frame mirrors X, so U runs against the box's X: `u = 0.5 - x`, `v = 0.5 + z`, with x and z in box units (-0.5..0.5). Reading U directly mirrors every glyph while placement stays right.
+- The bake hardcodes that mirror; the assembler reads `coordinates.global_matrix`. A config that changes it separates decals from geometry without an error.
 
 ---
 
-## 7. The projection bake
+## 7. What the game's shader does
 
-Emitting one flat quad at the box centre is wrong whenever the box spans surfaces at different depths: the nearer surface occludes the quad and the far half of the artwork vanishes (`extraction/intel/decal_project.py:5-7`). These decals are static, on static geometry, so the projection is evaluated **once**, offline, producing the same pixels the runtime deferred pass would.
-
-Entry point: `project_decals(dataset, decals)` (`extraction/intel/decal_project.py:91`).
-
-### Step 1 - receiver broad-phase
-
-For every non-dropped scene instance: read the mesh's **local AABB** from the OBJ's `v` lines only (cheap; most meshes are never fully parsed - `extraction/intel/decal_project.py:106-124`), conjugate the instance (`extraction/intel/decal_project.py:143-144`):
+`Decal/DeferredDecalDiffuseNormalsDynamicEditor` paints 37,461 of the 37,494 projectors. From its
+bytecode, for a G-buffer pixel at box position p (-0.5..0.5 per axis) with normal n:
 
 ```
-M3 = G · M · G          T = G · t
+d     = n . boxY                         discard where d < normalClip
+N     = sat(((d - normalClip) / (1 - normalClip))^2 * normalFade)
+e     = min(0.5 - |p|) over the three axes
+E     = e < edgeClip ? sat((e / edgeClip)^2 * edgeFade) : 1
+rgb   = texture.rgb * _Color.rgb * tint.rgb
+alpha = sat(texture.a * _Color.a * tint.a * _AlphaMultiplier * N * E)
 ```
 
-Transform the 8 local corners, take the world AABB centre and its corner radius, store as a bounding sphere (`extraction/intel/decal_project.py:145-151`).
+blended SrcAlpha / OneMinusSrcAlpha over the G-buffer albedo. Without E a projector's box shows as a
+rectangle; without the tint most dust and dirt is far too pale. The other 33 projectors (caustics and
+an "Ultra Deferred" variant) use the same formula approximately.
 
-Per decal, candidate receivers are `‖center_i − C‖ ≤ radius_i + reach` (`extraction/intel/decal_project.py:181`).
-
-**Everything in the bake happens in the conjugated frame** - both the receiver and the projector. Clipping receiver geometry against a *raw* projector matrix places the geometry in a mirrored frame; the decal lands on the correct object but leaning the opposite way to the surface it paints. That is the classic signature of a handedness flip applied to positions but not orientations (`extraction/intel/decal_project.py:138-142`).
-
-### Step 2 - box rejection
-
-Skip the decal entirely if `min(hx,hy,hz) < 1e-4` or `max(hx,hy,hz) > MAX_BOX_M = 200.0` m (`extraction/intel/decal_project.py:176-177`). A handful of authored projectors are degenerate or kilometre-scale. This `continue` increments **no counter** - see the accounting note in §11.
-
-### Step 3 - receiver gate (tight) and candidate slab (loose)
-
-Per receiver, with `rel = W − C` and box coordinates `bx = rel·ux`, `by = rel·uy`, `bz = rel·uz`:
-
-```
-touches = |bx| <= hx  AND  |by| <= hy  AND  |bz| <= hz          # tight, authored box
-```
-
-If nothing touches, the instance is not a receiver - skip it (`extraction/intel/decal_project.py:202-204`). This gate is what makes the generous depth bound below safe: the depth reach then only ever extends **along a surface the projector genuinely lands on**, never onto new geometry further down the ray.
-
-```
-inside  = |bx| <= 1.2·hx  AND  |by| <= DEPTH_REACH·hy  AND  |bz| <= 1.2·hz
-```
-
-Candidate triangles are those with **any** vertex inside (`extraction/intel/decal_project.py:205-208`). Clipping fixes the rest.
-
-### Step 4 - per-triangle facing cull
-
-```
-n = normalize(cross(v1 - v0, v2 - v0))      # skip if ‖cross‖ < 1e-12
-keep if  n · uy >= FACING_MIN (= 0.50, i.e. 60°)          # EVERY decal, no exemptions
-```
-
-(`extraction/intel/decal_project.py:308`; the constant is declared at `:43`. Earlier revisions of
-this document cited `:211-228`, which is stale.)
-
-Two independent things are being enforced:
-
-- **Sign** - the decal paints the faces the projector lands *on*. Conjugation flips the effective sense of `uy`; getting the sign wrong moves every decal to the far face of its surface. Signature: the artwork disappears from the side you are standing on and is visible only from behind the plate (`extraction/intel/decal_project.py:296-301`).
-- **Magnitude** - the cutoff stops a decal **smearing** down surfaces it only grazes. At `0.2` (78°) the artwork stretched into long streaks along angled plates and their support legs **[unverified]**. Without any cull, a box sitting on dense terrain clips thousands of invisible ground triangles (1.42 M for one level's decals **[unverified]**) and back faces get painted through (`extraction/intel/decal_project.py:27-42`, `:293-301`).
-
-**The cutoff is UNCONDITIONAL, and it was briefly not.** A revision of this code exempted feathered
-decals (`0.0 if feather else FACING_MIN`, with the constant renamed `FACING_MIN_NOFADE`) on the
-theory that a decal carrying the shader's own angle term needs no geometric approximation. The
-renderer never applied that term, so the exemption did not soften those faces, it painted them at
-full strength. It has been reverted; the story is worth reading once before anyone re-derives the
-same reasoning, in [The `vp` spelling split](#the-vp-spelling-split-and-the-cull-that-was-waived-for-it).
-
-**The remaining deviation, and it is now the only one:** the game FADES surfaces past the cutoff
-where this CUTS them. Closing it needs the blend path to multiply texture alpha by `COLOR_0.a`,
-which is a shader change, not an extraction one (`extraction/intel/decal_project.py:40-42`).
-
-### Step 5 - clip to the box (Sutherland–Hodgman)
-
-Convert the triangle to centre-relative coordinates `p = v − C`, then clip against six half-spaces (`extraction/intel/decal_project.py:237-243`), each pass keeping `dot(p, normal) <= dist` (`extraction/intel/decal_project.py:72-88`):
-
-| plane pair | distance |
-|---|---|
-| `±ux` | `hx` |
-| `±uz` | `hz` |
-| `±uy` | `hy · DEPTH_REACH` (= 2.5·hy) |
-
-Abort the triangle as soon as the polygon drops below 3 vertices.
-
-**The image rectangle (X, Z) is clipped exactly** - that is what frames the artwork. **The depth axis (Y) is deliberately generous.** Authored boxes are routinely thinner than the surface they paint: the reference checkpoint plate sits 24° off perpendicular, so its face sweeps **1.44 m** through a **0.63 m** box **[unverified]**. A hard slab clip cuts the lettering **mid-glyph** - the top or bottom of a word is sliced off along a straight line that does not follow any surface edge (`extraction/intel/decal_project.py:38-42`, `:230-236`).
-
-`DEPTH_REACH = 2.5` covers that. The source records that `4.0` was tried and let decals run down adjacent walls **[unverified]**.
-
-### Step 6 - emit vertices, UVs, winding
-
-Per clipped-polygon vertex (`extraction/intel/decal_project.py:246-255`):
-
-```
-world_pos = C + p + n · SURFACE_OFFSET_M          # SURFACE_OFFSET_M = 0.012 m
-uv        = (0.5 - (p·ux)/(2hx),  0.5 + (p·uz)/(2hz))
-```
-
-The 12 mm offset is along the **receiving surface's own normal**, not the projection axis - it must win the depth test against the exact surface it is painted on, and 12 mm is small enough to stay invisible at grazing angles (`extraction/intel/decal_project.py:23-24`).
-
-Triangulate as a fan and **derive each triangle's winding from the surface normal** (`extraction/intel/decal_project.py:256-265`):
-
-```
-for k in 1 .. len(poly)-2:
-    tn = cross(poly[k] - poly[0], poly[k+1] - poly[0])
-    emit (0, k, k+1)  if  tn · n >= 0
-    else (0, k+1, k)
-```
-
-Copying the source triangle's order is **not** sufficient - the clip can reverse a polygon. Hard-coding a flip leaves the receiving surfaces blank (all faces culled as back faces). Deriving from `n` is correct in either handedness (`extraction/intel/decal_project.py:256-259`).
-
-### Step 7 - per-decal caps
-
-- **Empty** (`len(faces) == 0`) → the decal is dropped from the output entirely (`extraction/intel/decal_project.py:267-269`).
-- **Too dense** (`len(faces) > MAX_TRIS_PER_DECAL = 4000`) → reported and skipped rather than silently doubling the pack. A projector enclosing terrain or foliage contributes an unbounded triangle count (`extraction/intel/decal_project.py:44-47`, `:340-346`). Clipping stops as soon as a decal passes the cap, since nothing of it ships.
+The decal's own normal map is not applied.
 
 ---
 
-## 8. The emitted mesh convention
+## 8. The bake
 
-### The pre-bake shared quad (`decal_quad__gen.obj`)
+`atlas project-decals` (`viewer/src/decal_project.rs`) clips each receiver's triangles to the box and
+writes `meshes/decal_bake_<i>__gen.obj` with a `.vcol.npy` beside it, lifted 12 mm off the surface.
+COLOR_0 carries what the shader needs per pixel: rgb = box position (0..1), a = the receiver's smooth
+normal along box Y mapped to 0..1. `gpu_draw.wgsl` `projected_fade()` evaluates N and E from it with
+the material's `decal` block (`normalClip`, `normalFade`, `edgeClip`, `edgeFade`, `alphaMultiplier`).
 
-Written by `write_quad` (`extraction/intel/extract_decals.py:74-94`), called **unconditionally** at `extraction/intel/extract_decals.py:109`. It is the bake's fallback as much as its opt-out: `project_decals` returns the flat-quad instances **unchanged** on two non-`EFT_DECAL_FLAT` paths - no `scene.json` (`extraction/intel/decal_project.py:96-98`, "no scene.json - cannot project; keeping flat quads") and no usable instance geometry (`extraction/intel/decal_project.py:153-155`). A pipeline that never sets `EFT_DECAL_FLAT` can still ship flat quads.
+- **Receivers** are the instances the pack draws up close: the finest level of each LOD group, no far-only stand-ins, no glass or water, which the game draws after the G-buffer.
+- **Budget.** A decal over 1,500 triangles keeps only receivers it paints at 0.01 m² per triangle or more, or at 0.002 where it paints over 5 m² of one. Floors and walls stay; small dense props lose their paint. The build prints the share of painted area left out.
+- Draw order is the payload's order, then extraction order.
+- A decal with no surface in its box ships nothing.
 
-- Four vertices in the local **XZ plane** at `y = +0.01` (z-fight guard), corners `(±0.5, ±0.5)`.
-- **X is negated** when written - the extractor OBJ convention (UnityPy `mesh.export()`: negate X, reverse winding), matching every other mesh in the dataset.
-- `vt` = the unit square `(0,0) (1,0) (1,1) (0,1)`.
-- **Both windings** are emitted (4 triangles referencing the same 4 vt) so no cull mode can hide a decal.
-
-### The baked mesh (`decal_bake_%05d__gen.obj`)
-
-Written by `extraction/intel/decal_project.py:273-285`.
-
-- Vertices are written **verbatim, with NO X negation** (`extraction/intel/decal_project.py:277-281`). They are already in the assembler's **final** frame, because the receiver was conjugated before clipping. Negating X here mirrors the decal straight back off the surface it was just fitted to.
-- The instance matrix becomes **identity** (`extraction/intel/decal_project.py:291`). This is safe under the conjugation rule because `G · I · G⁻¹ = I` - conjugating identity is identity, so the assembler's global fix is a no-op on baked decals and the world-space vertices pass through untouched.
-- `vt` values are real `[0,1]` box coordinates; face lines are `f v/vt v/vt v/vt` (`extraction/intel/decal_project.py:282-285`).
-- The submesh's face count `n` is updated to `len(faces_out)` (`extraction/intel/decal_project.py:292`).
-
-**Invariant:** *(final-space vertices) × (identity instance matrix)* must hold together. If an importer applies any global flip to the baked vertices, or the extractor negates X, the decal mirrors off its surface.
+`EFT_DECAL_TRACE=<name>` follows one projector through the extractor; `EFT_DECAL_DEBUG=1` prints
+rejects.
 
 ---
 
-## 9. Instance record schema and downstream UV composition
+## 9. Not covered
 
-One record per surviving projector (`extraction/intel/extract_decals.py:420-437`), written to `decals.json` as `{"instances": [...]}`, in the same schema as the main scene instance list so every downstream stage treats decals as ordinary geometry:
-
-```json
-{
-  "mesh": "decal_bake_00042__gen.obj",
-  "m":    [16 floats, row-major 4×4],
-  "kind": "mesh",
-  "root": "DECALS_PROJECTED",
-  "lv":   <level index>,
-  "drop": <true if the projector or any ancestor is inactive>,
-  "subs": [{
-    "tex":  "<atlas png basename>",
-    "nrm":  "<normal map basename or null>",
-    "col":  null,
-    "sh":   "p0/DeferredDecal",
-    "uv":   [su, sv, ou, ov],
-    "cut":  null,
-    "n":    <triangle count>,
-    "role": "decal"
-  }]
-}
-```
-
-`sh` is a synthetic shader tag, not read from the material. `role: "decal"` is the load-bearing field.
-
-**UV composition downstream** (`eft_pipeline/assemble_bevy.py:1002` then `:1006`):
-
-```
-uv  = uv_mesh * (su, sv) + (ou, ov)        # atlas cell selection (Unity _ST semantics)
-uv.y = 1.0 - uv.y                          # bottom-left origin -> top-left raster origin
-```
-
-Composed end to end, a baked vertex with local `v ∈ [0,1]` samples texture row (from the top):
-
-```
-row_from_top = H - (cy1 + v · (cy2 − cy1))
-```
-
-so `v = 0` (the `−uz` side of the box) reads the rect's `cy1` edge and `v = 1` (the `+uz` side) reads `cy2`. The V flip belongs **once**, at texture-fetch time, and only there.
-
-**Consumer contract.** `role: "decal"` must map to alpha **BLEND** (`eft_pipeline/assemble_bevy.py:310-311`) and to a small coplanar depth separation. The reference renderer pushes clip-space `z += 1.0e-3 · w` on the decal colour pass only (`viewer/assets/shaders/gpu_draw.wgsl:992`, `:1000-1001`) rather than using a rasterizer depth bias. The stated reason - that a depth-bias `constant` on a `Depth32Float` target scales as `constant · 2^(exponent(z)−23)` and therefore drifts with camera distance - is the shader comment's own rationale (`viewer/assets/shaders/gpu_draw.wgsl:979-982`) and is **[unverified]** here. In a Blender-style importer the equivalent is: alpha-blended material, backface culling off or winding-correct, and a **geometric** offset on top of the 12 mm this bake already applied - a path tracer has no depth bias to borrow, and a polygon offset is a rasterizer feature. `tools/blender/import_eftpack.py` uses `DECAL_LIFT = 0.006 m` (`:128`) applied per-vertex along the vertex normal, and only to the vertices used by `decal`/`water` faces (`:2135-2161`), so a mesh that mixes roles does not tear. Note that the 12 mm here is bake-time and applies to **projected** decal geometry only: roads, yard slabs and water decals are ordinary submeshes with no bake-time offset at all, so the importer's 6 mm is their only separation. See [blender-import.md](blender-import.md#coplanar-overlays-a-6-mm-lift-replaces-the-depth-push).
-
-**Normal-map albedo guard.** Some "decal" materials are bevel *normal* maps. Painting them as albedo turns every edge blue. `albedo_is_normalmap` (`eft_pipeline/assemble_bevy.py:196-207`) reduces the albedo to a single pixel - `im.convert('RGB').resize((8,8)).resize((1,1)).getpixel((0,0))` - and classifies on that pixel (`:204-205`):
-
-```
-b > 200 and abs(r-128) < 45 and abs(g-128) < 45 and b > r + 55 and b > g + 55
-```
-
-This is a **channel-relation** test, not a distance to `[128,128,255]`: it demands a strongly blue-dominant pixel with mid-grey R and G, each channel bounded independently. It runs over every `role: "decal"` submesh with a `tex` at `eft_pipeline/assemble_bevy.py:778-782`. When dropping a submesh, **mark it** (`sb['drop_nm_decal'] = True`), never remove it - a removed sub takes its `n` out of the running face cursor and shifts every later submesh's face range earlier by `n`.
-
-### The `vp` spelling split, and the cull that was waived for it
-
-**Both halves are FIXED in the working tree.** This is written down because it is the canonical
-example of the failure this whole document is organised around: two independent components, each
-locally correct, disagreeing about a spelling; nothing crashed, no validator fired, and the defect
-was invisible on every surface where the two readings happen to agree.
-
-**Half one: two producers, two spellings, one reader.** The `vp` block is written by two different
-extractors, and they did not agree on how to say "this material is a SoftCutout decal":
-
-| producer | writes | when |
-|---|---|---|
-| `extraction/unity/eft_extract_v2.py:1096-1103` | `vp["astr"]`, `vp["acut"]`, `vp["ahgt"]` - three separate scalars copied off the Unity material | only when the material AUTHORS `_AlphaStrength`, because absent (engine-default feathering) and an explicit 0 are different render paths |
-| `extraction/intel/extract_decals.py:507-510` | `vp = {"softCutout": [1.0, 0.0, 0.0]}`, already assembled, plus `featherOpacity` and `normalPower` | only for decals whose albedo carries no alpha (`opaque_albedo`), because flagging one that DOES carry a real mask would throw its shape away - a SoftCutout material's `tex.a` is read as SMOOTHNESS |
-
-`assemble_bevy._vp` recognised the first spelling and only the first. Handed the second, it returned
-the degenerate `{"layers": [], "heights": None, "blend": 1.0}` and the flag was gone. Downstream,
-`softcutout_params` keys off exactly that triple - its own doc comment says "this param IS the
-shader signature" (`viewer/src/render/gpu_driven.rs:1740-1746`) - so `MAT_FLAG_SOFTCUTOUT` was never
-set, the fragment shader fell through to the plain-blend branch, and that branch keeps the
-`tex.a * tint.a` coverage (`viewer/assets/shaders/gpu_draw.wgsl:1532`). The albedo these materials
-share has alpha extrema `(255, 255)`. **Coverage was therefore 1.0 at every texel: a decal shell
-18 mm off the plate rendering as an opaque rectangle.**
-
-Population, re-measured on `packs/interchange.eftpack/materials.json` and reproducible: 5,765
-materials, **1,731** with `role: "decal"`, 195 of those carrying a `vp` block, 117 with `softCutout`
-and **78 without**. All 78 were byte-identical `{"layers": [], "heights": null, "blend": 1.0}` with
-`alphaMode: "BLEND"`, and all 78 share one albedo, `tex/sand_tread01__sharedassets5_835.png`. That
-single-albedo fingerprint is what identifies the cause: it is exactly the alpha-less class
-`extract_decals` marks, and nothing else.
-
-The per-vertex coverage itself was never lost - `assemble_bevy.py:1024-1029` writes real `COLOR_0`
-whenever `sb['vp']` is truthy - so the data was in the pack the whole time and only the material
-flag that causes it to be sampled was missing. **The fix is to accept an explicit triple first and
-fall back to the three scalars** (`eft_pipeline/assemble_bevy.py:462-466`). The ordering is the
-point: a producer that states the final triple is stating a result, not three fields to be
-reassembled with defaults, so the explicit spelling must win rather than merely be tolerated.
-
-**Half two: the facing cull had been waived on the strength of that flag.** `decal_project` computed
-`feather = bool(_sub0.get("vp"))` and dropped the 60° cutoff for those decals
-(`0.0 if feather else FACING_MIN_NOFADE`), on the documented assumption that a decal carrying the
-shader's angle term needs no geometric approximation because "the term attenuates it exactly as the
-game does". It then baked that term per polygon into vertex alpha
-(`extraction/intel/decal_project.py:337-339`):
-
-```
-cov_tri = ((n · uy) ** normalPower * featherOpacity) ** 0.5     # sqrt, because the shader squares
-```
-
-The square root is correct and the fade is genuinely in the mesh. But **the shader only reads vertex
-alpha on the SoftCutout path**, which half one guaranteed these materials never reached. The baked
-fade was written, shipped, and never sampled, so the exemption did not soften those faces, it
-painted them at full strength. Scene-wide it put **13.3% of all baked decal faces** onto surfaces
-the projector only grazes, and near-vertical faces got rank-1 UVs: one measured receiver ran
-**19.3 m per UV repeat at 11.9:1 anisotropy**, against **6.0 and 2.2** on that same decal's own
-horizontal faces (`extraction/intel/decal_project.py:33-38`). The visible result was a vertical
-smear down grazing concrete and a hard-edged, jagged lip where the ground footprint ended.
-
-**The document was right and the code drifted.** [Step 4](#step-4---per-triangle-facing-cull) and
-invariant 7 have always stated `n · uy >= 0.50` unconditionally, and invariant 7 names the exact
-symptom the exemption produced. The cull is unconditional again and the constant is `FACING_MIN`
-once more. Two smaller disagreements in the same block are worth knowing about and are NOT bugs
-today: `normalPower` is written with a default of **3.0** (`extract_decals.py:189`, floored at 0.01)
-and read back with a default of **1.0** (`decal_project.py:242`); and a fitted `_NormalPower` of
-0.19 bottoming out at 0.60 coverage was quoted alongside this investigation but **appears nowhere in
-the repository** and could not be re-derived, so it is not recorded here as data.
-
----
-
-## 10. Invariants and failure signatures
-
-The visual signatures in this table are historical field observations recorded in the source comments; they describe what was seen when each invariant was broken and cannot be re-derived from the code **[unverified]**. The invariants themselves are code.
-
-| # | Invariant | Break it → visible signature |
-|---|---|---|
-| 1 | Image plane is local **XZ**, projection axis is local **Y** | Every decal lies on its side; words run vertically |
-| 2 | The extractor emits **raw** Unity matrices; conjugation is the assembler's job | Double flip - decals land on the mirrored side of the map |
-| 3 | The bake conjugates **both** projector and receiver (`M' = G·M·G`, `T' = G·T`) | Decal lands on the right object but leans the opposite way to the surface |
-| 4 | `u = 0.5 − (p·ux)/(2hx)` - U runs **against** the conjugated box X | **Mirrored text** ("ЯATNU" for "UNTAR"); placement otherwise perfect |
-| 5 | V passes through **unflipped** at rect→UV time; the single flip happens at fetch | Wrong atlas **row band** selected - a different word/stain of the same atlas appears |
-| 6 | `n · uy >= FACING_MIN` with the correct **sign** | Decal on the **back face** - invisible from the side you stand on, visible from behind |
-| 7 | `FACING_MIN >= 0.5` (60°), applied **unconditionally**, with no exemption for feathered decals | **Smearing**: artwork stretched into long streaks down grazing/angled surfaces and their legs. Waiving it for `vp` decals put 13.3% of baked decal faces onto grazing surfaces at full opacity - [the `vp` spelling split](#the-vp-spelling-split-and-the-cull-that-was-waived-for-it) |
-| 8 | Facing cull present at all | Thousands of invisible terrain triangles baked; back faces painted through |
-| 9 | Depth clip uses `DEPTH_REACH · hy`, not `hy` | **Letters cut mid-glyph** along a straight line that follows no surface edge |
-| 10 | `DEPTH_REACH <= ~2.5` | Decal runs off its plate and down the adjacent wall |
-| 11 | Tight `touches` gate before the loose `inside` slab | The generous depth reach finds *different* geometry further along the ray |
-| 12 | Winding derived from `n · tn`, per fan triangle | Receiving plates render **blank** (all back faces, culled) |
-| 13 | Baked verts written **without** X negation, instance matrix identity | Decal mirrors straight off the surface it was just fitted to |
-| 14 | Bake at all (vs. one flat quad at box centre) | Far half of a word **vanishes** behind the nearer of two staggered plates |
-| 15 | Payload `<iq` at offsets 16/20 (no native alignment) | Every material pathID is garbage; 100% unresolved materials |
-| 16 | Externals table indexed `[fid - 1]` | Class names and materials resolve to the wrong file; zero projectors found |
-| 17 | `read_typetree(check_read=False)` | Every MonoBehaviour throws; zero projectors found |
-| 18 | Rect accepts small negatives (`-64 <= v`) | Whole atlas families rejected as "bad payload" |
-| 19 | Material env bound to a **function-local** name | Silent mass "unresolved materials"; no exception, no traceback |
-| 20 | Submeshes are **marked**, not removed, when dropped | Later submeshes read face ranges shifted by `n`; the last submesh renders a see-through hole |
-| 21 | The bake's `G` and the assembler's `coordinates.global_matrix` are the same transform | Config override desynchronises baked decals from geometry, silently |
-| 22 | `assemble_bevy._vp` accepts BOTH `vp` spellings: an explicit `softCutout` triple and the `astr`/`acut`/`ahgt` scalars | The flag is dropped, `MAT_FLAG_SOFTCUTOUT` never sets, coverage falls back to `tex.a` = 1.0, and the decal paints its whole footprint opaque. Cost 78 of 1,731 decal materials - [the `vp` spelling split](#the-vp-spelling-split-and-the-cull-that-was-waived-for-it) |
-
----
-
-## 11. Tunables
-
-All in `extraction/intel/decal_project.py:20-42`:
-
-| constant | value | meaning |
-|---|---|---|
-| `G3` | `diag(-1, 1, 1)` | map handedness flip, **hardcoded** at `extraction/intel/decal_project.py:21`; the assembler instead reads `coordinates.global_matrix` and conjugates with `G4 @ M @ G4⁻¹` - see §6 |
-| `SURFACE_OFFSET_M` | `0.012` m | nudge along the **receiving surface normal** |
-| `MAX_BOX_M` | `200.0` m | reject degenerate/kilometre-scale authored boxes |
-| `FACING_MIN` | `0.50` (60°) | facing cutoff; also the anti-smear guard |
-| `MAX_TRIS_PER_DECAL` | `4000` | runaway guard; over-cap decals are reported and skipped |
-| `DEPTH_REACH` | `2.5` | multiplier on `hy` for the depth clip and the loose candidate slab |
-| loose slab X/Z margin | `1.2` | `extraction/intel/decal_project.py:205` |
-| degenerate-triangle epsilon | `1e-12` | `extraction/intel/decal_project.py:215` |
-| degenerate-box epsilon | `1e-4` | `extraction/intel/decal_project.py:204` |
-
-Diagnostics: `EFT_DECAL_TRACE=<GameObject name substring>` follows a single projector through every gate (`extraction/intel/extract_decals.py:332-342`); `EFT_DECAL_DEBUG=1` prints rejection reasons; `EFT_DECAL_FLAT=1` skips the bake and keeps flat quads for comparison (`extraction/intel/extract_decals.py:447`).
-
-Performance: the pack build projects in Rust. `project_decals` hands the receivers and decals to `atlas project-decals` (`viewer/src/decal_project.rs`), which writes the same files byte for byte: it reproduces the order in which numpy's kernels sum each product (OpenBLAS gemm and gemv fuse multiply-adds, `np.dot`, `np.linalg.norm` and `np.einsum` do not, measured per operation and array size), so an arithmetic change to either copy has to be made in both. On 16 logical cores it projects Lighthouse in 37 s (14 s of it reading mesh bounds from the OBJ text), Customs in 24 s, Woods in 6.8 s, Icebreaker in 4.2 s and Factory in 1.5 s; the whole stage takes 108 s on Lighthouse instead of 340, 66 s on Customs instead of 246, and every output file, `.msh` sidecars included, was byte-identical on those five maps. `EFT_DECAL_RUST=0`, a missing binary or a failed run projects in Python instead.
-
-In Python the mesh bounding-box scan and the projection run in process pools, decals in spatial groups so each worker's mesh cache stays local; the main process writes every file and keeps the decal list in input order, so the output does not depend on the worker count. `EFT_DECAL_WORKERS` sets the count (default one per logical core; `1` runs in-process). On 16 logical cores Woods projects in 105 s, Customs in 78 s, Factory in 58 s. Receivers are read through the assembler's `objio.load_obj` (its `.msh` sidecar, or a bulk parse that yields the same float32 values as `float()`, and writes the sidecar the assembler then reuses), a large receiver's world positions are kept per worker, and `_cross3` replaces `np.cross` on single triangles with the same arithmetic: the whole stage takes 262 s on Lighthouse instead of 447, 99 s on Icebreaker instead of 167, with every decal file byte-identical.
-
-Reported counters: emitted / seen / bad payloads / unresolved materials / inactive-kept (`extraction/intel/extract_decals.py:458-460`) and baked / triangles / empty / too-dense (`extraction/intel/decal_project.py:298-299`). A healthy run has `bad payloads` and `unresolved materials` both small relative to `seen`; a large `unresolved materials` count with zero exceptions is invariant #19.
-
-**The bake counters do not balance.** A decal rejected by the degenerate/oversize-box test (`extraction/intel/decal_project.py:176-177`) leaves the loop without incrementing `empty` or `heavy`, so `baked + empty + heavy` is less than the number of decals fed in, by the box-reject count. Do not use the counters to prove nothing was silently lost.
-
----
-
-## 12. Old patterns
-
-- **The header docstring of `extraction/intel/extract_decals.py:13-14` states the image spans local XY and projects along local Z.** That predates the aspect-ratio measurement. The correct convention - image plane **XZ**, projection axis **Y** - is documented with its evidence at `extraction/intel/extract_decals.py:76-85` and implemented everywhere (`extraction/intel/decal_project.py:172-174`). Trust the code, not that sentence.
-- **A dead second `G3`.** `extraction/intel/extract_decals.py:71` defines `G3 = np.diag([-1.0, 1.0, 1.0])` and nothing in that file reads it - the extractor emits raw matrices (§5). Only `extraction/intel/decal_project.py:21` has a live copy. Do not take the extractor's constant as evidence that the extractor conjugates.
-- **Flat quads.** Before the projection bake, each decal was one quad at the box centre with the shared `decal_quad__gen.obj` mesh and the projector's raw matrix. Still reachable behind `EFT_DECAL_FLAT=1` for A/B comparison, and still the automatic fallback when the bake has nothing to project against (§8). It cannot paint a decal spanning surfaces at different depths.
-- **Strict rect validation (`0 <= v <= texture size`).** Discarded authored bleed and with it whole atlas families. Replaced by the loose accept + clamp at UV time.
-- **Hard-coded winding flip on baked triangles.** Left every receiving surface blank. Replaced by per-triangle derivation from the surface normal.
+Decals that are ordinary meshes (`Sand_decal_*`, puddle atlases) are not projectors and do not pass
+through here. They can reach past the surface they lie on.
