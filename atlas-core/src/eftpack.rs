@@ -405,6 +405,18 @@ pub struct DetailMap {
     pub normal_scale: f32,
 }
 
+/// How a projected decal fades, as the game's decal shader does per pixel. The mesh's COLOR_0 is
+/// rgb = position in the projector's box (0..1), a = surface normal along its axis (-1..1 as 0..1).
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DecalFade {
+    pub normal_clip: f32,
+    pub normal_fade: f32,
+    pub edge_clip: f32,
+    pub edge_fade: f32,
+    pub alpha_multiplier: f32,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Material {
     pub id: u32,
@@ -455,6 +467,9 @@ pub struct Material {
     /// Vert-paint block (null unless this material is a Vert Paint variant).
     #[serde(default)]
     pub vp: Option<VertPaint>,
+    /// Fades of a projected decal, or null. COLOR_0 then holds their inputs: see `DecalFade`.
+    #[serde(default)]
+    pub decal: Option<DecalFade>,
     /// #6 Detail map block (rock secondary albedo/normal), or `null`/absent. See `DetailMap`.
     /// Deserializes cleanly to `None` when the field is missing or JSON null.
     #[serde(default)]

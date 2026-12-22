@@ -171,6 +171,7 @@ const MAT_FLAG_GLASS_CUBE: u32 = 16384u;  // bit14: glass_refl rgb IS the extrac
 const MAT_FLAG_PUDDLE_LUMA: u32 = 256u;   // bit8: puddle shape mask in luma(rgb), not alpha (atlas)
 const MAT_FLAG_WATER_MATTE: u32 = 512u;   // bit9: STRETCHED floor water-decal (tire marks / wet-ground) -> matte, no mirror
 const MAT_FLAG_DECAL: u32 = 1024u;        // bit10: plain surface decal; mask ALL lighting terms by texture coverage
+const MAT_FLAG_PROJECTED: u32 = 32768u;   // bit15: projected decal; `vp` + COLOR_0 give its fades (projected_fade)
 const DETAIL_HAS_ALBEDO: u32 = 1u;        // detail_flags bit0: has detail albedo texture
 const DETAIL_HAS_NORMAL: u32 = 2u;        // detail_flags bit1: has detail normal texture
 const DETAIL_UNITY_GAIN: f32 = 4.5948;    // Unity Standard detail ×2 expressed in linear space
@@ -1137,6 +1138,16 @@ fn parallax_uv(uv: vec2<f32>, dwx: vec3<f32>, dwy: vec3<f32>, dux: vec2<f32>, du
     return mix(cuv, prev, w);
 }
 
+// The angle and edge fades of the game's projected decals (Decal/DeferredDecalDiffuseNormalsDynamicEditor).
+// p = [normalClip, normalFade, edgeClip, edgeFade]; c = COLOR_0, position in the box and facing.
+fn projected_fade(p: vec4<f32>, c: vec4<f32>) -> f32 {
+    let n = max(c.a * 2.0 - 1.0 - p.x, 0.0) / max(1.0 - p.x, 1e-4);
+    let q = 0.5 - abs(c.rgb - 0.5);
+    let e = min(q.x, min(q.y, q.z));
+    let t = e / max(p.z, 1e-4);
+    return clamp(n * n * p.y, 0.0, 1.0) * select(clamp(t * t * p.w, 0.0, 1.0), 1.0, e >= p.z);
+}
+
 @fragment
 fn fragment(o: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     // B5: clamp the material index (per-vertex Uint32 from the pack) into the materials table. The
@@ -1709,7 +1720,9 @@ fn fragment(o: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f3
     // material-class distinction that the shared glass/decal branch previously lost.
     if ((m.flags & MAT_FLAG_DECAL) != 0u) {
         let col = apply_fog(lit + spec_rgb + refl_rgb + em_rgb, o.world_pos, dom.directionality);
-        return vec4<f32>(col * albedo.a, albedo.a);
+        var a = albedo.a;
+        if ((m.flags & MAT_FLAG_PROJECTED) != 0u) { a = clamp(a * projected_fade(m.vp, o.color), 0.0, 1.0); }
+        return vec4<f32>(col * a, a);
     }
     // Glass: PREMULTIPLIED. Transmission alpha scales only the DIFFUSE (lit) — the env reflection,
     // GGX glint and emissive are ADDED at full strength so a clear pane mirrors the bright overcast

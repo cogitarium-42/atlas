@@ -34,5 +34,6 @@ def sub_sig(subs):
                   # real-specular + detail-map fields (2026-07): materials differing only in spec/smoothness source
                   # or detail layering must NOT collapse (different roughness/detail textures + extras)
                   s.get('spec'), s.get('smA'), s.get('detA'), s.get('detN'), tuple(s.get('detAuv') or ()),
-                  tuple(s.get('detNuv') or ()), s.get('detAI'), s.get('detNS'))
+                  tuple(s.get('detNuv') or ()), s.get('detAI'), s.get('detNS'),
+                  tuple(sorted((s.get('decal') or {}).items())))
                  for s in (subs or []))
