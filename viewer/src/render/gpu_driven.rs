@@ -2009,7 +2009,6 @@ fn capture_select(
                 })
         })
         .collect();
-    let far_only = crate::render_bvh::ortho_far_only(pack);
 
     // Dedupe: some scenes place the same object twice and translucent copies would stack their
     // coverage. Keyed on (meshId, affine rounded to 1e-3) exactly as `select_bounded` does, and
@@ -2028,10 +2027,6 @@ fn capture_select(
         let local_extent = 0.5 * (local_hi - local_lo);
         let mut keep = Vec::with_capacity(ids.len());
         for i in ids {
-            if far_only.as_ref().is_some_and(|f| f[i as usize]) {
-                n_excl += 1;
-                continue;
-            }
             let inst = &pack.instances[i as usize];
             let a = &inst.affine;
             let m = Mat3::from_cols(
