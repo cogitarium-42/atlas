@@ -216,7 +216,9 @@ The **instance layout descriptor** is the anti-drift mechanism. The consumer res
 
 ## meshes.bin
 
-Two concatenated sections, no header: `[all interleaved vertices][all u32 indices]`. `idxOffset` is patched to `len(vertex_section) + local_index_offset` after the vertex section is final (`eft_pipeline/assemble_bevy.py:1121`; the section length `vlen` is taken at `:1119`).
+Two concatenated sections, no header: `[all interleaved vertices][all u32 indices]`. `idxOffset` is patched to `len(vertex_section) + local_index_offset` after the vertex section is final.
+
+Worker processes build the geometry (`_group_spilled`) and append it to one `spill_<pid>.bin` each in the staging directory; the main process appends the vertices to `meshes.bin` as the groups arrive in order, then the indices, and deletes the spill files. They are opened short-lived, so with memory to spare Windows never writes them to disk.
 
 Vertex record, **stride 36 B, little-endian** (`eft_pipeline/assemble_bevy.py:88`, asserted):
 
@@ -229,7 +231,7 @@ Vertex record, **stride 36 B, little-endian** (`eft_pipeline/assemble_bevy.py:88
 
 Indices are `<u4`, LOCAL to the mesh (`submesh.idxStart` is an offset within the mesh's own index run, not a global one).
 
-Per-submesh construction (`eft_pipeline/assemble_bevy.py:988`): take faces `F[f0 : f0+n]`; `f0 += n` MUST advance for skipped submeshes too, or every later submesh reads a face range shifted earlier by `n` and the last one loses its final `n` faces. UVs: `uv = uv_raw * (sx, sy) + (ox, oy)` from `_MainTex_ST`, then `uv.y = 1 - uv.y` (Unity bottom-left → PNG/wgpu top-left), in that order. Vertex dedup keys on `concat(round(pos,3), round(uv,3))` rows; smooth normals accumulate un-normalized face normals `cross(p1-p0, p2-p0)` into the deduped bins, then normalize.
+Per-submesh construction (`eft_pipeline/assemble_bevy.py:988`): take faces `F[f0 : f0+n]`; `f0 += n` MUST advance for skipped submeshes too, or every later submesh reads a face range shifted earlier by `n` and the last one loses its final `n` faces. UVs: `uv = uv_raw * (sx, sy) + (ox, oy)` from `_MainTex_ST`, then `uv.y = 1 - uv.y` (Unity bottom-left → PNG/wgpu top-left), in that order. Vertex dedup keys on `concat(round(pos,3), round(uv,3))` rows, tested once per distinct (vertex, uv) index pair; a row's first corner gives the vertex its unrounded values; smooth normals accumulate un-normalized face normals `cross(p1-p0, p2-p0)` into the deduped bins, then normalize.
 
 Bounding spheres are derived by the consumer, not shipped: center = mean of positions, radius = max distance from center, both in mesh-local space (`viewer/src/eftpack.rs:1681`).
 

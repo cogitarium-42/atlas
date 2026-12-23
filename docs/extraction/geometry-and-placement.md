@@ -453,7 +453,7 @@ There is no single default rule - read each knob's truth test before setting it,
 - `EFT_PNG_FAST` - **opt-in, off by default** (`:133-137`, "OPT-IN speed knob, NOT default"). It is read as `bool(os.environ.get("EFT_PNG_FAST"))`, so *any non-empty value enables it*, including the string `0`. Enabled it uses zlib level 1: still lossless, ~15-40 % larger output. To disable, unset the variable.
 - `EFT_TERRAIN_HOLES` - set to `0` to stop cutting terrain hole quads (`:738`). This changes geometry (§8.1: tunnels fill with solid ground), it is not a speed knob.
 
-**Assembly:** `EFT_OBJ_FASTPARSE`, `EFT_MESH_BINARY`, `EFT_ASM_VEC` - the three genuine speed knobs; disabling one selects a slower but byte-identical path. `TARKMAP_KEEP_HIDDEN` and `TARKMAP_DROP_INACTIVE` are `== "1"` **opt-ins** that change the kept instance set (`culls.py:61,67`); any other value, `0` included, does nothing.
+**Assembly:** `EFT_OBJ_FASTPARSE`, `EFT_MESH_BINARY`, `EFT_ASM_VEC` - the three genuine speed knobs; disabling one selects a slower but byte-identical path. `EFT_ASM_WORKERS=<n>` sets the worker processes (default: one per logical core; `1` = in-process), with the same output. `TARKMAP_KEEP_HIDDEN` and `TARKMAP_DROP_INACTIVE` are `== "1"` **opt-ins** that change the kept instance set (`culls.py:61,67`); any other value, `0` included, does nothing.
 
 ---
 
