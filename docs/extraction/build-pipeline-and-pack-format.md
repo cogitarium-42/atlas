@@ -138,6 +138,7 @@ Every file a pack can carry, and who writes it:
 | `colliders.bin` | assemble (if `colliders.json` present) | fixed-stride physics colliders |
 | `collider_meshes.bin` | assemble | positions f32x3, then u32 indices - POSITIONS ONLY, never rendered |
 | `lod_integrity.json` | assemble; the record is first populated in the LOD-dedup block whenever `n_dead_mesh > 0` (`eft_pipeline/assemble_bevy.py:894`), and the drew-nothing block (`:1084`) only creates it if still None, else `update()`s it; the file is emitted whenever the record is non-None (`:1379`) | `{map, dataset, probedMeshes, deadMeshes[], keptDeadFinerShell, keptNotCovered, deadMeshNote, shellsKeptByFallback, drewNothing*}` - a re-extraction work list, NOT referenced by the manifest |
+| `build/record.json` | assemble (`eft_pipeline/build_record.py`) | what the pack was built from: the Atlas commit and any modified tracked files, the dataset's path and a stat digest of its files, `--limit`, and the migrated sidecars this assembly outdated. In a subdirectory because Periscope hashes the files directly inside a pack |
 | `volume.bin` / `volume.json` / `volume_valid.bin` | `atlas bake-sh` or promoted from the warp bake | SH irradiance volume triple |
 | `nav.bin` / `nav.json` / `nav_door.bin` / `nav_blk.bin` / `nav_wallcell.bin` | `atlas bake-nav` | layered 2.5-D nav grid |
 | `grass.bin` / `grass_sidecar.json` / `grass_<Tex>.png` | `build_grass` | procedural grass field + one billboard card per kind |
@@ -150,6 +151,21 @@ Every file a pack can carry, and who writes it:
 `packs/shared/` is the map-agnostic tier, resolved pack-local → shared → cwd: `loot.json`, `tasks.json`, `grade_lut.bin` (copied by assemble when newer, `eft_pipeline/assemble_bevy.py:1390`), `nav_agents.json` (stage 1b), `icons/`, `task_images/`, plus other global catalogs.
 
 **Atomic emission** (`eft_pipeline/assemble_bevy.py:682`): assemble writes into `<pack>.building`, then at the end moves every file the staging dir LACKS out of the live pack (sidecar migration), renames the live pack to `<pack>.old`, renames staging into place, and deletes `.old` (`:1414`). The migration is unfiltered, which is exactly why stages 3/6/8 each verify FRESHNESS by mtime instead of file presence - a carried-across `nav.bin`/`gamedata.json`/`volume.bin` from the previous build is otherwise indistinguishable from a fresh one.
+
+---
+
+## Installing a pack built elsewhere
+
+A pack tried out in scratch (`assemble_bevy <map> --keep-lods --out <dir>/packs/<map>.eftpack` with `EFT_ASSETS_ROOT` at a hard-linked copy of the dataset, then `atlas bake-nav`) does not need a second build to ship:
+
+```
+python tools/install_pack.py <dir>/packs/<map>.eftpack --check    # tests only
+python tools/install_pack.py <dir>/packs/<map>.eftpack
+```
+
+The result is what building in place would have written. The scratch and the in-place pack differ in only two ways, which the tool settles: the dataset path inside `manifest.json`, `materials.json` and `lod_integrity.json`, and `sidecars.volumeVis`, null in a bare assembly until `finalize_pack_manifest` points it at the pack's `volume_valid.bin`. It carries `seaLevel` and the fingerprint stamp over from the replaced pack, copies the textures and decals the scratch decal stage exported into the shipped dataset, and leaves the replaced pack as `<pack>.old`.
+
+It refuses a candidate whose record names another commit or modified files, whose dataset differs from the shipped one outside the decal stage's output, or whose nav is older than its geometry or was baked with the baker's fallback agent (it reads `packs/shared/nav_agents.json` beside the exe or in the working directory, and says nothing when it is missing). The record does not say which `atlas.exe` baked the nav or projected the decals: build it at the same commit first.
 
 ---
 
