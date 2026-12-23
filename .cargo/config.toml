@@ -6,3 +6,11 @@
 # in this tree, including the GitHub Actions release build.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# Fast rebuilds into target/iterate/ (Cargo.toml's `iterate` profile). The linker rides on the
+# command line because a profile cannot set one, and setting it here would change release builds.
+[alias]
+iterate = [
+    "build", "--profile", "iterate", "-p", "atlas",
+    "--config", "target.x86_64-pc-windows-msvc.linker = 'rust-lld'",
+]

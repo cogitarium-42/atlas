@@ -27,7 +27,7 @@ import os
 # Files assemble_bevy itself produces. No other stage writes these.
 ASSEMBLER_OWNED = frozenset({
     'manifest.json', 'meshes.bin', 'instances.bin', 'materials.json',
-    'colliders.bin', 'collider_meshes.bin', 'lod_integrity.json'})
+    'colliders.bin', 'collider_meshes.bin', 'lod_integrity.json', 'build'})
 
 # Derived from the pack by a stage that runs AFTER the swap -> mapped to the inputs each one reads.
 # The key is the sidecar file; the value is the input set from _INPUT_SETS below.

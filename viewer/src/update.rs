@@ -5,7 +5,7 @@
 //!   * never blocks the menu from rendering (a std::thread does the blocking I/O; the main thread
 //!     polls a shared slot each frame),
 //!   * any error / timeout / non-2xx / unparseable body => `Unknown` (no modal, no nag, no spam),
-//!   * a build with no embedded git SHA (`ATLAS_GIT_SHA == "unknown"`, e.g. a tarball build) skips
+//!   * a build with no embedded git SHA (`ATLAS_GIT_SHA == "unknown"`: any but a published one) skips
 //!     the check entirely,
 //!   * panic=abort: NO unwrap/expect on the network or JSON path — every failure folds to `Unknown`.
 //! No token is ever sent (the repo is public) and nothing is reported back — it's one read.

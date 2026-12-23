@@ -86,6 +86,16 @@ panic = "abort"
 # prefixes to neutral tokens. Those flags carry the machine-specific home path, so they are computed
 # from the environment at build time and live in the build env, NOT committed here.
 
+# `cargo iterate`: an edit rebuilds in seconds, into target/iterate/. Tiles and nav bakes run at
+# release speed; loading a pack is slower, as the serial geometry loops lose inlining across the
+# 256 units. Never for a production pack, render or a published build.
+[profile.iterate]
+inherits = "release"
+incremental = true
+lto = "off"
+[profile.iterate.package.atlas]
+codegen-units = 256
+
 # Vendored bevy_render 0.17.3 with TWO functional changes, both in
 # third_party/bevy_render/src/view/window/mod.rs prepare_windows, and both turning an upstream
 # process-abort into a degraded frame. Under our release panic=abort every one of these is a silent

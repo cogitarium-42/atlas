@@ -810,6 +810,9 @@ def main():
 
     cfg = MapConfig.load(MAP)
     DS = cfg.dataset
+    from eft_pipeline import build_record as _br
+    _record = _br.collect(MAP, DS)
+    _record['limit'] = LIMIT
     scene = json.load(open(os.path.join(DS, 'scene.json'), encoding='utf-8'))
     # Projected decals (StaticDeferredDecal -> quads; extraction/intel/extract_decals.py). They
     # arrive in the SAME instance schema, so every downstream stage (culls, materials, texcache,
@@ -1570,11 +1573,14 @@ def main():
 
         with open(os.path.join(OUT, 'manifest.json'), 'w', encoding='utf-8') as _f:
             _f.write(json.dumps(manifest, indent=1, allow_nan=False))
+        _record['staleSidecars'] = [f for f in _sc.stale_sidecars(OUT, _prev_ids, _new_ids)
+                                    if f in _migrated]
+        _br.write(OUT, _record)
         os.rename(OUT, FINAL_OUT)
         if os.path.exists(old_dir):
             shutil.rmtree(old_dir)
         print(f"[bevy] pack swapped into place: {FINAL_OUT}")
-        _stale = [f for f in _sc.stale_sidecars(FINAL_OUT, _prev_ids, _new_ids) if f in _migrated]
+        _stale = _record['staleSidecars']
         if _stale:
             print(f"[bevy] WARNING: {len(_stale)} migrated sidecar(s) were baked against inputs "
                   f"that have since changed, so they describe an older world:")
