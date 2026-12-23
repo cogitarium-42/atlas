@@ -72,6 +72,10 @@ def project_decals(dataset, decals, log=print):
                  dec_clip=np.asarray([d["subs"][0]["decal"]["normalClip"] for d in decals], np.float64))
         with open(names_p, "w", encoding="utf-8") as f:
             json.dump(names, f)
+        if os.environ.get("PERF_DEC_JOB"):
+            import shutil
+            for f in (job, names_p):
+                shutil.copy(f, os.environ["PERF_DEC_JOB"])
         proc = subprocess.run([_atlas_exe(), "project-decals", dataset, "--job", job, "--names", names_p,
                                "--output", out_p], capture_output=True, text=True,
                               encoding="utf-8", errors="replace")

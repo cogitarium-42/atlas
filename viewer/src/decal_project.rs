@@ -195,6 +195,14 @@ impl Tree {
     }
 }
 
+/// PERF_DEC: thread seconds by phase: mesh load, near faces (tree), box test, normals, clip, output text.
+static SPENT: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+fn spent(k: usize, t: Instant) -> Instant {
+    let n = Instant::now();
+    SPENT[k].fetch_add((n - t).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    n
+}
+
 fn probe() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("PERF_DEC").is_some())
@@ -560,9 +568,12 @@ fn project_one(di: usize, dec: &Decal, recv: &Receivers) -> Outcome {
     let h = [hx, hy, hz];
 
     let mut parts: Vec<Part> = Vec::new();
+    // The box is |rel . u| <= h, so its corners lie along the dual basis: the same axes unless the matrix shears.
+    let det = dot(ux, cross(uy, uz));
+    let dual = [cross(uy, uz), cross(uz, ux), cross(ux, uy)].map(|d| scale(d, 1.0 / det));
     let mut near = Vec::new();
     if let Some((tree, boxes)) = &recv.tree {
-        let e: V3 = std::array::from_fn(|k| ux[k].abs() * hx + uy[k].abs() * hy + uz[k].abs() * hz);
+        let e: V3 = std::array::from_fn(|k| dual[0][k].abs() * hx + dual[1][k].abs() * hy + dual[2][k].abs() * hz);
         let q: [f32; 6] = std::array::from_fn(|k| if k < 3 { (c[k] - e[k] - 1e-3) as f32 } else { (c[k - 3] + e[k - 3] + 1e-3) as f32 });
         tree.query(boxes, &q, &mut near);
         near.sort_unstable();
@@ -571,12 +582,15 @@ fn project_one(di: usize, dec: &Decal, recv: &Receivers) -> Outcome {
     }
     for ii in near {
         let ii = ii as usize;
-        if !probe() && !(norm(sub(recv.centers[ii], c)) <= recv.radii[ii] + reach) {
+        if !(norm(sub(recv.centers[ii], c)) <= recv.radii[ii] + reach) {
             continue;
         }
+        let t = Instant::now();
         let Some(geo) = recv.mesh(recv.mesh[ii]) else { continue };
+        let t = spent(0, t);
         // The probe swaps in a small mesh of the faces near the box; every value is computed as before.
-        let few = if probe() { near_faces(&geo, &recv.m3[ii], recv.t[ii], c, [ux, uy, uz], h) } else { None };
+        let few = if probe() { near_faces(&geo, &recv.m3[ii], recv.t[ii], c, dual, h) } else { None };
+        let t = spent(1, t);
         if few.as_ref().is_some_and(Vec::is_empty) {
             continue;
         }
@@ -607,10 +621,12 @@ fn project_one(di: usize, dec: &Decal, recv: &Receivers) -> Outcome {
             continue;
         }
         let touch = tri_box_overlap(&bx, &by, &bz, faces, h);
+        let t = spent(2, t);
         if !touch.iter().any(|&t| t) {
             continue;
         }
         let normals = geo.normals();
+        let t = spent(3, t);
         let m3 = &recv.m3[ii];
         let nm = normal_matrix(m3);
         let mirror = if dot(m3[0], cross(m3[1], m3[2])) < 0.0 { -1.0 } else { 1.0 };
@@ -660,6 +676,7 @@ fn project_one(di: usize, dec: &Decal, recv: &Receivers) -> Outcome {
             part.faces += poly.len() - 2;
             part.polys.push((nrm, poly));
         }
+        spent(4, t);
         if part.faces > 0 {
             parts.push(part);
         }
@@ -667,6 +684,7 @@ fn project_one(di: usize, dec: &Decal, recv: &Receivers) -> Outcome {
     if parts.is_empty() {
         return Outcome::Empty;
     }
+    let t = Instant::now();
     let painted: f64 = parts.iter().map(|p| p.area).sum();
     if parts.iter().map(|p| p.faces).sum::<usize>() > TRI_BUDGET {
         let worth = |p: &Part| p.area / p.faces as f64;
@@ -717,6 +735,7 @@ fn project_one(di: usize, dec: &Decal, recv: &Receivers) -> Outcome {
         let (a, b, c) = (f[0] + 1, f[1] + 1, f[2] + 1);
         let _ = write!(text, "f {a}/{a} {b}/{b} {c}/{c}\n");
     }
+    spent(5, t);
     Outcome::Baked { faces: faces_out.len(), text, color, area: [kept, painted] }
 }
 
@@ -861,6 +880,7 @@ fn run(dataset: &Path, job: &Path, names: &Path, output: &Path) -> Result<()> {
         recv.tree = Some((Tree::new(&boxes), boxes));
     }
     let t_recv = t0.elapsed().as_secs_f64();
+    let ms = |k: usize| SPENT[k].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9;
     recv.world = (0..recv.centers.len()).map(|_| OnceLock::new()).collect();
     if recv.centers.is_empty() {
         bail!("no usable instance geometry");
@@ -894,7 +914,8 @@ fn run(dataset: &Path, job: &Path, names: &Path, output: &Path) -> Result<()> {
         .collect();
     let results: Vec<serde_json::Value> = results.into_iter().collect::<Result<_>>()?;
     std::fs::write(output, serde_json::to_vec(&serde_json::json!({ "results": results }))?)?;
-    eprintln!("PERF receivers ready {t_recv:.2} s");
+    eprintln!("PERF receivers ready {t_recv:.2} s; thread s: load {:.1}, tree {:.1}, box {:.1}, normals {:.1}, clip {:.1}, text {:.1}",
+        ms(0), ms(1), ms(2), ms(3), ms(4), ms(5));
     eprintln!(
         "  [decals] rust: {} decal(s), {} receiver(s); bounds {:.1} s, total {:.1} s",
         decals.len(),
@@ -902,5 +923,8 @@ fn run(dataset: &Path, job: &Path, names: &Path, output: &Path) -> Result<()> {
         t_bbox,
         t0.elapsed().as_secs_f64()
     );
+    if probe() {
+        std::mem::forget(recv);
+    }
     Ok(())
 }
