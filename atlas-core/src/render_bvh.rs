@@ -132,7 +132,7 @@ pub fn instance_tris(mesh: &ImportedMesh, inst: &GpuInstance, mut emit: impl FnM
         if inst.is_mirror() {
             ny = -ny;
         }
-        emit(Tri { a, b, c, ny, door: false, terrain: false, mat });
+        emit(Tri { a, b, c, ny, door: false, mat });
     }
 }
 
