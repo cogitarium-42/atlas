@@ -15,8 +15,7 @@ Do not push to `upstream`.
   give equal bytes. Only `scripts/build-clean.ps1` embeds a commit, for the update check of a
   published build.
 - `cargo iterate` while changing Atlas: an edit takes 7–15 s instead of about a minute, into
-  `target/iterate/atlas.exe` (four minutes the first time). Heights are identical and colours
-  within the run-to-run difference; loading a pack takes about 1 s longer.
+  `target/iterate/atlas.exe` (four minutes the first time). Tiles are identical; loading a pack takes about 1 s longer.
 
 ## Coverage probe
 
@@ -59,8 +58,6 @@ only the instances whose world AABB contains a point, so it costs the pack load:
 1. **Basement darks and water.** Colours match Blender within 1–3% on every layer of both maps
    except Factory's basement, whose translucent water is about 25% darker than Blender's
    (layer luma 59.1 against 63.2).
-2. **Run-to-run differences.** 0.0012% of pixels differ between runs (see
-   [findings](findings.md#determinism)).
 
 **Later:**
 - **Heights cost (measure first).** A capture with `heights` waits for the depth readback of
@@ -82,7 +79,7 @@ only the instances whose world AABB contains a point, so it costs the pack load:
   AG-packed normal map as RGB. Check the spots in game (e.g. world x 60.1, z 22.3); if the game
   shows no rectangle, exclude the texture as Factory excludes `Ground_SoilMuddy_decal_d`.
 - **Dirty chunks only.** Periscope's pipeline should batch only the chunks whose inputs changed.
-  That also keeps unchanged tiles byte-stable despite the run-to-run differences.
+  That also keeps unchanged tiles byte-stable.
 
 ## Results
 

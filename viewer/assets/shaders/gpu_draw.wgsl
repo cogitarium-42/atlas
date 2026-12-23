@@ -1009,7 +1009,7 @@ fn oct_decode(e: vec2<f32>) -> vec3<f32> {
 @vertex
 fn vertex(v: Vertex, @builtin(instance_index) instance_index: u32) -> VOut {
     // B5: clamp both indirections (visible[] then instances[]). @builtin(instance_index) is bounded by
-    // the indirect draw args, and visible[] entries come from cs_cull, so both are in-bounds for
+    // the indirect draw args, and visible[] entries come from cs_compact, so both are in-bounds for
     // well-formed packs (no-op); the clamp only prevents an OOB fetch (AMD garbage / NVIDIA 0) if a
     // draw arg or compaction slot were ever corrupt.
     let vi = min(instance_index, arrayLength(&visible) - 1u);

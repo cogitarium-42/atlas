@@ -17,7 +17,8 @@
 //!   * PER FRAME (render world): upload the 6 Gribb-Hartmann frustum planes (tiny
 //!     uniform); a compute node runs `cs_reset` (rewrite indirect args, zero
 //!     instance_count) then `cs_cull` (one thread/instance: sphere-vs-frustum â†’
-//!     atomicAdd instance_count, write visible[instanceBase+slot]=i). The draw is a
+//!     mark survivors), `cs_scan` and `cs_compact` (write visible[instanceBase+slot]=i in
+//!     instance order, count them in the indirect args). The draw is a
 //!     Transparent3d phase item whose render command loops
 //!     `draw_indexed_indirect` per mesh; the vertex shader fetches the affine from
 //!     the instances SSBO via `visible[instance_index]`.
@@ -170,6 +171,8 @@ const _: () = assert!(std::mem::size_of::<CullUniform>() == 224);
 
 /// Stride of one indirect draw record, in bytes.
 pub const DRAW_ARG_STRIDE: u64 = 20;
+/// Instances per `blocks` entry in gpu_cull.wgsl (`BLOCK_WORDS` words of 32).
+const CULL_BLOCK: u32 = 64 * 32;
 /// The u32 material index is written as `f32::from_bits(material_id)` so vertex_data stays a single
 /// `Vec<f32>`; the GPU reads that slot as `Uint32` and recovers the id bit-exact (a pure
 /// reinterpretation, NOT a numeric cast, which would corrupt large ids). The colour slot is
@@ -3415,6 +3418,9 @@ fn compute_cpu_blob(
                             .or_insert((a, b, fnrm, 1));
                     }
                 }
+                // Coplanar walls blend in emission order, so it must not be the map's.
+                let mut edges: Vec<_> = edges.into_iter().collect();
+                edges.sort_unstable_by_key(|(edge, _)| *edge);
                 for (_, (a, b, fnrm, cnt)) in edges {
                     if cnt == 1 {
                         side_edges.push((a, b, sm.material_id, fnrm));
@@ -4285,6 +4291,8 @@ fn poll_cpu_build(
 struct EftComputePipelines {
     reset_id: CachedComputePipelineId,
     cull_id: CachedComputePipelineId,
+    scan_id: CachedComputePipelineId,
+    compact_id: CachedComputePipelineId,
     sort_blend_id: CachedComputePipelineId,
     blend_gather_id: CachedComputePipelineId,
     cull_layout: BindGroupLayout,
@@ -4332,7 +4340,7 @@ struct EftGpuBuffers {
     /// P1 OPAQUE indirect args (multidraw over all meshes; blend-only records zeroed by cs_reset).
     /// Also drives the shadow casters (blend never casts).
     indirect: Buffer,
-    /// P2 BLEND indirect args at STATIC mesh slots — cs_cull's write target and the SOURCE for
+    /// P2 BLEND indirect args at STATIC mesh slots — cs_compact's write target and the SOURCE for
     /// `cs_blend_gather`; the phase no longer draws from it directly.
     indirect_blend: Buffer,
     /// P2 BLEND indirect args copied into DRAW ORDER each frame by `cs_blend_gather` (one record
@@ -4488,6 +4496,8 @@ fn init_gpu_pipelines(
                 storage_buffer_read_only_sized(false, None), // 7: blend mesh ids (cs_sort_blend)
                 storage_buffer_read_only_sized(false, None), // 8: blend draw order (cs_blend_gather)
                 storage_buffer_sized(false, None),           // 9: indirect BLEND, draw-sorted (rw)
+                storage_buffer_sized(false, None),           // 10: surviving instances, one bit each (rw)
+                storage_buffer_sized(false, None),           // 11: survivors per block of instances (rw)
             ),
         ),
     );
@@ -4570,14 +4580,32 @@ fn init_gpu_pipelines(
         label: Some("eft_cull".into()),
         layout: vec![cull_layout.clone(), hiz_layout.clone()],
         push_constant_ranges: vec![],
-        shader: cull_shader,
+        shader: cull_shader.clone(),
         shader_defs: vec![],
         entry_point: Some("cs_cull".into()),
+        zero_initialize_workgroup_memory: true,
+    });
+    let scan_id = pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
+        label: Some("eft_cull_scan".into()),
+        layout: vec![cull_layout.clone(), hiz_layout.clone()],
+        push_constant_ranges: vec![],
+        shader: cull_shader.clone(),
+        shader_defs: vec![],
+        entry_point: Some("cs_scan".into()),
+        zero_initialize_workgroup_memory: false,
+    });
+    let compact_id = pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
+        label: Some("eft_cull_compact".into()),
+        layout: vec![cull_layout.clone(), hiz_layout.clone()],
+        push_constant_ranges: vec![],
+        shader: cull_shader,
+        shader_defs: vec![],
+        entry_point: Some("cs_compact".into()),
         zero_initialize_workgroup_memory: false,
     });
 
     // Per-instance back-to-front ordering for transparent draws (see cs_sort_blend). Runs after
-    // cs_cull, before the main pass.
+    // cs_compact, before the main pass.
     let sort_blend_id = pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
         label: Some("eft_cull_sort_blend".into()),
         layout: vec![cull_layout.clone(), hiz_layout.clone()],
@@ -4602,6 +4630,8 @@ fn init_gpu_pipelines(
     commands.insert_resource(EftComputePipelines {
         reset_id,
         cull_id,
+        scan_id,
+        compact_id,
         sort_blend_id,
         blend_gather_id,
         cull_layout,
@@ -5460,6 +5490,22 @@ pub(crate) fn prepare_gpu_buffers(
         usage: BufferUsages::INDIRECT | BufferUsages::STORAGE,
         mapped_at_creation: false,
     });
+    // One bit per instance, whole workgroups of them, and an entry per CULL_BLOCK instances.
+    let survivor_buffers = || {
+        let buffer = |label, size| {
+            render_device.create_buffer(&BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            })
+        };
+        (
+            buffer("eft_gpu_alive", instance_total.div_ceil(64).max(1) as u64 * 8),
+            buffer("eft_gpu_alive_blocks", instance_total.div_ceil(CULL_BLOCK).max(1) as u64 * 8),
+        )
+    };
+    let (alive, alive_blocks) = survivor_buffers();
     let cull_bg = render_device.create_bind_group(
         "eft_cull_bg",
         &compute.cull_layout,
@@ -5474,6 +5520,8 @@ pub(crate) fn prepare_gpu_buffers(
             blend_ids_buf.as_entire_binding(),
             blend_order_buf.as_entire_binding(),
             indirect_blend_sorted.as_entire_binding(),
+            alive.as_entire_binding(),
+            alive_blocks.as_entire_binding(),
         )),
     );
     // ---- SHADOW CULL STREAM (multi-LOD packs): a second reset+cull over the SAME instances,
@@ -5497,7 +5545,7 @@ pub(crate) fn prepare_gpu_buffers(
             usage: BufferUsages::INDIRECT | BufferUsages::STORAGE | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        // cs_cull mirrors every survivor into the blend counter; the shadow stream never draws
+        // cs_compact mirrors every survivor into the blend counter; the shadow stream never draws
         // blend, so its writes land in this sink.
         let indirect_blend2 = render_device.create_buffer(&BufferDescriptor {
             label: Some("eft_gpu_indirect_blend_shadow_sink"),
@@ -5505,6 +5553,7 @@ pub(crate) fn prepare_gpu_buffers(
             usage: BufferUsages::INDIRECT | BufferUsages::STORAGE | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let (alive2, alive_blocks2) = survivor_buffers();
         let cull_bg2 = render_device.create_bind_group(
             "eft_cull_bg_shadow",
             &compute.cull_layout,
@@ -5521,6 +5570,8 @@ pub(crate) fn prepare_gpu_buffers(
                 // sharing the camera stream's order/sorted buffers writes nothing here.
                 blend_order_buf.as_entire_binding(),
                 indirect_blend_sorted.as_entire_binding(),
+                alive2.as_entire_binding(),
+                alive_blocks2.as_entire_binding(),
             )),
         );
         shadow_stream_parts = Some((visible2, indirect2, cull_bg2));
@@ -8275,6 +8326,7 @@ fn queue_gpu_driven(
     mut pipelines: ResMut<SpecializedRenderPipelines<EftDrawPipeline>>,
     pipeline_cache: Res<PipelineCache>,
     draw_pipeline: Option<Res<EftDrawPipeline>>,
+    compute: Option<Res<EftComputePipelines>>,
     // Gate on the GPU buffers + bind groups actually existing before adding the phase
     // item: the DrawGpuDriven render command fetches EftGpuBuffers/EftDrawBindGroup via
     // SRes (which PANICS if missing). EftDrawPipeline is inserted at RenderStartup but
@@ -8302,6 +8354,11 @@ fn queue_gpu_driven(
         return;
     }
     let draw_fn = draw_functions.read().id::<DrawGpuDriven>();
+    let compute_ready = compute.is_some_and(|c| {
+        [c.reset_id, c.cull_id, c.scan_id, c.compact_id, c.sort_blend_id, c.blend_gather_id]
+            .into_iter()
+            .all(|id| pipeline_cache.get_compute_pipeline(id).is_some())
+    });
 
     for (view, msaa) in &views {
         let Some(phase) = transparent_phases.get_mut(&view.retained_view_entity) else {
@@ -8432,7 +8489,8 @@ fn queue_gpu_driven(
         // the cache has not finished compiling draws NOTHING, silently -- the pass still queues its
         // phase items and the frame still presents, just without that geometry in it.
         let ready = |id| pipeline_cache.get_render_pipeline(id).is_some();
-        let all_ready = ready(opaque_pipeline)
+        let all_ready = compute_ready
+            && ready(opaque_pipeline)
             && ready(blend_pipeline)
             && ready(decal_depth_pipeline)
             && ready(decal_color_pipeline);
@@ -8955,7 +9013,7 @@ fn debug_read_u32s(
     out
 }
 
-// Compute node: cs_reset then cs_cull, before the main pass.
+// Compute node: cs_reset, cs_cull, cs_scan, cs_compact, before the main pass.
 // ===========================================================================
 #[derive(RenderLabel, Debug, Clone, Hash, PartialEq, Eq)]
 struct EftCullLabel;
@@ -8990,9 +9048,11 @@ impl Node for EftCullNode {
         };
         let stream = world.get_resource::<EftShadowStream>();
         let cache = world.resource::<PipelineCache>();
-        let (Some(reset), Some(cull)) = (
+        let (Some(reset), Some(cull), Some(scan), Some(compact)) = (
             cache.get_compute_pipeline(pipelines.reset_id),
             cache.get_compute_pipeline(pipelines.cull_id),
+            cache.get_compute_pipeline(pipelines.scan_id),
+            cache.get_compute_pipeline(pipelines.compact_id),
         ) else {
             return Ok(()); // pipelines still compiling
         };
@@ -9036,9 +9096,21 @@ impl Node for EftCullNode {
                 pass.dispatch_workgroups(cull_groups.0, cull_groups.1, 1);
             }
         }
-        // Third pass (its own barrier): order each BLEND mesh's survivors back-to-front. cs_cull
-        // compacts with atomics, so without this the per-instance draw order inside a transparent
-        // mesh reshuffles every frame and overlapping glass flickers with a STILL camera.
+        {
+            let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
+                label: Some("eft_cull_compact"),
+                timestamp_writes: None,
+            });
+            pass.set_bind_group(1, &hiz.bg, &[]);
+            for bg in std::iter::once(&**bg).chain(stream.map(|s| &*s.cull_bg2)) {
+                pass.set_bind_group(0, bg, &[]);
+                pass.set_pipeline(scan);
+                pass.dispatch_workgroups(1, 1, 1);
+                pass.set_pipeline(compact);
+                pass.dispatch_workgroups(cull_groups.0, cull_groups.1, 1);
+            }
+        }
+        // Last pass (its own barrier): order each BLEND mesh's survivors back-to-front.
         // cs_blend_gather rides the same pass (disjoint buffers: the sort reorders visible[], the
         // gather reads indirect_blend — both written by the PREVIOUS pass, barrier at the boundary):
         // it copies each transparent item's live record into draw order so the phase can issue

@@ -92,8 +92,8 @@ receive shading. Periscope's chunk cache does not track this variable.
   loads only the kept instances' textures and the grass whose bounding sphere reaches the box.
   For a few tiles of one place, such as Periscope's cut preview, a pack loads in seconds
   however large the map: a 40 m preview of every layer took Factory 2.3 s, Customs 2.5 s and
-  Woods 1.8 s, against 2.8, 6.8–10.9 and 12.2 s whole-map. Woods' tiles came out identical to
-  whole-map ones. On Factory and Customs the differences matched run-to-run noise.
+  Woods 1.8 s, against 2.8, 6.8–10.9 and 12.2 s whole-map. Tiles are identical to
+  whole-map ones.
 - **No loot overlay.** A capture starts with the loot layer off (`ui.rs` `LayerToggles`). The
   overlay tints each container's model orange; a whole-map batch matched all 553 of Customs'
   and drew one in a dorm preview (33 pixels) that Blender does not.
