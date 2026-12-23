@@ -492,6 +492,24 @@ def _unique_rows(key):
     return idx0, inv.ravel()
 
 
+_PROBE = os.environ.get('PERF_ASM', '')
+
+
+def _pairs(vi, ti, nt):
+    """Corners by (vertex, uv) index: each distinct pair's first corner and every corner's pair."""
+    if np.array_equal(vi, ti):
+        top = int(vi.max()) + 1
+        first = np.full(top, -1, np.int64)
+        n = len(vi)
+        first[vi[::-1]] = np.arange(n - 1, -1, -1)
+        used = np.flatnonzero(first >= 0)
+        remap = np.empty(top, np.int64); remap[used] = np.arange(len(used))
+        return first[used], remap[vi]
+    code = vi.astype(np.int64) * (nt + 1) + (ti.astype(np.int64) + 1)
+    _, first, inv = np.unique(code, return_index=True, return_inverse=True)
+    return first, inv.ravel()
+
+
 def _accumulate_normals(inv, fnr, nv):
     """Sum face-normal rows fnr (N,3) into per-unique-vertex bins `inv` -> (nv,3) f64. Byte-identical to
     `nrm = np.zeros((nv,3)); np.add.at(nrm, inv, fnr)`: np.bincount accumulates in the SAME index order and
@@ -763,6 +781,9 @@ def _group_geometry(task):
         cor = F[f0:f0 + n]; f0 += n
         vi = cor[:, :, 0].reshape(-1); ti = cor[:, :, 1].reshape(-1)
         pos = V[vi]
+        if 'u' in _PROBE and (vi >= 0).all():
+            first, pair = _pairs(vi, ti, len(VT))
+            corner_ti = ti; ti = ti[first]
         uvr = np.where(ti[:, None] >= 0, VT[np.clip(ti, 0, len(VT) - 1)], 0).astype(np.float32)
         sx, sy, ox, oy = uv_st; uvr = uvr * [sx, sy] + [ox, oy]   # BAKE Unity _ST tiling
         # V-FLIP: Unity UV origin is bottom-left; PNG rows + wgpu sampler are top-left. Baked here (textures
@@ -770,8 +791,16 @@ def _group_geometry(task):
         # the loader does NOT re-flip. Applied AFTER tiling (texture-space flip, matches Unity tex2D fetch).
         uvr[:, 1] = 1.0 - uvr[:, 1]
         fn = np.cross(pos[1::3] - pos[0::3], pos[2::3] - pos[0::3]); fnr = np.repeat(fn, 3, 0)
-        key = np.concatenate([np.round(pos, 3), np.round(uvr, 3)], 1)
-        idx0, inv = _unique_rows(key)                      # F4: structured-void 1-D unique (== np.unique axis=0)
+        if 'u' in _PROBE and (vi >= 0).all():
+            key = np.concatenate([np.round(pos[first], 3), np.round(uvr, 3)], 1)
+            some, inv = _unique_rows(key)
+            idx0 = np.full(len(some), len(vi), np.int64)
+            np.minimum.at(idx0, inv, first)
+            uvr = uvr[pair[idx0]]; inv = inv[pair]
+        else:
+            key = np.concatenate([np.round(pos, 3), np.round(uvr, 3)], 1)
+            idx0, inv = _unique_rows(key)                      # F4: structured-void 1-D unique (== np.unique axis=0)
+            uvr = uvr[idx0]
         nv = int(inv.max()) + 1
         nrm = _accumulate_normals(inv, fnr, nv)            # F4: bincount per-axis (== np.add.at, byte-identical)
         ln = np.linalg.norm(nrm, axis=1, keepdims=True); nrm = (nrm / np.where(ln > 0, ln, 1)).astype(np.float32)
@@ -785,12 +814,87 @@ def _group_geometry(task):
             col8 = np.clip(np.rint(np.clip(cc, 0.0, 1.0) * 255.0), 0, 255).astype(np.uint8)
         else:
             col8 = np.full((len(idx0), 4), 255, np.uint8)
-        emitted.append((index, pos[idx0].astype(np.float32), nrm, uvr[idx0].astype(np.float32),
+        emitted.append((index, pos[idx0].astype(np.float32), nrm, uvr.astype(np.float32),
                         inv.astype(np.uint32), col8))
     return 'ok', emitted, notes
 
 
+_spill = None
+
+
+def _group_spilled(task):
+    """_group_geometry, its packed vertices and indices appended to this worker's file: (status, [(sub, vertices,
+    indices)], notes, (file, offset, vertex bytes, index bytes), bounds)."""
+    global _spill
+    where, task = task
+    if _spill is None:
+        _spill = open(os.path.join(where, f'spill_{os.getpid()}.bin'), 'wb', buffering=0)
+    status, emitted, notes = _group_geometry(task)
+    if status != 'ok' or not emitted:
+        return status, [], notes, None, None
+    va = np.empty(sum(len(e[1]) for e in emitted), VDT)
+    idx, subs, base = [], [], 0
+    for index, pos, nrm, uv, inv, col in emitted:
+        part = va[base:base + len(pos)]
+        part['pos'] = pos; part['nrm'] = nrm; part['uv'] = uv; part['col'] = col
+        idx.append(inv + np.uint32(base)); subs.append((index, len(pos), len(inv))); base += len(pos)
+    idx = np.concatenate(idx).astype('<u4')
+    at = _spill.tell(); _spill.write(va); _spill.write(idx)
+    return status, subs, notes, (_spill.name, at, va.nbytes, idx.nbytes), (va['pos'].min(0), va['pos'].max(0))
+
+
+def _copy_ranges(job):
+    path, ranges = job
+    with open(path, 'r+b', buffering=0) as out:
+        files = {}
+        for name, at, n, to in ranges:
+            f = files.get(name) or files.setdefault(name, open(name, 'rb', buffering=0))
+            f.seek(at); out.seek(to); out.write(f.read(n))
+        for f in files.values(): f.close()
+
+
+def _collider_geom(job):
+    ds, names = job
+    counts, vb, ib = [], [], []
+    for fn in names:
+        lo = load_obj(ds, fn)
+        if not lo:
+            counts.append(None); continue
+        V = np.asarray(lo[0], np.float32).reshape(-1, 3)
+        idx = np.asarray(lo[2], np.int32)[:, :, 0].reshape(-1).astype(np.uint32)
+        if len(V) == 0 or len(idx) < 3:
+            counts.append(None); continue
+        counts.append((len(V), len(idx))); vb.append(V.tobytes()); ib.append(idx.tobytes())
+    return counts, b''.join(vb), b''.join(ib)
+
+
+def _tex_test(job):
+    ds, kind, name = job
+    t = _TexTest(ds)
+    return t.albedo_is_normalmap(name) if kind == 'nm' else t.alpha_coverage(name)
+
+
+def _obj_box(path):
+    lo = [float('inf')] * 3; hi = [float('-inf')] * 3
+    try:
+        with open(path, encoding='utf-8', errors='replace') as f:
+            for line in f:
+                if line.startswith('v '):
+                    p = line.split()
+                    for k in range(3):
+                        v = float(p[k + 1]); lo[k] = min(lo[k], v); hi[k] = max(hi[k], v)
+    except Exception:
+        return None
+    return ((hi[0] - lo[0]) ** 2 + (hi[1] - lo[1]) ** 2 + (hi[2] - lo[2]) ** 2) ** 0.5 if lo[0] <= hi[0] else None
+
+
+def _mark(what):
+    print(f'PERF {what} {time.time() - _T0:.2f}', flush=True)
+
+
 def main():
+    global _T0
+    _T0 = time.time()
     argv = sys.argv[1:]
     MAP = argv[0] if argv and not argv[0].startswith('-') else 'interchange'
     LIMIT = int(argv[argv.index('--limit') + 1]) if '--limit' in argv else 0
@@ -825,6 +929,8 @@ def main():
         except (ValueError, OSError) as e:
             print(f"[decals] decals.json unreadable ({e}) - building without projected decals")
     tex = _TexTest(DS)
+    _mark('scene')
+    pool = multiprocessing.Pool(_asm_workers()) if _PROBE and _asm_workers() > 1 else None
 
     # ---- STEP 1: structural culls (culls.Culls -- verbatim) --------------------------------------------------
     # Lazy world-diameter lookup for the oversized-INACTIVE gate: local OBJ AABB diagonal (v-lines
@@ -864,6 +970,16 @@ def main():
                 (m[8] ** 2 + m[9] ** 2 + m[10] ** 2) ** 0.5)
         return diag * s
 
+    if pool and 't' in _PROBE:
+        names = sorted({it.get('mesh') or '' for it in scene['instances'] if it.get('aih') is False} - {''})
+        md = os.path.join(DS, cfg.get('source.mesh_dir', 'meshes'))
+        _aabb_cache.update(zip(names, pool.map(_obj_box, [os.path.join(md, n) for n in names], chunksize=16)))
+        nm = sorted({sb['tex'] for it in scene['instances'] for sb in it['subs'] if sb.get('role') == 'decal' and sb.get('tex')})
+        cov = sorted({sb['tex'] for it in scene['instances'] for sb in it['subs']
+                      if sb.get('role', 'opaque') == 'opaque' and not sb.get('smA') and sb.get('tex')})
+        got = pool.map(_tex_test, [(DS, 'nm', n) for n in nm] + [(DS, 'cov', n) for n in cov], chunksize=4)
+        tex._nm.update(zip(nm, got)); tex._cov.update(zip(cov, got[len(nm):]))
+        _mark('tests')
     CULLS = Culls(cfg.get('cull'))
     inst, rep = CULLS.filter(scene['instances'], mesh_diam=_mesh_diam)
     print(f"[bevy] cull: kept {rep['kept']:,}/{rep['raw']:,} (dropped {rep['dropped']:,}; "
@@ -1080,8 +1196,16 @@ def main():
              sb.get('uv', [1, 1, 0, 0]), bool(sb.get('vp') or sb.get('decal')))
             for sb in subs]))
     workers = _asm_workers()
-    pool = multiprocessing.Pool(workers) if workers > 1 else None
-    geometry = pool.imap(_group_geometry, tasks, chunksize=8) if pool else map(_group_geometry, tasks)
+    _mark('roles')
+    pool = pool or (multiprocessing.Pool(workers) if workers > 1 else None)
+    spilled = pool and 's' in _PROBE
+    if spilled:
+        geometry = ((st, (subs, at, box), notes) for st, subs, notes, at, box in
+                    pool.imap(_group_spilled, [(OUT, t) for t in tasks], chunksize=8))
+    else:
+        geometry = pool.imap(_group_geometry, tasks, chunksize=8) if pool else map(_group_geometry, tasks)
+    ranges, vlen_s, ilen_s = [], 0, 0
+    batched = []                                           # 'i': (group index, meshId, corners, terrain)
     for gi, (mkey, (status, emitted, notes)) in enumerate(zip(groups, geometry)):
         mname = mkey[0]
         if status == 'missing':
@@ -1098,6 +1222,24 @@ def main():
         is_terrain = any((s.get('sh') or '') == 'terrain' for s in subs) or by_mesh[mkey][0].get('kind') == 'terrain'
         for note in notes:
             print(note)
+        if spilled:
+            subs_out, at, box = emitted
+            if not subs_out:
+                skip_nosubs += 1; skip_inst += len(by_mesh[mkey])
+                if len(skipped_examples) < 5: skipped_examples.append(f"{mname} (no drawable submesh)")
+                continue
+            submeshes, base, iloc = [], 0, 0
+            for index, nvs, nix in subs_out:
+                submeshes.append({"materialId": int(MF.get(subs[index])), "idxStart": iloc, "idxCount": nix})
+                base += nvs; iloc += nix
+            meshId = len(meshes_meta)
+            name, off, vb, ib = at
+            ranges.append((name, off, vb, vlen_s, ib, ilen_s))
+            meshes_meta.append({"id": meshId, "name": mname.split('__')[0], "vtxOffset": vlen_s, "vtxCount": int(base),
+                                "_idxLocal": ilen_s, "idxCount": int(iloc), "submeshes": submeshes})
+            vlen_s += vb; ilen_s += ib; utris += iloc // 3
+            batched.append((gi, meshId, _corners(*box), is_terrain))
+            continue
         pending = []
         for index, pos, nrm, uv, inv, col8 in emitted:
             pending.append({"mat": MF.get(subs[index]), "pos": pos, "nrm": nrm, "uv": uv, "inv": inv, "col": col8})
@@ -1156,7 +1298,37 @@ def main():
             print(f"[bevy]   {gi}/{len(groups)} groups  utris={utris/1e6:.1f}M  "
                   f"vbuf={len(vbuf)/1e6:.0f}MB ({time.time()-t0:.0f}s)")
 
-    if pool:
+    _mark('geometry')
+    if batched:
+        n = [len(by_mesh[groups[gi]]) for gi, *_ in batched]
+        its = [it for gi, *_ in batched for it in by_mesh[groups[gi]]]
+        M = np.array([it['m'] for it in its], np.float64).reshape(-1, 4, 4)
+        MG = M if GID else G4 @ M @ np.linalg.inv(G4)
+        M3s, Ts = MG[:, :3, :3], MG[:, :3, 3]
+        dets = np.linalg.det(M3s); sc = np.abs(M3s).max((1, 2))
+        sure = np.abs(dets) > sc ** 3 * 1e-9
+        who = np.repeat(np.arange(len(batched)), n)
+        cor = np.array([b[2] for b in batched])
+        W = cor[who] @ M3s.transpose(0, 2, 1) + Ts[:, None, :]
+        good = np.ones(len(its), bool)
+        for i in np.flatnonzero(~sure):
+            good[i] = not _degenerate(M3s[i])
+        upd_bounds(W[good].reshape(-1, 3))
+        A = MG[:, :3, :].reshape(-1, 12); mirror = dets < 0.0
+        for i, it in enumerate(its):
+            gi, meshId, _c, is_terrain = batched[who[i]]
+            if not good[i]:
+                _st, em, _n = _group_geometry(tasks[gi])
+                subs = by_mesh[groups[gi]][0]['subs']
+                bake_into(baked, [(MF.get(subs[e[0]]), e[1], e[2], e[3], e[4].reshape(-1, 3)) for e in em],
+                          MG[i].reshape(-1).tolist()); n_baked += 1; continue
+            flags = (FLAG_MIRROR if mirror[i] else 0) | (FLAG_TERRAIN if is_terrain else 0) | (
+                FLAG_INACTIVE if it.get('oversize_inactive') else 0)
+            L = it.get('lod'); lg, li = (L['g'], L['i']) if L else (-1, -1)
+            inst_records.append((A[i], meshId, int(lg), int(li), rid(it.get('root') or ''), flags,
+                                 _fold32(it.get('par')), _fold32(it.get('par2')), int(it.get('lv') or 0)))
+        _mark('instances')
+    if pool and not _PROBE:
         pool.close(); pool.join()
 
     if skip_missing or skip_nofaces or skip_nosubs:
@@ -1185,8 +1357,8 @@ def main():
             upd_bounds(pos)
         mesh_va = np.concatenate(va_parts); mesh_idx = np.concatenate(idx_parts).astype('<u4')
         meshId = len(meshes_meta)
-        vtx_off = len(vbuf); vbuf += mesh_va.tobytes()
-        idx_off_local = len(ibuf); ibuf += mesh_idx.tobytes()
+        vtx_off = vlen_s + len(vbuf); vbuf += mesh_va.tobytes()
+        idx_off_local = ilen_s + len(ibuf); ibuf += mesh_idx.tobytes()
         meshes_meta.append({"id": meshId, "name": "baked_world",
                             "vtxOffset": vtx_off, "vtxCount": int(base),
                             "_idxLocal": idx_off_local, "idxCount": int(len(mesh_idx)),
@@ -1198,15 +1370,33 @@ def main():
               f"({len(submeshes)} submeshes)")
 
     # ---- patch idxOffset (absolute into meshes.bin = after the whole vertex section) and write meshes.bin ----
-    vlen = len(vbuf)
+    vlen = vlen_s + len(vbuf)
     for m in meshes_meta:
         m["idxOffset"] = vlen + m.pop("_idxLocal")
     with open(os.path.join(OUT, 'meshes.bin'), 'wb') as fh:
-        fh.write(vbuf); fh.write(ibuf)
+        if ranges:
+            fh.truncate(vlen + ilen_s + len(ibuf))
+            fh.seek(vlen_s); fh.write(vbuf); fh.seek(vlen + ilen_s); fh.write(ibuf)
+        else:
+            fh.write(vbuf); fh.write(ibuf)
+    if ranges:
+        jobs, some, size = [], [], 0
+        for name, off, vb, vto, ib, ito in ranges:
+            some += [(name, off, vb, vto), (name, off + vb, ib, vlen + ito)]; size += vb + ib
+            if size > 32 << 20:
+                jobs.append((os.path.join(OUT, 'meshes.bin'), some)); some, size = [], 0
+        if some: jobs.append((os.path.join(OUT, 'meshes.bin'), some))
+        pool.map(_copy_ranges, jobs, chunksize=1)
+    _mark('meshes')
 
     # ---- write instances.bin ---------------------------------------------------------------------------------
     ia = np.zeros(len(inst_records), IDT)
-    for i, (aff, mid, lg, li, rt, fl, pr, pr2, lvv) in enumerate(inst_records):
+    if 'i' in _PROBE and inst_records:
+        cols = list(zip(*inst_records))
+        ia['affine'] = np.array(cols[0], np.float64)
+        for k, name in enumerate(('meshId', 'lodGroup', 'lodIndex', 'rootId', 'flags', 'par', 'par2', 'lv'), 1):
+            ia[name] = np.array(cols[k], np.int64).astype(IDT[name])
+    for i, (aff, mid, lg, li, rt, fl, pr, pr2, lvv) in enumerate(() if 'i' in _PROBE else inst_records):
         ia['affine'][i] = aff; ia['meshId'][i] = mid; ia['lodGroup'][i] = lg
         ia['lodIndex'][i] = li; ia['rootId'][i] = rt; ia['flags'][i] = fl
         ia['par'][i] = pr; ia['par2'][i] = pr2; ia['lv'][i] = lvv
@@ -1278,6 +1468,39 @@ def main():
 
         crecs = []
         n_nomesh = 0
+        if pool and 'c' in _PROBE:
+            names = list(dict.fromkeys(c.get('mesh') or '' for c in craw if COL_KINDS.get(c.get('t')) == 3))
+            step = 256
+            blocks = [names[k:k + step] for k in range(0, len(names), step)]
+            for some, (counts, vb, ib) in zip(blocks, pool.imap(_collider_geom, [(DS, b) for b in blocks])):
+                cvbuf += vb; cibuf += ib
+                for fn, got in zip(some, counts):
+                    if got is None:
+                        cmesh_id[fn] = -1; continue
+                    cmesh_id[fn] = len(collider_meshes_meta)
+                    collider_meshes_meta.append({"id": cmesh_id[fn], "name": fn, "vtxOffset": cverts * 12,
+                                                 "vtxCount": got[0], "_idxLocal": cidx * 4, "idxCount": got[1]})
+                    cverts += got[0]; cidx += got[1]
+            _mark('collider meshes')
+            keep = []
+            for c in craw:
+                kind = COL_KINDS.get(c.get('t'))
+                if kind is None: continue
+                if kind == 3 and cmesh_id[c.get('mesh') or ''] < 0:
+                    n_nomesh += 1; continue
+                keep.append((c, kind))
+            M = np.array([c['m'] for c, _ in keep], np.float64).reshape(-1, 4, 4)
+            MG = M if GID else G4 @ M @ np.linalg.inv(G4)
+            neg = np.linalg.det(MG[:, :3, :3]) < 0; A = MG[:, :3, :].reshape(-1, 12)
+            C = (G3 @ np.array([c.get('c') or [0, 0, 0] for c, _ in keep], np.float64)[:, :, None])[:, :, 0]
+            for i, (c, kind) in enumerate(keep):
+                flags = ((COL_TRIGGER if c.get('trig') else 0) | (COL_NAVIGNORE if c.get('nav_ignore') else 0)
+                         | (COL_VISIBLE if c.get('vis') else 0) | (COL_MIRROR if neg[i] else 0))
+                shape = (c.get('s') or [1, 1, 1]) if kind == 0 else [c.get('r', 0.5), 0.0, 0.0] if kind == 1 else (
+                    [c.get('r', 0.5), c.get('h', 2.0), float(c.get('d', 1))] if kind == 2 else [0.0, 0.0, 0.0])
+                crecs.append((A[i], kind, cmesh_id[c.get('mesh') or ''] if kind == 3 else -1, C[i], shape,
+                              int(c.get('lyr', 0)), flags))
+            craw = []
         for c in craw:
             kind = COL_KINDS.get(c.get('t'))
             if kind is None:
@@ -1322,7 +1545,11 @@ def main():
             crecs.append((aff, kind, mid, ctr, shape, int(c.get('lyr', 0)), flags))
 
         ca = np.zeros(len(crecs), CDT)
-        for i, (aff, kind, mid, ctr, shp, lyr, fl) in enumerate(crecs):
+        if 'c' in _PROBE and crecs:
+            cols = list(zip(*crecs))
+            for name, col in zip(('affine', 'kind', 'meshId', 'center', 'shape', 'layer', 'flags'), cols):
+                ca[name] = np.array(col, np.float64 if name in ('affine', 'center', 'shape') else np.int64).astype(CDT[name].base)
+        for i, (aff, kind, mid, ctr, shp, lyr, fl) in enumerate(() if 'c' in _PROBE else crecs):
             ca['affine'][i] = aff; ca['kind'][i] = kind; ca['meshId'][i] = mid
             ca['center'][i] = ctr; ca['shape'][i] = shp; ca['layer'][i] = lyr; ca['flags'][i] = fl
         with open(os.path.join(OUT, 'colliders.bin'), 'wb') as fh:
@@ -1339,6 +1566,12 @@ def main():
               f"{(len(cvbuf)+len(cibuf))/1e6:.1f} MB geom ({time.time()-tC:.0f}s)"
               + (f"; {n_nomesh:,} mesh colliders dropped (OBJ missing)" if n_nomesh else ""))
 
+    _mark('colliders')
+    if pool and _PROBE:
+        pool.close(); pool.join()
+        for f in os.listdir(OUT):
+            if f.startswith('spill_'): os.remove(os.path.join(OUT, f))
+        _mark('pool closed')
     # ---- LOD groups (conjugated centers) for runtime screen-height LOD ---------------------------------------
     lod_groups = []
     for grp in scene.get('lodGroups', []):

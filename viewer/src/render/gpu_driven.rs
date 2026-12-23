@@ -1687,6 +1687,8 @@ pub fn gpu_fallback_relaunch(
 /// False until the first frame that has them all. Reset on a map swap, where the specialized
 /// cache is dropped and every pipeline is compiled again.
 pub static DRAW_PIPELINES_READY: AtomicBool = AtomicBool::new(false);
+/// The map epoch the resident GPU buffers were built for.
+pub static BUILT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Marker for the camera whose frustum drives the GPU cull. Extracted so the render
 /// world can pick THE player view out of Bevy's multiple ExtractedViews â€” otherwise
@@ -3143,10 +3145,13 @@ fn compute_cpu_blob(
     let mut glass_wall_quads = 0usize;
     let mut glass_wall_meshes = 0usize;
 
-    for (mi, m) in pack.manifest.meshes.iter().enumerate() {
-        let inst_ids = &by_mesh[mi];
-        if inst_ids.is_empty() {
-            continue; // orphan mesh â€” nothing references it
+    let sort_edges = std::env::var_os("PERF_SORT_EDGES").is_some();
+    // Geometry of one mesh appended to the given buffers: the wall vertices and indices added.
+    let geom_of = |mi: usize, vertex_data: &mut Vec<f32>, index_data: &mut Vec<u32>, vert_mat: &mut Vec<u32>,
+                   vert_uv: &mut Vec<[f32; 2]>| -> Option<(u32, u32)> {
+        let m = &pack.manifest.meshes[mi];
+        if by_mesh[mi].is_empty() {
+            return None; // orphan mesh â€” nothing references it
         }
         // --- fused raw->GPU encode: slice this mesh's interleaved vertex + index bytes directly
         // out of meshes.bin (== the old vertex_bytes(m)/index_bytes(m)) and validate the byte
@@ -3160,16 +3165,16 @@ fn compute_cpu_blob(
                 "gpu-driven: mesh {} '{}' skipped: byte range out of bounds",
                 m.id, m.name
             );
-            continue;
+            return None;
         }
         if n == 0 || ni == 0 {
-            continue;
+            return None;
         }
         let vb = &mbin[m.vtx_offset as usize..vtx_end];
         let ib = &mbin[m.idx_offset as usize..idx_end];
 
         // --- geometry into the global vertex/index buffers (offsets we own) ---
-        let base_vertex = vtx_cursor as i32;
+        
 
         // Append this mesh's (mesh-local) indices straight from bytes; borrow them back for the
         // per-vertex material scatter + puddle detection (identical to reading geom.indices).
@@ -3415,6 +3420,10 @@ fn compute_cpu_blob(
                             .or_insert((a, b, fnrm, 1));
                     }
                 }
+                let mut edges: Vec<_> = edges.into_iter().collect();
+                if sort_edges {
+                    edges.sort_unstable_by_key(|e| e.0);
+                }
                 for (_, (a, b, fnrm, cnt)) in edges {
                     if cnt == 1 {
                         side_edges.push((a, b, sm.material_id, fnrm));
@@ -3485,6 +3494,90 @@ fn compute_cpu_blob(
             extra_v += 4;
             extra_i += 6;
         }
+        Some((extra_v, extra_i))
+    };
+    // PERF_BLOB_PAR: glass meshes first (their size is only known once built), then every mesh in place.
+    let par_extra: Option<Vec<Option<(u32, u32)>>> = crate::eftpack::perf_par().then(|| {
+        use rayon::prelude::*;
+        const VF: usize = DRAW_VERTEX_STRIDE as usize / 4;
+        let meshes = &pack.manifest.meshes;
+        let glass: Vec<Option<(Option<(u32, u32)>, Vec<f32>, Vec<u32>)>> = meshes
+            .par_iter()
+            .enumerate()
+            .map(|(mi, m)| {
+                let is = !by_mesh[mi].is_empty() && m.submeshes.iter().any(|sm| {
+                    materials_gpu.get(sm.material_id as usize)
+                        .is_some_and(|mt| mt.flags & (MAT_FLAG_GLASS_MASK | MAT_FLAG_GLASS_TRS) != 0)
+                });
+                is.then(|| {
+                    let (mut v, mut i) = (Vec::new(), Vec::new());
+                    let r = geom_of(mi, &mut v, &mut i, &mut Vec::new(), &mut Vec::new());
+                    (r, v, i)
+                })
+            })
+            .collect();
+        let mut extra = Vec::with_capacity(meshes.len());
+        let mut at = Vec::with_capacity(meshes.len());
+        let (mut v, mut i) = (0usize, 0usize);
+        for (mi, m) in meshes.iter().enumerate() {
+            let e = match &glass[mi] {
+                Some((r, _, _)) => *r,
+                None => {
+                    let (n, ni) = (m.vtx_count as usize, m.idx_count as usize);
+                    let fits = m.vtx_offset as usize + n * vstride <= blen && m.idx_offset as usize + ni * 4 <= blen;
+                    (!by_mesh[mi].is_empty() && n > 0 && ni > 0 && fits).then_some((0, 0))
+                }
+            };
+            at.push((v, i));
+            if let Some((ev, ei)) = e {
+                v += (m.vtx_count as usize + ev as usize) * VF;
+                i += m.idx_count as usize + ei as usize;
+            }
+            extra.push(e);
+        }
+        struct P<T>(*mut T);
+        unsafe impl<T> Sync for P<T> {}
+        vertex_data.reserve(v);
+        index_data.reserve(i);
+        let (vp, ip) = (P(vertex_data.as_mut_ptr()), P(index_data.as_mut_ptr()));
+        let (vp, ip) = (&vp, &ip);
+        (0..meshes.len()).into_par_iter().with_min_len(8).for_each_init(
+            || (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+            |(lv, li, lm, lu), mi| {
+                let (Some(_), (av, ai)) = (extra[mi], at[mi]) else { return };
+                let (sv, si): (&[f32], &[u32]) = match &glass[mi] {
+                    Some((_, v, i)) => (v, i),
+                    None => {
+                        lv.clear();
+                        li.clear();
+                        geom_of(mi, lv, li, lm, lu);
+                        (lv, li)
+                    }
+                };
+                // SAFETY: the prefix sums give every mesh its own range of the reserved buffers.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(sv.as_ptr(), vp.0.add(av), sv.len());
+                    std::ptr::copy_nonoverlapping(si.as_ptr(), ip.0.add(ai), si.len());
+                }
+            },
+        );
+        unsafe {
+            vertex_data.set_len(v);
+            index_data.set_len(i);
+        }
+        extra
+    });
+    let t_par = build_t0.elapsed();
+
+    for (mi, m) in pack.manifest.meshes.iter().enumerate() {
+        let inst_ids = &by_mesh[mi];
+        let extra = match &par_extra {
+            Some(e) => e[mi],
+            None => geom_of(mi, &mut vertex_data, &mut index_data, &mut vert_mat, &mut vert_uv),
+        };
+        let Some((extra_v, extra_i)) = extra else { continue };
+        let (n, ni) = (m.vtx_count as usize, m.idx_count as usize);
+        let base_vertex = vtx_cursor as i32;
         glass_wall_quads += (extra_i / 6) as usize;
         if extra_i > 0 {
             glass_wall_meshes += 1;
@@ -4055,8 +4148,22 @@ fn compute_cpu_blob(
     // is a real check (not an assumption about the pack): any pack with a >64Ki-vertex mesh simply
     // stays on u32.
     let index_count = index_data.len();
-    let index_u16 = index_data.iter().copied().max().is_none_or(|m| m < 65_536);
-    let mut index_bytes: Vec<u8> = if index_u16 {
+    let par = crate::eftpack::perf_par();
+    let index_u16 = if par {
+        use rayon::prelude::*;
+        index_data.par_iter().copied().max().is_none_or(|m| m < 65_536)
+    } else {
+        index_data.iter().copied().max().is_none_or(|m| m < 65_536)
+    };
+    let t_tail = build_t0.elapsed();
+    let mut index_bytes: Vec<u8> = if index_u16 && par {
+        use rayon::prelude::*;
+        let mut b = vec![0u8; index_count * 2];
+        b.par_chunks_mut(2 << 20).zip(index_data.par_chunks(1 << 20)).for_each(|(o, i)| {
+            o.chunks_exact_mut(2).zip(i).for_each(|(o, i)| o.copy_from_slice(&(*i as u16).to_le_bytes()));
+        });
+        b
+    } else if index_u16 {
         let mut b = Vec::with_capacity(index_count * 2 + 2);
         for &i in &index_data {
             b.extend_from_slice(&(i as u16).to_le_bytes());
@@ -4078,6 +4185,12 @@ fn compute_cpu_blob(
         index_bytes.len() as f64 / 1048576.0,
         if index_u16 { " (halved; all meshes < 64Ki verts)" } else { " (a mesh exceeds 64Ki verts)" },
     );
+    eprintln!("PERF blob: geometry {:.0} ms, tables {:.0}, to index {:.0}, index {:.0}, all {:.0}",
+        ms(t_par - t_mats), ms(t_geo - t_par), ms(t_tail - t_geo), ms(build_t0.elapsed() - t_tail), ms(build_t0.elapsed()));
+    if std::env::var_os("PERF_DROP_PACK").is_some() {
+        // SAFETY: an ortho batch has no other reader of the mesh bytes once the blob exists.
+        unsafe { pack.meshes_bin.release() };
+    }
     drop(index_data); // the wide staging copy is dead now — free it before the upload
     // Loot-glow model match (loot.rs overlay): join the game's own LootableContainer records to
     // the GPU instances built above by PREFAB ANCESTRY (see match_loot_models). LOD shells join
@@ -5089,7 +5202,11 @@ pub(crate) fn prepare_gpu_buffers(
         // this frame (write_buffer chunks are 4-byte aligned — whole f32/u32 records). One vtx +
         // one idx chunk per frame overlaps the texture window, so the finalize frame no longer does
         // a big one-shot memcpy. GEO_CHUNK is per-buffer per-frame.
-        const GEO_CHUNK: usize = 16 * 1024 * 1024;
+        static GEO: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        #[allow(non_snake_case)]
+        let GEO_CHUNK = *GEO.get_or_init(|| {
+            std::env::var("PERF_GEO_CHUNK_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(16usize) << 20
+        });
         {
             let g = &mut bs.geo;
             if g.vtx_cursor < g.vtx_total {
@@ -6399,6 +6516,7 @@ pub(crate) fn prepare_gpu_buffers(
         sh_nx, sh_ny, sh_nz
     );
 
+    BUILT_EPOCH.store(epoch, Ordering::Relaxed);
     commands.insert_resource(EftGpuBuffers {
         grass_mesh_range: cpu.grass_mesh_range,
         grass_omitted: upload_plan.omit_grass,

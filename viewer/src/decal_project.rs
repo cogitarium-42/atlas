@@ -137,13 +137,90 @@ fn conjugate(m: &[f64]) -> (M3, V3) {
     (m3, [gemv(G3[0], t), gemv(G3[1], t), gemv(G3[2], t)])
 }
 
+/// PERF_DEC: median-split tree over boxes, answering which of them meet a box.
+struct Tree {
+    /// Bounds, then (first, count) of `order` for a leaf or (right child, 0).
+    nodes: Vec<([f32; 6], u32, u32)>,
+    order: Vec<u32>,
+}
+
+impl Tree {
+    fn new(boxes: &[[f32; 6]]) -> Self {
+        let mut t = Tree { nodes: Vec::new(), order: (0..boxes.len() as u32).collect() };
+        if !boxes.is_empty() {
+            t.split(boxes, 0, boxes.len());
+        }
+        t
+    }
+    fn split(&mut self, boxes: &[[f32; 6]], a: usize, b: usize) {
+        let mut bb = [f32::INFINITY, f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+        for &i in &self.order[a..b] {
+            for k in 0..3 {
+                bb[k] = bb[k].min(boxes[i as usize][k]);
+                bb[k + 3] = bb[k + 3].max(boxes[i as usize][k + 3]);
+            }
+        }
+        let at = self.nodes.len();
+        self.nodes.push((bb, a as u32, (b - a) as u32));
+        if b - a <= 8 {
+            return;
+        }
+        let axis = (0..3).max_by(|&i, &j| (bb[i + 3] - bb[i]).total_cmp(&(bb[j + 3] - bb[j]))).unwrap();
+        let mid = (a + b) / 2;
+        self.order[a..b].select_nth_unstable_by(mid - a, |&i, &j| {
+            let c = |i: u32| boxes[i as usize][axis] + boxes[i as usize][axis + 3];
+            c(i).total_cmp(&c(j))
+        });
+        self.split(boxes, a, mid);
+        let right = self.nodes.len() as u32;
+        self.split(boxes, mid, b);
+        self.nodes[at].1 = right;
+        self.nodes[at].2 = 0;
+    }
+    fn query(&self, boxes: &[[f32; 6]], q: &[f32; 6], out: &mut Vec<u32>) {
+        let meets = |b: &[f32; 6]| (0..3).all(|k| b[k] <= q[k + 3] && b[k + 3] >= q[k]);
+        let mut stack = if self.nodes.is_empty() { vec![] } else { vec![0u32] };
+        while let Some(i) = stack.pop() {
+            let (bb, first, n) = &self.nodes[i as usize];
+            if !meets(bb) {
+                continue;
+            }
+            if *n == 0 {
+                stack.push(i + 1);
+                stack.push(*first);
+            } else {
+                out.extend(self.order[*first as usize..(*first + *n) as usize].iter().filter(|&&j| meets(&boxes[j as usize])));
+            }
+        }
+    }
+}
+
+fn probe() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("PERF_DEC").is_some())
+}
+
 struct Mesh {
     verts: Vec<[f32; 3]>,
     faces: Vec<[u32; 3]>,
     normals: OnceLock<Vec<V3>>,
+    tree: OnceLock<(Tree, Vec<[f32; 6]>)>,
 }
 
 impl Mesh {
+    fn tree(&self) -> &(Tree, Vec<[f32; 6]>) {
+        self.tree.get_or_init(|| {
+            let boxes: Vec<[f32; 6]> = self.faces.iter().map(|f| {
+                let v = f.map(|i| self.verts[i as usize]);
+                std::array::from_fn(|k| {
+                    let c = |i: usize| v[i][k % 3];
+                    if k < 3 { c(0).min(c(1)).min(c(2)) } else { c(0).max(c(1)).max(c(2)) }
+                })
+            }).collect();
+            (Tree::new(&boxes), boxes)
+        })
+    }
+
     /// Area-weighted vertex normals. The extractor keeps Unity's vertices, which are split at
     /// hard edges, so these follow the mesh's own smoothing.
     fn normals(&self) -> &[V3] {
@@ -171,6 +248,7 @@ struct Receivers {
     centers: Vec<V3>,
     radii: Vec<f64>,
     world: Vec<OnceLock<Arc<Vec<V3>>>>,
+    tree: Option<(Tree, Vec<[f32; 6]>)>,
 }
 
 impl Receivers {
@@ -221,6 +299,7 @@ fn load_mesh(path: &Path) -> Option<Arc<Mesh>> {
                 verts: parsed.verts,
                 faces: parsed.faces.iter().map(|f| [f[0][0] as u32, f[1][0] as u32, f[2][0] as u32]).collect(),
                 normals: OnceLock::new(),
+                tree: OnceLock::new(),
             }
         }
     };
@@ -256,7 +335,7 @@ fn read_msh(path: &Path, stamp: (i64, i64)) -> Option<Mesh> {
         let o = o2 + i * 24;
         [u32_at(o) as u32, u32_at(o + 8) as u32, u32_at(o + 16) as u32]
     });
-    Some(Mesh { verts: verts.collect(), faces: faces.collect(), normals: OnceLock::new() })
+    Some(Mesh { verts: verts.collect(), faces: faces.collect(), normals: OnceLock::new(), tree: OnceLock::new() })
 }
 
 struct ParsedObj {
@@ -440,6 +519,29 @@ fn tri_box_overlap(bx: &[f64], by: &[f64], bz: &[f64], faces: &[[u32; 3]], h: V3
     ok
 }
 
+/// Faces of a receiver whose box, in the mesh's own space, meets the decal's: a superset of those the exact test keeps.
+fn near_faces(geo: &Mesh, m3: &M3, t: V3, c: V3, axes: [V3; 3], h: V3) -> Option<Vec<u32>> {
+    let det = dot(m3[0], cross(m3[1], m3[2]));
+    let size = norm(m3[0]).max(norm(m3[1])).max(norm(m3[2]));
+    if !(det.abs() > 1e-6 * size * size * size) {
+        return None;
+    }
+    let inv = [cross(m3[1], m3[2]), cross(m3[2], m3[0]), cross(m3[0], m3[1])].map(|r| scale(r, 1.0 / det));
+    // inverse = columns `inv`
+    let back = |p: V3| -> V3 { std::array::from_fn(|k| inv[0][k] * p[0] + inv[1][k] * p[1] + inv[2][k] * p[2]) };
+    let mid = back(sub(c, t));
+    let half: V3 = std::array::from_fn(|k| (0..3).map(|a| (back(axes[a])[k] * h[a]).abs()).sum::<f64>());
+    let q: [f32; 6] = std::array::from_fn(|k| {
+        let pad = 1e-4 + 1e-5 * (mid[k % 3].abs() + half[k % 3]);
+        if k < 3 { (mid[k] - half[k] - pad) as f32 } else { (mid[k - 3] + half[k - 3] + pad) as f32 }
+    });
+    let (tree, boxes) = geo.tree();
+    let mut out = Vec::new();
+    tree.query(boxes, &q, &mut out);
+    out.sort_unstable();
+    Some(out)
+}
+
 fn project_one(di: usize, dec: &Decal, recv: &Receivers) -> Outcome {
     let (md, c) = conjugate(&dec.m);
     let ax = [md[0][0], md[1][0], md[2][0]];
@@ -458,12 +560,37 @@ fn project_one(di: usize, dec: &Decal, recv: &Receivers) -> Outcome {
     let h = [hx, hy, hz];
 
     let mut parts: Vec<Part> = Vec::new();
-    for ii in 0..recv.centers.len() {
-        if !(norm(sub(recv.centers[ii], c)) <= recv.radii[ii] + reach) {
+    let mut near = Vec::new();
+    if let Some((tree, boxes)) = &recv.tree {
+        let e: V3 = std::array::from_fn(|k| ux[k].abs() * hx + uy[k].abs() * hy + uz[k].abs() * hz);
+        let q: [f32; 6] = std::array::from_fn(|k| if k < 3 { (c[k] - e[k] - 1e-3) as f32 } else { (c[k - 3] + e[k - 3] + 1e-3) as f32 });
+        tree.query(boxes, &q, &mut near);
+        near.sort_unstable();
+    } else {
+        near = (0..recv.centers.len() as u32).collect();
+    }
+    for ii in near {
+        let ii = ii as usize;
+        if !probe() && !(norm(sub(recv.centers[ii], c)) <= recv.radii[ii] + reach) {
             continue;
         }
         let Some(geo) = recv.mesh(recv.mesh[ii]) else { continue };
-        let w = recv.world(ii, &geo);
+        // The probe swaps in a small mesh of the faces near the box; every value is computed as before.
+        let few = if probe() { near_faces(&geo, &recv.m3[ii], recv.t[ii], c, [ux, uy, uz], h) } else { None };
+        if few.as_ref().is_some_and(Vec::is_empty) {
+            continue;
+        }
+        let few_faces: Vec<[u32; 3]>;
+        let corners: Vec<u32>;
+        let (w, faces, whole) = match &few {
+            Some(f) => {
+                corners = f.iter().flat_map(|&i| geo.faces[i as usize]).collect();
+                few_faces = (0..f.len() as u32).map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect();
+                let v: Vec<[f32; 3]> = corners.iter().map(|&i| geo.verts[i as usize]).collect();
+                (Arc::new(place(&v, &recv.m3[ii], recv.t[ii])), &few_faces, Some(&corners))
+            }
+            None => (recv.world(ii, &geo), &geo.faces, None),
+        };
         let one = w.len() == 1;
         let rowdot = |r: V3, u: V3| if one { dot(r, u) } else { gemv(r, u) };
         let n = w.len();
@@ -479,7 +606,7 @@ fn project_one(di: usize, dec: &Decal, recv: &Receivers) -> Outcome {
         if lo(&bx) > hx || hi(&bx) < -hx || lo(&by) > hy || hi(&by) < -hy || lo(&bz) > hz || hi(&bz) < -hz {
             continue;
         }
-        let touch = tri_box_overlap(&bx, &by, &bz, &geo.faces, h);
+        let touch = tri_box_overlap(&bx, &by, &bz, faces, h);
         if !touch.iter().any(|&t| t) {
             continue;
         }
@@ -488,7 +615,7 @@ fn project_one(di: usize, dec: &Decal, recv: &Receivers) -> Outcome {
         let nm = normal_matrix(m3);
         let mirror = if dot(m3[0], cross(m3[1], m3[2])) < 0.0 { -1.0 } else { 1.0 };
         let mut part = Part::default();
-        for (fi, f) in geo.faces.iter().enumerate() {
+        for (fi, f) in faces.iter().enumerate() {
             if !touch[fi] {
                 continue;
             }
@@ -503,7 +630,7 @@ fn project_one(di: usize, dec: &Decal, recv: &Receivers) -> Outcome {
             let nrm = scale(nrm, mirror / ln);
             let mut poly: Vec<Corner> = (0..3)
                 .map(|k| {
-                    let v = normals[f[k] as usize];
+                    let v = normals[whole.map_or(f[k], |c| c[f[k] as usize]) as usize];
                     let w = [dot(nm[0], v), dot(nm[1], v), dot(nm[2], v)];
                     let l = norm(w);
                     let facing = if l > 1e-12 { dot(w, uy) / l } else { dot(nrm, uy) };
@@ -655,7 +782,38 @@ fn run(dataset: &Path, job: &Path, names: &Path, output: &Path) -> Result<()> {
     let names: Vec<String> = serde_json::from_slice(&std::fs::read(names).context("reading names")?)?;
     let mesh_dir = dataset.join("meshes");
 
-    let bbox: Vec<Option<(V3, V3)>> = names.par_iter().map(|n| local_bbox(&mesh_dir.join(n))).collect();
+    let bbox: Vec<Option<(V3, V3)>> = names.par_iter().map(|n| {
+        let path = mesh_dir.join(n);
+        if probe() {
+            // Header and vertices of the sidecar; its floats are the OBJ's rounded once.
+            let stamp = mtime_ns_and_size(&path)?;
+            let read = || -> Option<(V3, V3)> {
+                use std::io::Read;
+                let mut f = std::fs::File::open(format!("{}.msh", path.display())).ok()?;
+                let mut head = [0u8; 36];
+                f.read_exact(&mut head).ok()?;
+                let i = |o: usize| i64::from_le_bytes(head[o..o + 8].try_into().unwrap());
+                if &head[..8] != MSH_MAGIC || (i(8), i(16)) != stamp {
+                    return None;
+                }
+                let mut b = vec![0u8; u32::from_le_bytes(head[24..28].try_into().unwrap()) as usize * 12];
+                f.read_exact(&mut b).ok()?;
+                let (mut mn, mut mx) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+                for v in b.chunks_exact(12) {
+                    for k in 0..3 {
+                        let x = f32::from_le_bytes(v[k * 4..k * 4 + 4].try_into().unwrap()) as f64;
+                        mn[k] = nmin(mn[k], x);
+                        mx[k] = nmax(mx[k], x);
+                    }
+                }
+                mn.iter().all(|v| v.is_finite()).then_some((mn, mx))
+            };
+            if let Some(b) = read() {
+                return Some(b);
+            }
+        }
+        local_bbox(&path)
+    }).collect();
     let t_bbox = t0.elapsed().as_secs_f64();
     let mut recv = Receivers {
         mesh_dir: mesh_dir.clone(),
@@ -667,7 +825,9 @@ fn run(dataset: &Path, job: &Path, names: &Path, output: &Path) -> Result<()> {
         centers: Vec::new(),
         radii: Vec::new(),
         world: Vec::new(),
+        tree: None,
     };
+    let mut boxes: Vec<[f32; 6]> = Vec::new();
     for (k, &mi) in inst_mesh.iter().enumerate() {
         let mi = mi as usize;
         let Some((mn, mx)) = bbox.get(mi).copied().flatten() else { continue };
@@ -686,6 +846,10 @@ fn run(dataset: &Path, job: &Path, names: &Path, output: &Path) -> Result<()> {
                 }
             }
         }
+        if probe() {
+            let pad = |v: f64| 1e-3 + 1e-5 * v.abs();
+            boxes.push(std::array::from_fn(|k| if k < 3 { (wmin[k] - pad(wmin[k])) as f32 } else { (wmax[k - 3] + pad(wmax[k - 3])) as f32 }));
+        }
         let c = scale(add(wmin, wmax), 0.5);
         recv.centers.push(c);
         recv.radii.push(norm(sub(wmax, c)));
@@ -693,6 +857,10 @@ fn run(dataset: &Path, job: &Path, names: &Path, output: &Path) -> Result<()> {
         recv.m3.push(m3);
         recv.t.push(t);
     }
+    if probe() {
+        recv.tree = Some((Tree::new(&boxes), boxes));
+    }
+    let t_recv = t0.elapsed().as_secs_f64();
     recv.world = (0..recv.centers.len()).map(|_| OnceLock::new()).collect();
     if recv.centers.is_empty() {
         bail!("no usable instance geometry");
@@ -712,6 +880,9 @@ fn run(dataset: &Path, job: &Path, names: &Path, output: &Path) -> Result<()> {
                 Outcome::Unusable => serde_json::Value::Null,
                 Outcome::Empty => "empty".into(),
                 Outcome::Baked { faces, text, color, area } => {
+                    if std::env::var_os("PERF_DEC_NOWRITE").is_some() {
+                        return Ok(serde_json::json!([faces, area[0], area[1]]));
+                    }
                     let name = format!("decal_bake_{di:05}__gen");
                     std::fs::write(mesh_dir.join(format!("{name}.obj")), text)?;
                     let arr = npz::Array::from_f32(&[color.len() / 4, 4], &color);
@@ -723,6 +894,7 @@ fn run(dataset: &Path, job: &Path, names: &Path, output: &Path) -> Result<()> {
         .collect();
     let results: Vec<serde_json::Value> = results.into_iter().collect::<Result<_>>()?;
     std::fs::write(output, serde_json::to_vec(&serde_json::json!({ "results": results }))?)?;
+    eprintln!("PERF receivers ready {t_recv:.2} s");
     eprintln!(
         "  [decals] rust: {} decal(s), {} receiver(s); bounds {:.1} s, total {:.1} s",
         decals.len(),

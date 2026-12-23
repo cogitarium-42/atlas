@@ -1088,6 +1088,37 @@ impl LoadOptions {
     pub const PROBE: LoadOptions = LoadOptions { meshes_in_memory: false, colliders: false };
 }
 
+/// Bytes of meshes.bin: read, mapped (PERF_MMAP), or dropped once the GPU blob exists (PERF_DROP_PACK).
+#[derive(Default)]
+pub struct MeshBytes {
+    vec: std::cell::UnsafeCell<Vec<u8>>,
+    map: Option<memmap2::Mmap>,
+}
+unsafe impl Sync for MeshBytes {}
+impl MeshBytes {
+    fn open(path: &Path) -> std::io::Result<Self> {
+        if std::env::var_os("PERF_MMAP").is_some() {
+            let map = unsafe { memmap2::Mmap::map(&std::fs::File::open(path)?)? };
+            return Ok(Self { map: Some(map), ..Default::default() });
+        }
+        Ok(Self { vec: std::fs::read(path)?.into(), map: None })
+    }
+    /// # Safety
+    /// Probe only: no other reader may hold a slice.
+    pub unsafe fn release(&self) {
+        *self.vec.get() = Vec::new();
+    }
+}
+impl std::ops::Deref for MeshBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match &self.map {
+            Some(m) => m,
+            None => unsafe { &*self.vec.get() },
+        }
+    }
+}
+
 /// meshes.bin left on disk.
 struct MeshFile {
     file: std::fs::File,
@@ -1124,6 +1155,12 @@ impl MeshFile {
     }
 }
 
+/// PERF_BLOB_PAR: the blob's independent loops on rayon.
+pub fn perf_par() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("PERF_BLOB_PAR").is_some())
+}
+
 pub struct Pack {
     /// What was ACTUALLY loaded, which is what consumers must branch on -- not what the pack
     /// directory could have supported.
@@ -1133,7 +1170,7 @@ pub struct Pack {
     pub materials: Vec<Material>,
     /// Raw meshes.bin: interleaved verts then u32 indices. Sliced via manifest
     /// byte offsets.
-    pub meshes_bin: Vec<u8>,
+    pub meshes_bin: MeshBytes,
     /// Repacked, 16B-aligned instances.
     pub instances: Vec<GpuInstance>,
     /// Realtime point/spot lights reduced to viewer world space (empty if the pack
@@ -1241,12 +1278,12 @@ impl Pack {
 
             let meshes_path = root.join("meshes.bin");
             let meshes_bin = if options.meshes_in_memory {
-                std::fs::read(&meshes_path).with_context(|| format!("reading {}", meshes_path.display()))?
+                MeshBytes::open(&meshes_path).with_context(|| format!("reading {}", meshes_path.display()))?
             } else {
                 let file = std::fs::File::open(&meshes_path).with_context(|| format!("opening {}", meshes_path.display()))?;
                 let len = file.metadata().with_context(|| format!("reading {}", meshes_path.display()))?.len() as usize;
                 mesh_file = Some(MeshFile { file, len });
-                Vec::new()
+                MeshBytes::default()
             };
             let inst_bin = std::fs::read(root.join("instances.bin"))
                 .with_context(|| format!("reading {}", root.join("instances.bin").display()))?;
@@ -1280,7 +1317,7 @@ impl Pack {
             manifest.sidecars.volume = None;
             manifest.sidecars.volume_meta = None;
             manifest.sidecars.volume_vis = None;
-            (Vec::new(), Vec::new(), Vec::new())
+            (Vec::new(), MeshBytes::default(), Vec::new())
         };
 
         // Realtime lights (best-effort; empty vec on any failure — never fatal). Parse+merge EVERY
@@ -1820,8 +1857,7 @@ impl Pack {
         let stride = self.manifest.vertex.stride as usize;
         let poff = pos.offset as usize;
 
-        let mut out = Vec::with_capacity(self.manifest.meshes.len());
-        for m in &self.manifest.meshes {
+        let one = |m: &MeshEntry| -> Result<BoundingSphere> {
             // Validate the vertex byte range before slicing so a truncated/corrupt
             // meshes.bin returns an error the caller can handle, not a panic (Codex P2).
             let vtx_end = m.vtx_offset as usize + m.vtx_count as usize * stride;
@@ -1846,9 +1882,13 @@ impl Pack {
                 let p = read_vec3(vb, i * stride + poff);
                 r2 = r2.max((p - center).length_squared());
             }
-            out.push([center.x, center.y, center.z, r2.sqrt()]);
+            Ok([center.x, center.y, center.z, r2.sqrt()])
+        };
+        if perf_par() {
+            use rayon::prelude::*;
+            return self.manifest.meshes.par_iter().map(one).collect();
         }
-        Ok(out)
+        self.manifest.meshes.iter().map(one).collect()
     }
 
     /// Per-mesh LOCAL axis-aligned bounds `(min, max)`, indexed to match `manifest.meshes`.
@@ -1909,6 +1949,10 @@ impl Pack {
             (lo, hi)
         };
         let Some(file) = &self.mesh_file else {
+            if perf_par() {
+                use rayon::prelude::*;
+                return Ok(ranges.par_iter().map(|&(a, b)| aabb(&self.meshes_bin[a..b])).collect());
+            }
             return Ok(ranges.iter().map(|&(a, b)| aabb(&self.meshes_bin[a..b])).collect());
         };
         // On disk: nearby ranges are read together, in file order.

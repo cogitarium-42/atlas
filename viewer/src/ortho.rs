@@ -171,12 +171,37 @@ pub struct CaptureBatch {
 /// Parsed once: the batch file is read from disk, and these accessors are called from several
 /// systems (and from the CPU blob build) every time they need to know whether a capture is on.
 fn batch() -> Option<&'static CaptureBatch> {
-    static BATCH: OnceLock<Option<CaptureBatch>> = OnceLock::new();
-    BATCH.get_or_init(parse_batch).as_ref()
+    static FIRST: OnceLock<Option<CaptureBatch>> = OnceLock::new();
+    let first = FIRST.get_or_init(|| parse_batch(std::env::var("EFT_ORTHO_BATCH").ok()?));
+    match *SERVED.read().unwrap() {
+        Some(b) => Some(b),
+        None => first.as_ref(),
+    }
 }
 
-fn parse_batch() -> Option<CaptureBatch> {
-    let path = std::env::var("EFT_ORTHO_BATCH").ok()?;
+/// PERF_SERVE: the batch handed over after the first one.
+static SERVED: std::sync::RwLock<Option<&'static CaptureBatch>> = std::sync::RwLock::new(None);
+
+/// PERF_SERVE: commands read from stdin, one a line: `batch FILE`, `exclude PREFIXES`, `pack DIR`,
+/// `reload`, `quit`.
+fn commands_in() -> &'static std::sync::Mutex<std::sync::mpsc::Receiver<String>> {
+    static RX: OnceLock<std::sync::Mutex<std::sync::mpsc::Receiver<String>>> = OnceLock::new();
+    RX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    return;
+                }
+            }
+            let _ = tx.send("quit".into());
+        });
+        std::sync::Mutex::new(rx)
+    })
+}
+
+fn parse_batch(path: String) -> Option<CaptureBatch> {
     let txt = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) => {
@@ -384,7 +409,7 @@ pub fn capture_water_opacity() -> Option<f32> {
 
 /// Floats the cut-field GPU buffer must hold: the header plus the batch's largest field.
 pub fn cut_field_floats() -> usize {
-    CUT_FIELD_HEADER + batch().map_or(0, |b| b.field_floats)
+    CUT_FIELD_HEADER + if perf().serve { 3 << 20 } else { batch().map_or(0, |b| b.field_floats) }
 }
 
 /// The frame the camera is BUILT with: the single `EFT_ORTHO` square, or a batch's first tile.
@@ -461,6 +486,10 @@ pub enum CaptureSelection {
 
 pub fn capture_selection() -> CaptureSelection {
     if let Some(b) = batch() {
+        if perf().serve_whole {
+            let all = OrthoCapture::new(Vec2::ZERO, 1.0e5, Vec2::NEG_X, Vec2::Y, None, None).unwrap();
+            return CaptureSelection::WholeMap(vec![all]);
+        }
         let frames = b.jobs.iter().map(|j| j.frame).collect();
         if b.region {
             return CaptureSelection::Region(frames);
@@ -518,6 +547,13 @@ pub struct Perf {
     pub no_readback: bool,
     pub no_heights: bool,
     pub split: bool,
+    pub h16: bool,
+    pub rbpool: bool,
+    pub serve: bool,
+    /// Load the whole map and every texture, whatever the first batch covers.
+    pub serve_whole: bool,
+    /// Keep rendering while waiting for a batch instead of blocking.
+    pub serve_spin: bool,
 }
 
 pub fn perf() -> &'static Perf {
@@ -530,6 +566,11 @@ pub fn perf() -> &'static Perf {
             png_mem: on("PERF_PNG_MEM"),
             no_readback: on("PERF_NO_READBACK"),
             no_heights: on("PERF_NO_HEIGHTS") || on("PERF_NO_READBACK"),
+            h16: on("PERF_H16"),
+            rbpool: on("PERF_RBPOOL"),
+            serve: on("PERF_SERVE"),
+            serve_whole: on("PERF_SERVE_WHOLE"),
+            serve_spin: on("PERF_SERVE_SPIN"),
             split: on("PERF_SPLIT") || on("PERF_NO_PNG") || on("PERF_PNG_MEM"),
         }
     })
@@ -562,7 +603,7 @@ fn perf_save(img: image::DynamicImage, out: &Path, base: usize) {
 
 /// True when some batch job asks for heights, so the depth readback must be installed.
 pub fn capture_heights() -> bool {
-    batch().is_some_and(|b| b.jobs.iter().any(|j| j.heights.is_some()))
+    perf().serve || batch().is_some_and(|b| b.jobs.iter().any(|j| j.heights.is_some()))
 }
 
 /// World Y of a heights PNG value `v`: `v / 100 - HEIGHTS_OFFSET_M` metres; 0 is nothing drawn.
@@ -590,7 +631,7 @@ fn heights_png(d: &crate::ortho_heights::Depth, eye_y: f32, near: f32, far: f32)
 /// opaque tile is unaffected by it because its own clear colour is opaque.
 pub fn capture_transparent() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| batch().is_some_and(|b| b.jobs.iter().any(|j| j.transparent)))
+    *ON.get_or_init(|| perf().serve || batch().is_some_and(|b| b.jobs.iter().any(|j| j.transparent)))
 }
 
 /// `EFT_ORTHO_OFFSCREEN=0` sends a single tile back to the window instead of an image. Kept as the
@@ -638,6 +679,8 @@ enum Phase {
     Reading,
     /// Every tile written; waiting on the PNG encoders.
     Draining,
+    /// PERF_SERVE: every file written; waiting for a command.
+    Serving,
 }
 
 #[derive(Resource, Default)]
@@ -661,6 +704,13 @@ struct BatchState {
     arrived: usize,
     heights_arrived: usize,
     rendered: Option<Instant>,
+    /// Heights requests made by earlier batches.
+    gen_base: u64,
+    /// Wait for this map epoch before the next tile.
+    want_epoch: u64,
+    pixels: u32,
+    idle: u32,
+    handed: Option<Instant>,
 }
 
 /// How many frames to hold a new camera before reading it back. One does: the camera is
@@ -689,19 +739,20 @@ fn batch_settle_frames() -> i32 {
 fn drive_batch(
     mut commands: Commands,
     mut st: ResMut<BatchState>,
-    target: Option<Res<CaptureTarget>>,
+    mut target: Option<ResMut<CaptureTarget>>,
     pending: Res<crate::PendingMapLoad>,
     gpu_load: Option<Res<crate::render::GpuLoadSignal>>,
     pack: Option<Res<crate::render::LoadedPack>>,
     render_path: Res<crate::render::RenderPath>,
-    mut cam: Query<(&mut Transform, &mut Projection), With<crate::render::CullCamera>>,
+    mut cam: Query<(&mut Transform, &mut Projection, &mut Camera), With<crate::render::CullCamera>>,
+    (mut images, mut epoch, mut switch): (ResMut<Assets<Image>>, ResMut<crate::render::MapEpoch>, ResMut<crate::MapSwitch>),
     mut clear: ResMut<ClearColor>,
     mut field: ResMut<CutField>,
     mut heights: Option<ResMut<crate::ortho_heights::HeightsRequest>>,
     mut exit: MessageWriter<bevy::app::AppExit>,
 ) {
     let Some(b) = batch() else { return };
-    let Some(target) = target else { return };
+    let Some(target) = target.as_mut() else { return };
     let Some(pack) = pack else { return };
 
     if st.start.is_some() && st.rendered.is_none() {
@@ -712,7 +763,7 @@ fn drive_batch(
         // `job` counts issued tiles here.
         for i in 0..st.job {
             if b.jobs[i].heights.is_some() {
-                if let Some(r) = crate::ortho_heights::take(i as u64 + 1) {
+                if let Some(r) = crate::ortho_heights::take(st.gen_base + i as u64 + 1) {
                     let depth = r.expect("heights");
                     let bounds = pack.0.manifest.bounds;
                     let (eye_y, near, far) = b.jobs[i].frame.clip(bounds[1], bounds[4]);
@@ -731,7 +782,7 @@ fn drive_batch(
                 return;
             }
             let job = &b.jobs[st.job];
-            let Ok((mut tf, mut proj)) = cam.single_mut() else { return };
+            let Ok((mut tf, mut proj, _)) = cam.single_mut() else { return };
             *field = CutField { data: Arc::new(field_buffer(b, job).expect("field")), gen: field.gen + 1 };
             let bounds = pack.0.manifest.bounds;
             let (otf, oproj) = job.frame.camera(bounds[1], bounds[4]);
@@ -740,7 +791,10 @@ fn drive_batch(
             clear.0 = if job.transparent { Color::NONE } else { opaque_background() };
             if !perf().no_readback {
                 if job.heights.is_some() {
-                    heights.as_mut().unwrap().gen = st.job as u64 + 1;
+                    let (eye_y, near, far) = job.frame.clip(bounds[1], bounds[4]);
+                    let h = heights.as_mut().unwrap();
+                    h.gen = st.gen_base + st.job as u64 + 1;
+                    h.clip = [eye_y, near, far, 0.0];
                 }
                 commands
                     .spawn(bevy::render::view::screenshot::Screenshot::image(target.image.clone()))
@@ -770,7 +824,9 @@ fn drive_batch(
             let pipelines_ok = *render_path != crate::render::RenderPath::GpuDriven
                 || crate::render::gpu_driven::DRAW_PIPELINES_READY
                     .load(std::sync::atomic::Ordering::Relaxed);
-            let mut ready = pending.loading().is_none()
+            let built = crate::render::gpu_driven::BUILT_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+            let mut ready = built >= st.want_epoch
+                && pending.loading().is_none()
                 && gpu_load.as_ref().map(|s| !s.in_progress()).unwrap_or(true)
                 && pipelines_ok;
             if ready {
@@ -788,7 +844,8 @@ fn drive_batch(
                 return;
             }
             st.settle += 1;
-            if st.settle < batch_settle_frames() {
+            // A new render target needs a frame to reach the render world.
+            if st.settle < batch_settle_frames().max(if st.handed.is_some() { 2 } else { 0 }) {
                 return;
             }
             st.start = Some(Instant::now());
@@ -796,7 +853,7 @@ fn drive_batch(
         }
         Phase::Arming(n) => {
             if n == 0 {
-                let Ok((mut tf, mut proj)) = cam.single_mut() else { return };
+                let Ok((mut tf, mut proj, _)) = cam.single_mut() else { return };
                 let frame = b.jobs[st.job].frame;
                 // A tile that silently lost its field would render uncut and look plausible.
                 match field_buffer(b, &b.jobs[st.job]) {
@@ -829,7 +886,7 @@ fn drive_batch(
             st.heights_pending = job.heights.is_some();
             if st.heights_pending {
                 let Some(req) = heights.as_mut() else { return };
-                req.gen = st.job as u64 + 1;
+                req.gen = st.gen_base + st.job as u64 + 1;
             }
             commands
                 .spawn(bevy::render::view::screenshot::Screenshot::image(target.image.clone()))
@@ -839,7 +896,7 @@ fn drive_batch(
         Phase::Reading => {
             if st.heights_pending {
                 let job = &b.jobs[st.job];
-                match crate::ortho_heights::take(st.job as u64 + 1) {
+                match crate::ortho_heights::take(st.gen_base + st.job as u64 + 1) {
                     None => {}
                     Some(Err(e)) => {
                         error!("ortho batch: job {} heights: {e}", st.job);
@@ -898,7 +955,66 @@ fn drive_batch(
                 st.times_ms.len(),
                 total * 1000.0 / n as f32
             );
+            if perf().serve {
+                println!("SERVED jobs={} render_s={:.3} total_s={total:.3} handed_s={:.3}", st.times_ms.len(),
+                    (st.rendered.unwrap() - st.start.unwrap()).as_secs_f32(),
+                    st.handed.map_or(0.0, |t| t.elapsed().as_secs_f32()));
+                PERF_US.iter().for_each(|v| v.store(0, std::sync::atomic::Ordering::Relaxed));
+                let gen_base = st.gen_base + b.jobs.len() as u64;
+                *st = BatchState { phase: Phase::Serving, gen_base, want_epoch: st.want_epoch, pixels: b.pixels, ..default() };
+                return;
+            }
             exit.write(bevy::app::AppExit::Success);
+        }
+        Phase::Serving => {
+            st.idle += 1;
+            // A few frames first, so finished GPU work is released.
+            let rx = commands_in().lock().unwrap();
+            let line = if perf().serve_spin || st.idle < 8 {
+                match rx.try_recv() {
+                    Ok(l) => l,
+                    Err(_) => return,
+                }
+            } else {
+                rx.recv().unwrap_or_else(|_| "quit".into())
+            };
+            let (what, arg) = line.trim().split_once(' ').unwrap_or((line.trim(), ""));
+            st.idle = 0;
+            st.handed.get_or_insert_with(Instant::now);
+            match what {
+                "batch" => {
+                    let Some(new) = parse_batch(arg.to_string()) else {
+                        println!("SERVED error");
+                        st.handed = None;
+                        return;
+                    };
+                    let new: &'static CaptureBatch = Box::leak(Box::new(new));
+                    if new.pixels != st.pixels {
+                        let (t, camera) = CaptureTarget::new(&mut images, new.pixels);
+                        images.remove(&target.image);
+                        **target = t;
+                        cam.single_mut().unwrap().2.target = camera.target;
+                    }
+                    *SERVED.write().unwrap() = Some(new);
+                    st.phase = Phase::Loading;
+                }
+                // The selection and the geometry again from the pack in memory.
+                "exclude" | "reload" => {
+                    if what == "exclude" {
+                        std::env::set_var("EFT_ORTHO_EXCLUDE", arg);
+                    }
+                    gpu_load.as_ref().unwrap().begin();
+                    epoch.0 += 1;
+                    st.want_epoch = epoch.0;
+                }
+                "pack" => {
+                    switch.0 = Some(arg.to_string());
+                    st.want_epoch = epoch.0 + 1;
+                }
+                _ => {
+                    exit.write(bevy::app::AppExit::Success);
+                }
+            }
         }
     }
 }
@@ -960,7 +1076,7 @@ fn save_tile(
 }
 
 fn save_heights(out: &Path, d: &crate::ortho_heights::Depth, eye_y: f32, near: f32, far: f32) {
-    let px = timed(3, || heights_png(d, eye_y, near, far));
+    let px = timed(3, || if d.cm.is_empty() { heights_png(d, eye_y, near, far) } else { d.cm.clone() });
     let Some(img) = image::ImageBuffer::<image::Luma<u16>, _>::from_raw(d.width, d.height, px) else {
         error!("ortho batch: {}: depth is not {}x{}", out.display(), d.width, d.height);
         return;

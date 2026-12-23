@@ -225,6 +225,11 @@ pub fn prepare_windows(
     // Timeout/Other that way on every platform. Lost joins Outdated in the reconfigure arm
     // (wgpu documents Lost as "recreate the swap chain"). OutOfMemory keeps the panic — that
     // one is a genuine unrecoverable state.
+    // PERF_NO_SURFACE: draw only to images, so nothing waits for the swapchain.
+    static NO_SURFACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *NO_SURFACE.get_or_init(|| std::env::var_os("PERF_NO_SURFACE").is_some()) {
+        return;
+    }
     use core::sync::atomic::{AtomicU32, Ordering};
     static SKIPPED_FRAMES: AtomicU32 = AtomicU32::new(0);
 
