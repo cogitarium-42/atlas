@@ -8,6 +8,14 @@ Do not push to `upstream`.
 - [ortho-capture.md](ortho-capture.md): how to run it, the contract it reproduces, traps.
 - [findings.md](findings.md): why it exists, what was measured and ruled out.
 
+## Building
+
+- `cargo build --release` for production: Periscope renders with `target/release/atlas.exe` and
+  hashes it.
+- `cargo iterate` while changing Atlas: an edit takes 7–15 s instead of about a minute, into
+  `target/iterate/atlas.exe` (four minutes the first time). Heights are identical and colours
+  within the run-to-run difference; loading a pack takes about 1 s longer.
+
 ## Coverage probe
 
 `atlas bake-coverage <pack> --surfaces <npz> --output <coverage.npz>` replaces Periscope's
