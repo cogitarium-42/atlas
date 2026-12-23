@@ -8,8 +8,8 @@ its dataset paths point at the shipped dataset, the textures and decals the cand
 stage exported are copied there, and the manifest is reconciled as a build's last stage does.
 
 Refused unless
-  - the candidate's build/record.json names this checkout's commit, and neither the candidate's
-    checkout nor this one had modified tracked files;
+  - the code that builds a pack (`build_record.CODE`) is the same here as in the candidate's
+    build/record.json, whatever the commits, with no uncommitted change to it on either side;
   - the candidate's dataset is unchanged since assembly, and equals the shipped dataset outside
     what the decal stage writes;
   - its nav was baked after assembly if assembly outdated it, and for the game's agent;
@@ -57,17 +57,21 @@ def same_file(a, b, sa, sb):
 
 
 def check_code(record):
-    commit, modified = build_record.atlas_state(ROOT)
+    commit, code, modified = build_record.atlas_state(ROOT)
     if record.get('schemaVersion') != build_record.SCHEMA:
-        raise Refused('its record has schema %r' % record.get('schemaVersion'))
+        raise Refused('its record has schema %r, not %d; assemble it again'
+                      % (record.get('schemaVersion'), build_record.SCHEMA))
     if record.get('limit'):
         raise Refused('it was assembled with --limit')
-    if not commit or record['atlasCommit'] != commit:
-        raise Refused('it was built at Atlas %s; this checkout is at %s'
-                      % (record['atlasCommit'], commit))
+    if not commit or not record['atlasCommit']:
+        raise Refused('one of the two checkouts has no git commit')
+    differs = [top for top in build_record.CODE if record['atlasCode'].get(top) != code[top]]
+    if differs:
+        raise Refused('it was built at Atlas %s; %s changed by %s'
+                      % (record['atlasCommit'][:7], ', '.join(differs), commit[:7]))
     for where, files in (('its checkout', record['atlasModified']), ('this checkout', modified)):
         if files:
-            raise Refused('%s had modified files: %s' % (where, ', '.join(files[:5])))
+            raise Refused('%s has uncommitted code: %s' % (where, ', '.join(files[:5])))
 
 
 def check_dataset(record, source, target):
