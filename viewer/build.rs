@@ -1,71 +1,44 @@
-//! Build script. Two jobs:
-//!   1. Capture the git short SHA into `ATLAS_GIT_SHA` so the app can build its release tag
-//!      (`v<cargo_version>-<sha>`) and compare it against the newest GitHub release (see
-//!      `update.rs`). Falls back to "unknown" (which disables the update check) when git is
-//!      unavailable / this isn't a checkout.
+//! Build script. Three jobs:
+//!   1. In a published build (`ATLAS_RELEASE_BUILD` set, as `scripts/build-clean.ps1` does), embed the
+//!      git short SHA and commit date, which `update.rs` compares against the newest GitHub release.
+//!      Any other build says "unknown", which disables the update check.
 //!   2. On Windows, embed the app icon (`resources/atlas.ico`) into the .exe so it shows in
 //!      Explorer, the taskbar, and a desktop shortcut. A no-op on every other target.
+//!   3. With the MSVC linker, link reproducibly.
 use std::process::Command;
 
-fn main() {
-    // --- 1. git short SHA -> ATLAS_GIT_SHA -----------------------------------------------------
-    let sha = Command::new("git")
-        .args(["rev-parse", "--short=7", "HEAD"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".to_string());
-    println!("cargo:rustc-env=ATLAS_GIT_SHA={sha}");
+/// The trimmed output of a git command; None when git fails or prints nothing.
+fn git(args: &[&str]) -> Option<String> {
+    let output = Command::new("git").args(args).env("TZ", "UTC").output().ok()?;
+    let text = String::from_utf8(output.stdout).ok()?.trim().to_string();
+    (output.status.success() && !text.is_empty()).then_some(text)
+}
 
-    // --- 1b. git commit date -> ATLAS_BUILD_TIME (ISO 8601, UTC) --------------------------------
-    // The update check compares this against the newest release's `published_at`, so a build that is
-    // AHEAD of every published release (a local dev build) is NOT nagged to "update" to an OLDER
-    // release. Forced UTC + a fixed format so the string sorts LEXICOGRAPHICALLY == chronologically
-    // (matches GitHub's "...Z" timestamps; no date parsing at runtime). "unknown" when git can't tell
-    // us — same fallback as the SHA, and the check treats "unknown" build time as "don't recency-gate".
-    let build_time = Command::new("git")
-        .args(["show", "-s", "--date=format-local:%Y-%m-%dT%H:%M:%SZ", "--format=%cd", "HEAD"])
-        .env("TZ", "UTC")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".to_string());
-    println!("cargo:rustc-env=ATLAS_BUILD_TIME={build_time}");
-    // Rebuild when HEAD moves so the embedded SHA stays current. `--git-path` resolves the real
-    // HEAD path relative to this crate dir (handles worktrees + the .git living at the repo root,
-    // one level up from viewer/). Best-effort: skip the directive if git can't tell us.
-    if let Some(head) = Command::new("git")
-        .args(["rev-parse", "--git-path", "HEAD"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        println!("cargo:rerun-if-changed={head}");
+fn main() {
+    // --- 1. commit SHA and date -> ATLAS_GIT_SHA, ATLAS_BUILD_TIME -------------------------------
+    // Published builds only: anywhere else they would change the exe on every commit, and Periscope
+    // hashes the exe to decide what to re-render. The date is forced to UTC in a fixed format, so it
+    // sorts like GitHub's `published_at` without parsing.
+    println!("cargo:rerun-if-env-changed=ATLAS_RELEASE_BUILD");
+    let release = std::env::var_os("ATLAS_RELEASE_BUILD").is_some();
+    let stamp = |args: &[&str]| {
+        release.then(|| git(args)).flatten().unwrap_or_else(|| "unknown".to_string())
+    };
+    println!("cargo:rustc-env=ATLAS_GIT_SHA={}", stamp(&["rev-parse", "--short=7", "HEAD"]));
+    let date = ["show", "-s", "--date=format-local:%Y-%m-%dT%H:%M:%SZ", "--format=%cd", "HEAD"];
+    println!("cargo:rustc-env=ATLAS_BUILD_TIME={}", stamp(&date));
+    if release {
+        // HEAD moves on a checkout, its reflog on every commit too.
+        for name in ["HEAD", "logs/HEAD"] {
+            if let Some(path) = git(&["rev-parse", "--git-path", name]) {
+                println!("cargo:rerun-if-changed={path}");
+            }
+        }
     }
-    // `.git/HEAD` does NOT change on a commit (it keeps pointing at `refs/heads/<branch>`), so
-    // watching only it leaves ATLAS_GIT_SHA stale after every commit on an INCREMENTAL build — the
-    // version badge + update check then compare against an old tag. Also watch the reflog
-    // `.git/logs/HEAD`, which IS appended on every commit/checkout, so the SHA refreshes. (Clean
-    // release/CI + `build-clean` full rebuilds already captured it correctly; this fixes local dev.)
-    if let Some(logs) = Command::new("git")
-        .args(["rev-parse", "--git-path", "logs/HEAD"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        println!("cargo:rerun-if-changed={logs}");
+
+    // Equal sources link to equal bytes: a content hash in the PE header, not the link time.
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bins=/Brepro");
     }
 
     // --- 2. Windows icon embed -----------------------------------------------------------------

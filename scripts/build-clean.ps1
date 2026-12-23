@@ -19,6 +19,9 @@ $ws  = (Resolve-Path "$PSScriptRoot\..").Path
 $env:RUSTFLAGS = "-C target-feature=+crt-static --remap-path-prefix=$reg=/cargoreg --remap-path-prefix=$ws=/atlas"
 Write-Host "build-clean: remapping `"$reg`" and `"$ws`" out of the binary"
 
+# viewer/build.rs embeds the commit for the update check only when this is set.
+$env:ATLAS_RELEASE_BUILD = "1"
+
 $cargoArgs = @("build", "--release")
 if ($Locked) { $cargoArgs += "--locked" }
 & cargo @cargoArgs
