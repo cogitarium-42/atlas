@@ -1266,6 +1266,15 @@ struct WallBvh {
     tris: Vec<Tri>,
 }
 
+/// A wall triangle with its AABB and that of its leaf.
+struct NearTri {
+    min: Vec3,
+    max: Vec3,
+    leaf_min: Vec3,
+    leaf_max: Vec3,
+    tri: Tri,
+}
+
 impl WallBvh {
     fn build(tris: Vec<Tri>) -> WallBvh {
         let n = tris.len();
@@ -1330,11 +1339,7 @@ impl WallBvh {
             return false;
         }
         let dir = p1 - p0;
-        let inv = Vec3::new(
-            if dir.x != 0.0 { 1.0 / dir.x } else { f32::INFINITY },
-            if dir.y != 0.0 { 1.0 / dir.y } else { f32::INFINITY },
-            if dir.z != 0.0 { 1.0 / dir.z } else { f32::INFINITY },
-        );
+        let inv = inverse(dir);
         stack.clear();
         stack.push(0);
         while let Some(ni) = stack.pop() {
@@ -1366,11 +1371,7 @@ impl WallBvh {
             return None;
         }
         let dir = p1 - p0;
-        let inv = Vec3::new(
-            if dir.x != 0.0 { 1.0 / dir.x } else { f32::INFINITY },
-            if dir.y != 0.0 { 1.0 / dir.y } else { f32::INFINITY },
-            if dir.z != 0.0 { 1.0 / dir.z } else { f32::INFINITY },
-        );
+        let inv = inverse(dir);
         stack.clear();
         stack.push(0);
         while let Some(ni) = stack.pop() {
@@ -1400,6 +1401,35 @@ impl WallBvh {
     #[inline]
     fn box_overlaps(&self, bmin: Vec3, bmax: Vec3, stack: &mut Vec<u32>) -> bool {
         self.box_first(bmin, bmax, stack).is_some()
+    }
+
+    /// The wall triangles whose AABB overlaps the box.
+    fn collect(&self, bmin: Vec3, bmax: Vec3, stack: &mut Vec<u32>, out: &mut Vec<NearTri>) {
+        out.clear();
+        if self.tris.is_empty() {
+            return;
+        }
+        let apart = |mn: Vec3, mx: Vec3| mn.cmpgt(bmax).any() || mx.cmplt(bmin).any();
+        stack.clear();
+        stack.push(0);
+        while let Some(ni) = stack.pop() {
+            let node = self.nodes[ni as usize];
+            if apart(node.min, node.max) {
+                continue;
+            }
+            if node.count > 0 {
+                let s = node.start as usize;
+                for t in &self.tris[s..s + node.count as usize] {
+                    let (min, max) = (t.a.min(t.b).min(t.c), t.a.max(t.b).max(t.c));
+                    if !apart(min, max) {
+                        out.push(NearTri { min, max, leaf_min: node.min, leaf_max: node.max, tri: *t });
+                    }
+                }
+            } else {
+                stack.push(node.start);
+                stack.push(node.start + 1);
+            }
+        }
     }
 
     /// The `mat` (source id when tagged) of the first wall triangle `box_overlaps` finds.
@@ -1535,7 +1565,13 @@ fn tri_box_overlap(a: Vec3, b: Vec3, c: Vec3, bmin: Vec3, bmax: Vec3) -> bool {
     d.abs() <= r
 }
 
-/// Segment (origin p0, direction `dir`, t∈[0,1]) vs AABB slab test. `inv` = 1/dir (∞ where dir=0).
+/// 1/dir per axis, ∞ where it is 0.
+#[inline]
+fn inverse(dir: Vec3) -> Vec3 {
+    Vec3::from_array(dir.to_array().map(|d| if d != 0.0 { 1.0 / d } else { f32::INFINITY }))
+}
+
+/// Segment (origin p0, direction `dir`, t∈[0,1]) vs AABB slab test. `inv` = [`inverse`]`(dir)`.
 #[inline]
 fn seg_aabb(p0: Vec3, inv: Vec3, dir: Vec3, bmin: Vec3, bmax: Vec3) -> bool {
     let mut tmin = 0.0f32;
@@ -1641,19 +1677,13 @@ fn walkable_step_bake(up: f32, run: f32, res: f32) -> bool {
     }
 }
 
+/// Slack around a box of capsule rays: `moller_trumbore` accepts a hit slightly off the triangle.
+const RAY_SLACK: f32 = 1.0e-3;
+
 /// Cast the player-capsule fan across one edge (cell floor -> neighbour floor): ±PLAYER_RADIUS
 /// perpendicular offsets at body heights CAP_H. Any wall-tri hit ⇒ the edge is blocked.
-#[allow(clippy::too_many_arguments)]
-fn capsule_blocked(
-    cx: f32,
-    cz: f32,
-    fy0: f32,
-    ncx: f32,
-    ncz: f32,
-    fy1: f32,
-    bvh: &WallBvh,
-    stack: &mut Vec<u32>,
-) -> bool {
+/// `near` must hold every wall triangle whose AABB meets the fan's.
+fn capsule_blocked(cx: f32, cz: f32, fy0: f32, ncx: f32, ncz: f32, fy1: f32, near: &[NearTri]) -> bool {
     let ex = ncx - cx;
     let ez = ncz - cz;
     let el = (ex * ex + ez * ez).sqrt();
@@ -1662,27 +1692,33 @@ fn capsule_blocked(
     }
     let (nex, nez) = (ex / el, ez / el);
     let (px, pz) = (-nez, nex); // perpendicular in XZ
-    for &o in &CAP_OFF {
-        let (ox, oz) = (px * o, pz * o);
-        for &hy in &CAP_H {
-            // SLOPED: `hy` above the floor at EACH end, so the ray tracks the surface the agent
-            // would actually walk. Both flat variants were wrong in opposite directions. Flat at
-            // the DESTINATION height (`fy1 + hy` at both ends) floats above every riser the router
-            // permits, so routes climbed waist-high ledges, barriers and crates. Flat at the SOURCE
-            // height (`fy0 + hy` at both ends) is the mirror failure: once the free step became
-            // `res*tan(55 deg)` = 0.714 m, a stair riser of 0.634 m per cell straddles the lowest
-            // sample at 0.55, so every stair edge the router was finally allowed to take got
-            // capsule-blocked right back — the sealed-island bug, reintroduced by the fix for it.
-            // Sloped clears both: over a stair the ray rises with the treads and misses the risers,
-            // while across level ground it is exactly the old flat ray and still hits real walls.
-            let p0 = Vec3::new(cx + ox, fy0 + hy, cz + oz);
-            let p1 = Vec3::new(ncx + ox, fy1 + hy, ncz + oz);
-            if bvh.segment_hit(p0, p1, stack) {
-                return true;
-            }
-        }
-    }
-    false
+    let pad = Vec3::new(PLAYER_RADIUS + RAY_SLACK, RAY_SLACK, PLAYER_RADIUS + RAY_SLACK);
+    let lo = Vec3::new(cx.min(ncx), fy0.min(fy1) + CAP_H[0], cz.min(ncz)) - pad;
+    let hi = Vec3::new(cx.max(ncx), fy0.max(fy1) + CAP_H[2], cz.max(ncz)) + pad;
+    near.iter().filter(|n| !(n.min.cmpgt(hi).any() || n.max.cmplt(lo).any())).any(|n| {
+        CAP_OFF.iter().any(|&o| {
+            let (ox, oz) = (px * o, pz * o);
+            CAP_H.iter().any(|&hy| {
+                // SLOPED: `hy` above the floor at EACH end, so the ray tracks the surface the agent
+                // would actually walk. Both flat variants were wrong in opposite directions. Flat at
+                // the DESTINATION height (`fy1 + hy` at both ends) floats above every riser the router
+                // permits, so routes climbed waist-high ledges, barriers and crates. Flat at the SOURCE
+                // height (`fy0 + hy` at both ends) is the mirror failure: once the free step became
+                // `res*tan(55 deg)` = 0.714 m, a stair riser of 0.634 m per cell straddles the lowest
+                // sample at 0.55, so every stair edge the router was finally allowed to take got
+                // capsule-blocked right back — the sealed-island bug, reintroduced by the fix for it.
+                // Sloped clears both: over a stair the ray rises with the treads and misses the risers,
+                // while across level ground it is exactly the old flat ray and still hits real walls.
+                let p0 = Vec3::new(cx + ox, fy0 + hy, cz + oz);
+                let p1 = Vec3::new(ncx + ox, fy1 + hy, ncz + oz);
+                let dir = p1 - p0;
+                // The leaf's box too, as `segment_hit` has it: the triangle test alone accepts a ray
+                // that passes microns beside a wall's end.
+                moller_trumbore(p0, dir, n.tri.a, n.tri.b, n.tri.c)
+                    && seg_aabb(p0, inverse(dir), dir, n.leaf_min, n.leaf_max)
+            })
+        })
+    })
 }
 
 /// Count segments of a route polyline whose player-capsule fan (CAP_H × ±PLAYER_RADIUS) hits ANY
@@ -2577,13 +2613,15 @@ pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
     // (±res/2) could clip within ±PLAYER_RADIUS — the sub-cell walls the per-edge blk mask misses.
     let mut wall_cell = vec![0u8; cells];
     let wc_half = res * 0.5 + PLAYER_RADIUS;
+    // How far a cell's capsule rays reach: a neighbour cell and that cell's spot (see `SPOTS`).
+    let near_r = res * 1.26 + PLAYER_RADIUS + RAY_SLACK;
     // Runs over whatever `heights` currently holds. It has to be repeatable because pruning below
     // changes `heights`, and every bit in `blk` encodes a test against a SPECIFIC neighbour layer.
     // `only` limits it to the cells it marks; the others keep their values.
     let capsule_pass = |heights: &[f32], spot: &[u8], blk: &mut [u8], wall_cell: &mut [u8], only: Option<&[bool]>| {
         blk.par_chunks_mut(k).zip(wall_cell.par_iter_mut()).enumerate().for_each_init(
-            || Vec::<u32>::with_capacity(64),
-            |wstack, (c, (bout, wc))| {
+            || (Vec::<u32>::with_capacity(64), Vec::<NearTri>::with_capacity(64)),
+            |(wstack, near), (c, (bout, wc))| {
                 if let Some(only) = only {
                     if !only[c] {
                         return;
@@ -2604,7 +2642,13 @@ pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
                     }
                     any_floor = true;
                     let mut mask = 0u8;
+                    let near_lo = Vec3::new(cx - near_r, floor_c - VAULT + CAP_H[0] - RAY_SLACK, cz - near_r);
+                    let near_hi = Vec3::new(cx + near_r, floor_c + VAULT + CAP_H[2] + RAY_SLACK, cz + near_r);
+                    wall_bvh.collect(near_lo, near_hi, wstack, near);
                     for d in 0..8 {
+                        if near.is_empty() {
+                            break;
+                        }
                         let (dx, dz) = NB_BAKE[d];
                         let jx = ix as i64 + dx as i64;
                         let jz = iz as i64 + dz as i64;
@@ -2628,7 +2672,7 @@ pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
                         let (s0, s1) = (SPOTS[spot[c * k + l] as usize], SPOTS[spot[nc * k + nl as usize] as usize]);
                         let ncx = min_x + (jx as f32 + s1.0) * res;
                         let ncz = min_z + (jz as f32 + s1.1) * res;
-                        if capsule_blocked(cx + s0.0 * res, cz + s0.1 * res, floor_c, ncx, ncz, floor_nc, &wall_bvh, wstack) {
+                        if capsule_blocked(cx + s0.0 * res, cz + s0.1 * res, floor_c, ncx, ncz, floor_nc, near) {
                             mask |= 1u8 << d;
                         }
                     }
