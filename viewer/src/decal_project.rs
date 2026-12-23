@@ -14,6 +14,7 @@
 use crate::npz;
 use anyhow::{anyhow, bail, Context, Result};
 use rayon::prelude::*;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -30,7 +31,6 @@ const TRI_BUDGET: usize = 1500;
 const MIN_AREA_PER_TRI: f64 = 0.01;
 const LARGE_PIECE_M2: f64 = 5.0;
 const LARGE_PIECE_MIN_AREA_PER_TRI: f64 = 0.002;
-const WORLD_CACHE_VERTS: usize = 50000;
 const MSH_MAGIC: &[u8; 8] = b"EMSH1\x00\x00\x00";
 
 type V3 = [f64; 3];
@@ -137,13 +137,142 @@ fn conjugate(m: &[f64]) -> (M3, V3) {
     (m3, [gemv(G3[0], t), gemv(G3[1], t), gemv(G3[2], t)])
 }
 
+/// Axis-aligned bounds, for picking candidates: padded past rounding, never used in the result.
+#[derive(Clone, Copy)]
+struct Aabb {
+    min: [f32; 3],
+    max: [f32; 3],
+}
+
+impl Aabb {
+    const EMPTY: Aabb = Aabb { min: [f32::INFINITY; 3], max: [f32::NEG_INFINITY; 3] };
+
+    /// `min..max` grown by `pad` metres and a hundred-thousandth of the coordinates; NaN, from a
+    /// projector whose axes lie in one plane, is unbounded.
+    fn padded(min: V3, max: V3, pad: f64) -> Aabb {
+        let grow = |v: f64| pad + 1e-5 * v.abs();
+        let or = |v: f64, open: f32| if v.is_nan() { open } else { v as f32 };
+        Aabb {
+            min: min.map(|v| or(v - grow(v), f32::NEG_INFINITY)),
+            max: max.map(|v| or(v + grow(v), f32::INFINITY)),
+        }
+    }
+
+    fn add(&mut self, min: [f32; 3], max: [f32; 3]) {
+        for k in 0..3 {
+            self.min[k] = self.min[k].min(min[k]);
+            self.max[k] = self.max[k].max(max[k]);
+        }
+    }
+
+    fn meets(&self, o: &Aabb) -> bool {
+        (0..3).all(|k| self.min[k] <= o.max[k] && self.max[k] >= o.min[k])
+    }
+}
+
+/// Median-split tree over boxes, answering which of them meet a box.
+struct BoxTree {
+    nodes: Vec<BoxNode>,
+    /// Each box with its index in the list the tree was built from, leaf by leaf.
+    items: Vec<(Aabb, u32)>,
+}
+
+struct BoxNode {
+    bounds: Aabb,
+    /// First item and item count of a leaf; the right child and 0 otherwise, the left child being
+    /// the next node.
+    first: u32,
+    count: u32,
+}
+
+impl BoxTree {
+    fn new(boxes: impl Iterator<Item = Aabb>) -> Self {
+        let mut tree = BoxTree { nodes: Vec::new(), items: boxes.zip(0..).collect() };
+        if !tree.items.is_empty() {
+            tree.split(0, tree.items.len());
+        }
+        tree
+    }
+
+    fn split(&mut self, a: usize, b: usize) {
+        let mut bounds = Aabb::EMPTY;
+        for (item, _) in &self.items[a..b] {
+            bounds.add(item.min, item.max);
+        }
+        let at = self.nodes.len();
+        self.nodes.push(BoxNode { bounds, first: a as u32, count: (b - a) as u32 });
+        if b - a <= 8 {
+            return;
+        }
+        let size = |k: usize| bounds.max[k] - bounds.min[k];
+        let axis = (0..3).max_by(|&i, &j| size(i).total_cmp(&size(j))).unwrap();
+        let mid = (a + b) / 2;
+        let middle = |(item, _): &(Aabb, u32)| item.min[axis] + item.max[axis];
+        self.items[a..b].select_nth_unstable_by(mid - a, |x, y| middle(x).total_cmp(&middle(y)));
+        self.split(a, mid);
+        let right = self.nodes.len() as u32;
+        self.split(mid, b);
+        (self.nodes[at].first, self.nodes[at].count) = (right, 0);
+    }
+
+    /// Indices of the boxes that meet `q`, ascending.
+    fn meeting(&self, q: &Aabb) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut stack = if self.nodes.is_empty() { vec![] } else { vec![0u32] };
+        while let Some(i) = stack.pop() {
+            let node = &self.nodes[i as usize];
+            if !node.bounds.meets(q) {
+                continue;
+            }
+            if node.count == 0 {
+                stack.extend([i + 1, node.first]);
+            } else {
+                let items = &self.items[node.first as usize..(node.first + node.count) as usize];
+                out.extend(items.iter().filter(|(item, _)| item.meets(q)).map(|(_, i)| i));
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+}
+
 struct Mesh {
     verts: Vec<[f32; 3]>,
     faces: Vec<[u32; 3]>,
     normals: OnceLock<Vec<V3>>,
+    tree: OnceLock<BoxTree>,
 }
 
 impl Mesh {
+    fn new(verts: Vec<[f32; 3]>, faces: Vec<[u32; 3]>) -> Self {
+        Mesh { verts, faces, normals: OnceLock::new(), tree: OnceLock::new() }
+    }
+
+    /// Faces whose box meets, in the mesh's own space, the one around `c` ± `axes[k] * h[k]` in the
+    /// world the instance `m3`, `t` stands in.
+    fn faces_near(&self, m3: &M3, t: V3, c: V3, axes: [V3; 3], h: V3) -> Vec<u32> {
+        let cof = [cross(m3[1], m3[2]), cross(m3[2], m3[0]), cross(m3[0], m3[1])];
+        let det = dot(m3[0], cof[0]);
+        let size = m3.iter().map(|r| norm(*r)).fold(0.0, f64::max);
+        if !(det.abs() > 1e-6 * size * size * size) {
+            return (0..self.faces.len() as u32).collect();
+        }
+        // The inverse's columns are `cof / det`.
+        let back = |p: V3| -> V3 { std::array::from_fn(|k| (cof[0][k] * p[0] + cof[1][k] * p[1] + cof[2][k] * p[2]) / det) };
+        let mid = back(sub(c, t));
+        let half = (0..3).fold([0.0; 3], |s, a| add(s, absv(scale(back(axes[a]), h[a]))));
+        let tree = self.tree.get_or_init(|| {
+            BoxTree::new(self.faces.iter().map(|f| {
+                let mut b = Aabb::EMPTY;
+                for &v in f {
+                    b.add(self.verts[v as usize], self.verts[v as usize]);
+                }
+                b
+            }))
+        });
+        tree.meeting(&Aabb::padded(sub(mid, half), add(mid, half), 1e-4))
+    }
+
     /// Area-weighted vertex normals. The extractor keeps Unity's vertices, which are split at
     /// hard edges, so these follow the mesh's own smoothing.
     fn normals(&self) -> &[V3] {
@@ -170,35 +299,18 @@ struct Receivers {
     t: Vec<V3>,
     centers: Vec<V3>,
     radii: Vec<f64>,
-    world: Vec<OnceLock<Arc<Vec<V3>>>>,
 }
 
 impl Receivers {
     fn mesh(&self, i: usize) -> Option<Arc<Mesh>> {
         self.meshes[i].get_or_init(|| load_mesh(&self.mesh_dir.join(&self.names[i]))).clone()
     }
-
-    fn world(&self, r: usize, mesh: &Mesh) -> Arc<Vec<V3>> {
-        let place = || Arc::new(place(&mesh.verts, &self.m3[r], self.t[r]));
-        if mesh.verts.len() >= WORLD_CACHE_VERTS {
-            self.world[r].get_or_init(place).clone()
-        } else {
-            place()
-        }
-    }
 }
 
-/// `V.astype(np.float64) @ M3.T + T`.
-fn place(verts: &[[f32; 3]], m3: &M3, t: V3) -> Vec<V3> {
-    let one = verts.len() == 1;
-    verts
-        .iter()
-        .map(|v| {
-            let v = [v[0] as f64, v[1] as f64, v[2] as f64];
-            let f = |row: V3| if one { gemv(v, row) } else { gemm(v, row) };
-            [f(m3[0]) + t[0], f(m3[1]) + t[1], f(m3[2]) + t[2]]
-        })
-        .collect()
+/// One row of `V.astype(np.float64) @ M3.T + T`.
+fn place(v: [f32; 3], m3: &M3, t: V3) -> V3 {
+    let v = v.map(f64::from);
+    [gemm(v, m3[0]) + t[0], gemm(v, m3[1]) + t[1], gemm(v, m3[2]) + t[2]]
 }
 
 fn mtime_ns_and_size(path: &Path) -> Option<(i64, i64)> {
@@ -217,11 +329,8 @@ fn load_mesh(path: &Path) -> Option<Arc<Mesh>> {
         None => {
             let parsed = parse_obj(&std::fs::read(path).ok()?);
             write_msh(&msh, path, &parsed);
-            Mesh {
-                verts: parsed.verts,
-                faces: parsed.faces.iter().map(|f| [f[0][0] as u32, f[1][0] as u32, f[2][0] as u32]).collect(),
-                normals: OnceLock::new(),
-            }
+            let faces = parsed.faces.iter().map(|f| [f[0][0] as u32, f[1][0] as u32, f[2][0] as u32]).collect();
+            Mesh::new(parsed.verts, faces)
         }
     };
     if mesh.verts.is_empty() || mesh.faces.is_empty() {
@@ -256,7 +365,7 @@ fn read_msh(path: &Path, stamp: (i64, i64)) -> Option<Mesh> {
         let o = o2 + i * 24;
         [u32_at(o) as u32, u32_at(o + 8) as u32, u32_at(o + 16) as u32]
     });
-    Some(Mesh { verts: verts.collect(), faces: faces.collect(), normals: OnceLock::new() })
+    Some(Mesh::new(verts.collect(), faces.collect()))
 }
 
 struct ParsedObj {
@@ -327,21 +436,36 @@ fn write_msh(msh: &Path, obj: &Path, p: &ParsedObj) {
     }
 }
 
-/// The OBJ's vertex bounds, parsed as float64.
+/// The mesh's vertex bounds, from the head of its `.msh` when that is current.
 fn local_bbox(path: &Path) -> Option<(V3, V3)> {
-    let data = std::fs::read(path).ok()?;
+    let verts = match msh_verts(path) {
+        Some(v) => v,
+        None => load_mesh(path)?.verts.clone(),
+    };
     let mut mn = [f64::INFINITY; 3];
     let mut mx = [f64::NEG_INFINITY; 3];
-    for line in data.split(|&c| c == b'\n') {
-        let Some(rest) = line.strip_prefix(b"v ") else { continue };
-        let rest = std::str::from_utf8(rest).ok()?;
-        for (k, tok) in rest.split_ascii_whitespace().take(3).enumerate() {
-            let v = tok.parse::<f64>().unwrap_or(f64::NAN);
-            mn[k] = nmin(mn[k], v);
-            mx[k] = nmax(mx[k], v);
+    for v in verts {
+        for k in 0..3 {
+            mn[k] = nmin(mn[k], v[k] as f64);
+            mx[k] = nmax(mx[k], v[k] as f64);
         }
     }
-    (mn.iter().all(|v| v.is_finite())).then_some((mn, mx))
+    mn.iter().all(|v| v.is_finite()).then_some((mn, mx))
+}
+
+fn msh_verts(path: &Path) -> Option<Vec<[f32; 3]>> {
+    let stamp = mtime_ns_and_size(path)?;
+    let mut file = std::fs::File::open(format!("{}.msh", path.display())).ok()?;
+    let mut head = [0u8; 36];
+    file.read_exact(&mut head).ok()?;
+    let i64_at = |o: usize| i64::from_le_bytes(head[o..o + 8].try_into().unwrap());
+    if &head[..8] != MSH_MAGIC || (i64_at(8), i64_at(16)) != stamp {
+        return None;
+    }
+    let mut buf = vec![0u8; u32::from_le_bytes(head[24..28].try_into().unwrap()) as usize * 12];
+    file.read_exact(&mut buf).ok()?;
+    let f32_at = |v: &[u8], k: usize| f32::from_le_bytes(v[k * 4..k * 4 + 4].try_into().unwrap());
+    Some(buf.chunks_exact(12).map(|v| std::array::from_fn(|k| f32_at(v, k))).collect())
 }
 
 struct Decal {
@@ -399,28 +523,24 @@ fn normal_matrix(m: &M3) -> M3 {
     }
 }
 
-/// Exact triangle-box overlap (Akenine-Moller separating axes) over one receiver's faces.
-fn tri_box_overlap(bx: &[f64], by: &[f64], bz: &[f64], faces: &[[u32; 3]], h: V3) -> Vec<bool> {
-    let (hx, hy, hz) = (h[0], h[1], h[2]);
-    let coords = |f: &[u32; 3], c: &[f64]| [c[f[0] as usize], c[f[1] as usize], c[f[2] as usize]];
+/// Exact triangle-box overlap (Akenine-Moller separating axes) over triangles in the box's axes.
+fn tri_box_overlap(tris: &[[V3; 3]], h: V3) -> Vec<bool> {
     let min3 = |a: V3| nmin(nmin(a[0], a[1]), a[2]);
     let max3 = |a: V3| nmax(nmax(a[0], a[1]), a[2]);
-    let mut ok: Vec<bool> = faces
+    let mut ok: Vec<bool> = tris
         .iter()
-        .map(|f| {
-            let (tx, ty, tz) = (coords(f, bx), coords(f, by), coords(f, bz));
-            min3(tx) <= hx && max3(tx) >= -hx && min3(ty) <= hy && max3(ty) >= -hy && min3(tz) <= hz && max3(tz) >= -hz
+        .map(|v| {
+            (0..3).all(|k| {
+                let c = [v[0][k], v[1][k], v[2][k]];
+                min3(c) <= h[k] && max3(c) >= -h[k]
+            })
         })
         .collect();
-    let survivors: Vec<usize> = (0..faces.len()).filter(|&i| ok[i]).collect();
+    let survivors: Vec<usize> = (0..tris.len()).filter(|&i| ok[i]).collect();
     // `(m, 3) @ (3,)` is a dot product when m == 1.
     let rowdot: fn(V3, V3) -> f64 = if survivors.len() == 1 { dot } else { gemv };
     for &i in &survivors {
-        let f = &faces[i];
-        let v: [V3; 3] = std::array::from_fn(|k| {
-            let j = f[k] as usize;
-            [bx[j], by[j], bz[j]]
-        });
+        let v = &tris[i];
         let e = [sub(v[1], v[0]), sub(v[2], v[1]), sub(v[0], v[2])];
         let n = cross(e[0], e[1]);
         let mut good = ein(n, v[0]).abs() <= rowdot(absv(n), h);
@@ -440,7 +560,7 @@ fn tri_box_overlap(bx: &[f64], by: &[f64], bz: &[f64], faces: &[[u32; 3]], h: V3
     ok
 }
 
-fn project_one(di: usize, dec: &Decal, recv: &Receivers) -> Outcome {
+fn project_one(di: usize, dec: &Decal, recv: &Receivers, tree: &BoxTree) -> Outcome {
     let (md, c) = conjugate(&dec.m);
     let ax = [md[0][0], md[1][0], md[2][0]];
     let ay = [md[0][1], md[1][1], md[2][1]];
@@ -458,28 +578,30 @@ fn project_one(di: usize, dec: &Decal, recv: &Receivers) -> Outcome {
     let h = [hx, hy, hz];
 
     let mut parts: Vec<Part> = Vec::new();
-    for ii in 0..recv.centers.len() {
+    // The box is |rel . u| <= h, so its edges run along the dual basis: the axes unless they shear.
+    let det = dot(ux, cross(uy, uz));
+    let edges = [cross(uy, uz), cross(uz, ux), cross(ux, uy)].map(|d| scale(d, 1.0 / det));
+    let half = (0..3).fold([0.0; 3], |s, k| add(s, absv(scale(edges[k], h[k]))));
+    for ii in tree.meeting(&Aabb::padded(sub(c, half), add(c, half), 1e-3)) {
+        let ii = ii as usize;
         if !(norm(sub(recv.centers[ii], c)) <= recv.radii[ii] + reach) {
             continue;
         }
         let Some(geo) = recv.mesh(recv.mesh[ii]) else { continue };
-        let w = recv.world(ii, &geo);
-        let one = w.len() == 1;
-        let rowdot = |r: V3, u: V3| if one { dot(r, u) } else { gemv(r, u) };
-        let n = w.len();
-        let (mut bx, mut by, mut bz) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
-        for p in w.iter() {
-            let rel = sub(*p, c);
-            bx.push(rowdot(rel, ux));
-            by.push(rowdot(rel, uy));
-            bz.push(rowdot(rel, uz));
-        }
-        let lo = |a: &[f64]| a.iter().copied().fold(f64::INFINITY, nmin);
-        let hi = |a: &[f64]| a.iter().copied().fold(f64::NEG_INFINITY, nmax);
-        if lo(&bx) > hx || hi(&bx) < -hx || lo(&by) > hy || hi(&by) < -hy || lo(&bz) > hz || hi(&bz) < -hz {
-            continue;
-        }
-        let touch = tri_box_overlap(&bx, &by, &bz, &geo.faces, h);
+        let faces: Vec<[u32; 3]> =
+            geo.faces_near(&recv.m3[ii], recv.t[ii], c, edges, h).iter().map(|&f| geo.faces[f as usize]).collect();
+        let world: Vec<[V3; 3]> =
+            faces.iter().map(|f| f.map(|v| place(geo.verts[v as usize], &recv.m3[ii], recv.t[ii]))).collect();
+        let boxed: Vec<[V3; 3]> = world
+            .iter()
+            .map(|tri| {
+                tri.map(|p| {
+                    let rel = sub(p, c);
+                    [gemv(rel, ux), gemv(rel, uy), gemv(rel, uz)]
+                })
+            })
+            .collect();
+        let touch = tri_box_overlap(&boxed, h);
         if !touch.iter().any(|&t| t) {
             continue;
         }
@@ -488,11 +610,11 @@ fn project_one(di: usize, dec: &Decal, recv: &Receivers) -> Outcome {
         let nm = normal_matrix(m3);
         let mirror = if dot(m3[0], cross(m3[1], m3[2])) < 0.0 { -1.0 } else { 1.0 };
         let mut part = Part::default();
-        for (fi, f) in geo.faces.iter().enumerate() {
+        for (fi, f) in faces.iter().enumerate() {
             if !touch[fi] {
                 continue;
             }
-            let tri = [w[f[0] as usize], w[f[1] as usize], w[f[2] as usize]];
+            let tri = world[fi];
             let e1 = sub(tri[1], tri[0]);
             let e2 = sub(tri[2], tri[0]);
             let nrm = cross(e1, e2);
@@ -666,8 +788,8 @@ fn run(dataset: &Path, job: &Path, names: &Path, output: &Path) -> Result<()> {
         t: Vec::new(),
         centers: Vec::new(),
         radii: Vec::new(),
-        world: Vec::new(),
     };
+    let mut boxes: Vec<Aabb> = Vec::new();
     for (k, &mi) in inst_mesh.iter().enumerate() {
         let mi = mi as usize;
         let Some((mn, mx)) = bbox.get(mi).copied().flatten() else { continue };
@@ -686,6 +808,7 @@ fn run(dataset: &Path, job: &Path, names: &Path, output: &Path) -> Result<()> {
                 }
             }
         }
+        boxes.push(Aabb::padded(wmin, wmax, 1e-3));
         let c = scale(add(wmin, wmax), 0.5);
         recv.centers.push(c);
         recv.radii.push(norm(sub(wmax, c)));
@@ -693,10 +816,11 @@ fn run(dataset: &Path, job: &Path, names: &Path, output: &Path) -> Result<()> {
         recv.m3.push(m3);
         recv.t.push(t);
     }
-    recv.world = (0..recv.centers.len()).map(|_| OnceLock::new()).collect();
     if recv.centers.is_empty() {
         bail!("no usable instance geometry");
     }
+
+    let tree = BoxTree::new(boxes.into_iter());
 
     let decals: Vec<Decal> = (0..dec_clip.len())
         .map(|d| Decal {
@@ -708,7 +832,7 @@ fn run(dataset: &Path, job: &Path, names: &Path, output: &Path) -> Result<()> {
         .par_iter()
         .enumerate()
         .map(|(di, dec)| {
-            Ok(match project_one(di, dec, &recv) {
+            Ok(match project_one(di, dec, &recv, &tree) {
                 Outcome::Unusable => serde_json::Value::Null,
                 Outcome::Empty => "empty".into(),
                 Outcome::Baked { faces, text, color, area } => {
@@ -730,5 +854,7 @@ fn run(dataset: &Path, job: &Path, names: &Path, output: &Path) -> Result<()> {
         t_bbox,
         t0.elapsed().as_secs_f64()
     );
+    // The process ends here, and freeing the meshes one by one takes seconds.
+    std::mem::forget(recv);
     Ok(())
 }
