@@ -71,6 +71,7 @@ struct State {
     storage: Option<Buffer>,
     /// Copied this frame, mapped in `Cleanup` once the frame is submitted.
     pending: Option<(u64, Buffer, u32, u32)>,
+    waiting: Vec<(u64, Buffer, u32, u32, std::sync::mpsc::Receiver<bool>)>,
 }
 
 #[derive(Resource, Default)]
@@ -187,6 +188,32 @@ impl ViewNode for HeightsNode {
 /// After the frame's submit: map the copy and hand it to the main world. Blocking, once per tile.
 fn read_back(state: Option<Res<HeightsState>>, device: Res<RenderDevice>) {
     let Some(state) = state else { return };
+    if crate::ortho::perf().pipe > 0 {
+        let mut st = state.0.lock().unwrap();
+        let mut i = 0;
+        while i < st.waiting.len() {
+            if st.waiting[i].4.try_recv() == Ok(true) {
+                let (gen, buf, w, h, _) = st.waiting.swap_remove(i);
+                bevy::tasks::AsyncComputeTaskPool::get()
+                    .spawn(async move {
+                        let data = bytemuck::cast_slice::<u8, f32>(&buf.slice(..).get_mapped_range()).to_vec();
+                        buf.unmap();
+                        RESULTS.lock().unwrap().push((gen, Ok(Depth { width: w, height: h, data })));
+                    })
+                    .detach();
+            } else {
+                i += 1;
+            }
+        }
+        if let Some((gen, buf, w, h)) = st.pending.take() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r.is_ok());
+            });
+            st.waiting.push((gen, buf, w, h, rx));
+        }
+        return;
+    }
     let Some((gen, buf, w, h)) = state.0.lock().unwrap().pending.take() else { return };
     let (tx, rx) = std::sync::mpsc::channel();
     buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {

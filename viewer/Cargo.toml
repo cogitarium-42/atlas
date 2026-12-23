@@ -65,6 +65,7 @@ rfd = { version = "0.15", default-features = false, features = ["gtk3"] }
 # no-op alias so `--features egui` invocations keep working.
 default = ["egui"]
 egui = []
+trace-chrome = ["bevy/trace_chrome"]
 
 [[bin]]
 name = "atlas"

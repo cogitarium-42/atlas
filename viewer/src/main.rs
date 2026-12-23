@@ -1155,6 +1155,7 @@ fn main() {
                         // count of PHYSICAL pixels. Without the override a 125%-scaled desktop
                         // silently returns a 1.25x image, so the tile would not line up with the
                         // accepted one at all.
+                        let px = if std::env::var_os("PERF_SMALL_WIN").is_some() { 64 } else { px };
                         bevy::window::WindowResolution::new(px, px).with_scale_factor_override(1.0)
                     } else {
                         std::env::var("EFT_WIN")

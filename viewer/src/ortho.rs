@@ -282,6 +282,7 @@ fn parse_batch() -> Option<CaptureBatch> {
         };
         let heights = match job.get("heights") {
             None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(_)) if perf().no_heights => None,
             Some(serde_json::Value::String(f)) => Some(PathBuf::from(f)),
             Some(_) => return bad("\"heights\" must be a path"),
         };
@@ -508,6 +509,57 @@ pub fn capturing() -> bool {
     *ON.get_or_init(|| ortho_capture().is_some())
 }
 
+/// Profiling probes, read once from `PERF_*` variables.
+pub struct Perf {
+    /// Tiles in flight: a new tile every frame, results collected as they arrive.
+    pub pipe: usize,
+    pub no_png: bool,
+    pub png_mem: bool,
+    pub no_readback: bool,
+    pub no_heights: bool,
+    pub split: bool,
+}
+
+pub fn perf() -> &'static Perf {
+    static P: OnceLock<Perf> = OnceLock::new();
+    P.get_or_init(|| {
+        let on = |k: &str| std::env::var_os(k).is_some();
+        Perf {
+            pipe: std::env::var("PERF_PIPE").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
+            no_png: on("PERF_NO_PNG"),
+            png_mem: on("PERF_PNG_MEM"),
+            no_readback: on("PERF_NO_READBACK"),
+            no_heights: on("PERF_NO_HEIGHTS") || on("PERF_NO_READBACK"),
+            split: on("PERF_SPLIT") || on("PERF_NO_PNG") || on("PERF_PNG_MEM"),
+        }
+    })
+}
+
+/// Microseconds: colour convert, colour encode, colour write, heights convert, heights encode,
+/// heights write.
+pub static PERF_US: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+fn timed<T>(i: usize, f: impl FnOnce() -> T) -> T {
+    let t = Instant::now();
+    let r = f();
+    PERF_US[i].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+    r
+}
+
+fn perf_save(img: image::DynamicImage, out: &Path, base: usize) {
+    if perf().no_png {
+        return;
+    }
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    timed(base + 1, || img.write_to(&mut bytes, image::ImageFormat::Png)).expect("png");
+    if !perf().png_mem {
+        timed(base + 2, || {
+            std::fs::create_dir_all(out.parent().unwrap()).unwrap();
+            std::fs::write(out, bytes.into_inner()).unwrap()
+        });
+    }
+}
+
 /// True when some batch job asks for heights, so the depth readback must be installed.
 pub fn capture_heights() -> bool {
     batch().is_some_and(|b| b.jobs.iter().any(|j| j.heights.is_some()))
@@ -604,6 +656,11 @@ struct BatchState {
     job_start: Option<Instant>,
     /// Per-tile wall time, for the summary line.
     times_ms: Vec<f32>,
+    frames: u32,
+    /// Tiles whose pixels / heights have arrived (pipelined probe).
+    arrived: usize,
+    heights_arrived: usize,
+    rendered: Option<Instant>,
 }
 
 /// How many frames to hold a new camera before reading it back. One does: the camera is
@@ -647,6 +704,64 @@ fn drive_batch(
     let Some(target) = target else { return };
     let Some(pack) = pack else { return };
 
+    if st.start.is_some() && st.rendered.is_none() {
+        st.frames += 1;
+    }
+    if st.phase == Phase::Arming(0) && (perf().pipe > 0 || perf().no_readback) {
+        let n = b.jobs.len();
+        // `job` counts issued tiles here.
+        for i in 0..st.job {
+            if b.jobs[i].heights.is_some() {
+                if let Some(r) = crate::ortho_heights::take(i as u64 + 1) {
+                    let depth = r.expect("heights");
+                    let bounds = pack.0.manifest.bounds;
+                    let (eye_y, near, far) = b.jobs[i].frame.clip(bounds[1], bounds[4]);
+                    let out = b.jobs[i].heights.clone().unwrap();
+                    st.heights_arrived += 1;
+                    st.saves.push(IoTaskPool::get().spawn(async move {
+                        save_heights(&out, &depth, eye_y, near, far);
+                    }));
+                }
+            }
+        }
+        let want_heights = b.jobs.iter().filter(|j| j.heights.is_some()).count();
+        if st.job < n {
+            let done = if perf().no_readback { st.job } else if want_heights > 0 { st.arrived.min(st.heights_arrived) } else { st.arrived };
+            if st.job - done >= perf().pipe.max(1) {
+                return;
+            }
+            let job = &b.jobs[st.job];
+            let Ok((mut tf, mut proj)) = cam.single_mut() else { return };
+            *field = CutField { data: Arc::new(field_buffer(b, job).expect("field")), gen: field.gen + 1 };
+            let bounds = pack.0.manifest.bounds;
+            let (otf, oproj) = job.frame.camera(bounds[1], bounds[4]);
+            *tf = otf;
+            *proj = oproj;
+            clear.0 = if job.transparent { Color::NONE } else { opaque_background() };
+            if !perf().no_readback {
+                if job.heights.is_some() {
+                    heights.as_mut().unwrap().gen = st.job as u64 + 1;
+                }
+                commands
+                    .spawn(bevy::render::view::screenshot::Screenshot::image(target.image.clone()))
+                    .observe(save_tile(job.out.clone(), job.transparent));
+            }
+            st.job += 1;
+            return;
+        }
+        if perf().no_readback {
+            st.arrived += 1;
+            if st.arrived < 4 {
+                return;
+            }
+        } else if st.arrived < n || st.heights_arrived < want_heights {
+            return;
+        }
+        let ms = st.start.unwrap().elapsed().as_secs_f32() * 1000.0;
+        st.times_ms = vec![ms / n as f32; n];
+        st.phase = Phase::Draining;
+        return;
+    }
     match st.phase {
         Phase::Loading => {
             // The same gate `auto_screenshot` uses, and for the same reason: a draw specialization
@@ -757,12 +872,25 @@ fn drive_batch(
             st.phase = if st.job < b.jobs.len() { Phase::Arming(0) } else { Phase::Draining };
         }
         Phase::Draining => {
+            if st.rendered.is_none() {
+                st.rendered = Some(Instant::now());
+                let s = st.rendered.unwrap() - st.start.unwrap();
+                info!("PERF frames={} render_s={:.3} pending_saves={}", st.frames, s.as_secs_f32(), st.saves.len());
+            }
             st.saves.retain_mut(|t| block_on(future::poll_once(t)).is_none());
             if !st.saves.is_empty() {
                 return;
             }
             let total = st.start.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0);
             let n = st.times_ms.len().max(1);
+            let us: Vec<f32> = PERF_US
+                .iter()
+                .map(|v| v.load(std::sync::atomic::Ordering::Relaxed) as f32 / 1000.0 / n as f32)
+                .collect();
+            info!(
+                "PERF drain_s={:.3} per-tile ms: colour convert/encode/write {:.2}/{:.2}/{:.2}, heights {:.2}/{:.2}/{:.2}",
+                st.rendered.unwrap().elapsed().as_secs_f32(), us[0], us[1], us[2], us[3], us[4], us[5]
+            );
             let mean = st.times_ms.iter().sum::<f32>() / n as f32;
             info!(
                 "ortho batch: {} tile(s) in {total:.2} s ({mean:.0} ms/tile rendered, \
@@ -801,6 +929,14 @@ fn save_tile(
                     return;
                 }
             };
+            if perf().split {
+                let img = timed(0, || if transparent {
+                    image::DynamicImage::from(dyn_img.to_rgba8())
+                } else {
+                    image::DynamicImage::from(dyn_img.to_rgb8())
+                });
+                return perf_save(img, &out, 0);
+            }
             if let Some(dir) = out.parent() {
                 if let Err(e) = std::fs::create_dir_all(dir) {
                     error!("ortho batch: {}: {e}", dir.display());
@@ -819,15 +955,19 @@ fn save_tile(
         });
         st.saves.push(task);
         st.captured = true;
+        st.arrived += 1;
     }
 }
 
 fn save_heights(out: &Path, d: &crate::ortho_heights::Depth, eye_y: f32, near: f32, far: f32) {
-    let px = heights_png(d, eye_y, near, far);
+    let px = timed(3, || heights_png(d, eye_y, near, far));
     let Some(img) = image::ImageBuffer::<image::Luma<u16>, _>::from_raw(d.width, d.height, px) else {
         error!("ortho batch: {}: depth is not {}x{}", out.display(), d.width, d.height);
         return;
     };
+    if perf().split {
+        return perf_save(image::DynamicImage::from(img), out, 3);
+    }
     if let Some(dir) = out.parent() {
         if let Err(e) = std::fs::create_dir_all(dir) {
             error!("ortho batch: {}: {e}", dir.display());

@@ -1402,6 +1402,34 @@ impl WallBvh {
         self.box_first(bmin, bmax, stack).is_some()
     }
 
+    /// Triangles whose AABB overlaps the box, with that AABB.
+    fn collect(&self, bmin: Vec3, bmax: Vec3, stack: &mut Vec<u32>, out: &mut Vec<(Vec3, Vec3, Tri)>) {
+        out.clear();
+        if self.tris.is_empty() {
+            return;
+        }
+        stack.clear();
+        stack.push(0);
+        while let Some(ni) = stack.pop() {
+            let node = self.nodes[ni as usize];
+            if node.min.cmpgt(bmax).any() || node.max.cmplt(bmin).any() {
+                continue;
+            }
+            if node.count > 0 {
+                let s = node.start as usize;
+                for t in &self.tris[s..s + node.count as usize] {
+                    let (mn, mx) = (t.a.min(t.b).min(t.c), t.a.max(t.b).max(t.c));
+                    if !(mn.cmpgt(bmax).any() || mx.cmplt(bmin).any()) {
+                        out.push((mn, mx, *t));
+                    }
+                }
+            } else {
+                stack.push(node.start);
+                stack.push(node.start + 1);
+            }
+        }
+    }
+
     /// The `mat` (source id when tagged) of the first wall triangle `box_overlaps` finds.
     fn box_first(&self, bmin: Vec3, bmax: Vec3, stack: &mut Vec<u32>) -> Option<u32> {
         if self.tris.is_empty() {
@@ -1679,6 +1707,37 @@ fn capsule_blocked(
             let p1 = Vec3::new(ncx + ox, fy1 + hy, ncz + oz);
             if bvh.segment_hit(p0, p1, stack) {
                 return true;
+            }
+        }
+    }
+    false
+}
+
+/// [`capsule_blocked`] against the triangles near the edge instead of the tree.
+#[allow(clippy::too_many_arguments)]
+fn capsule_blocked_by(cx: f32, cz: f32, fy0: f32, ncx: f32, ncz: f32, fy1: f32, cand: &[(Vec3, Vec3, Tri)]) -> bool {
+    let ex = ncx - cx;
+    let ez = ncz - cz;
+    let el = (ex * ex + ez * ez).sqrt();
+    if el < 1.0e-6 {
+        return false;
+    }
+    let (px, pz) = (-(ez / el), ex / el);
+    let r = Vec3::new(PLAYER_RADIUS + 1.0e-3, 1.0e-3, PLAYER_RADIUS + 1.0e-3);
+    let lo = Vec3::new(cx.min(ncx), fy0.min(fy1) + CAP_H[0], cz.min(ncz)) - r;
+    let hi = Vec3::new(cx.max(ncx), fy0.max(fy1) + CAP_H[2], cz.max(ncz)) + r;
+    for (mn, mx, t) in cand {
+        if mn.cmpgt(hi).any() || mx.cmplt(lo).any() {
+            continue;
+        }
+        for &o in &CAP_OFF {
+            let (ox, oz) = (px * o, pz * o);
+            for &hy in &CAP_H {
+                let p0 = Vec3::new(cx + ox, fy0 + hy, cz + oz);
+                let p1 = Vec3::new(ncx + ox, fy1 + hy, ncz + oz);
+                if moller_trumbore(p0, p1 - p0, t.a, t.b, t.c) {
+                    return true;
+                }
             }
         }
     }
@@ -2184,6 +2243,25 @@ fn write_stage_clearance(
 /// wide and the pivot sits at the hinge, so this must span the leaf plus a little for the frame.
 const DOOR_STAMP_R: f32 = 1.1;
 
+/// Wall and processor seconds since the last mark.
+pub fn perf_mark(name: &str) {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn GetProcessTimes(h: isize, a: *mut u64, b: *mut u64, k: *mut u64, u: *mut u64) -> i32;
+    }
+    static LAST: std::sync::Mutex<Option<(Instant, f64)>> = std::sync::Mutex::new(None);
+    let (mut a, mut b, mut k, mut u) = (0u64, 0u64, 0u64, 0u64);
+    unsafe { GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut k, &mut u) };
+    let cpu = (k + u) as f64 * 1e-7;
+    let mut last = LAST.lock().unwrap();
+    if let Some((t, c)) = *last {
+        let w = t.elapsed().as_secs_f64();
+        eprintln!("PERF {name}: wall {w:.2} s, cpu {:.2} s, {:.1} threads", cpu - c, (cpu - c) / w.max(1e-6));
+    }
+    *last = Some((Instant::now(), cpu));
+}
+
 pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
     if res <= 0.0 {
         return Err(anyhow!("res must be > 0 (got {res})"));
@@ -2195,6 +2273,7 @@ pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
     let t_tris = Instant::now();
     let stages = stages_dir();
     let (tris, walls, min_y, max_y, door_tris) = build_tris_tagged(pack, true);
+    perf_mark("triangles");
     let n_tris = tris.len();
     let n_walls = walls.len();
     let stairs = Stairs::of(pack, &tris, &walls);
@@ -2463,8 +2542,10 @@ pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
     // writes ONLY its OWN k-slice (par_chunks_mut ownership → race-free, no atomics); best_layer is
     // resolved per cell exactly as the router does, so the bit lands on the (node,d) A* checks. The
     // reverse bit is set independently when the neighbour cell processes its own outgoing edge.
+    perf_mark("bvh+cast");
     let t_bvh_w = Instant::now();
     let wall_bvh = WallBvh::build(walls);
+    perf_mark("wall bvh");
 
     // ---- AGENT-CLEARANCE PASS (Recast `rcErodeWalkableArea`, done properly) --------------------
     //
@@ -2564,6 +2645,8 @@ pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
         write_stage_clearance(dir, &wall_bvh, before, &heights, &door, (nx, k), (min_x, min_z, res))?;
     }
 
+    perf_mark("clearance");
+    let cand_on = std::env::var_os("PERF_NAV_CAND").is_some();
     let mut spot = vec![0u8; m];
 
     // `blk`/`wall_cell` exist to stop routes squeezing past walls the cell-centre sample missed.
@@ -2582,8 +2665,8 @@ pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
     // `only` limits it to the cells it marks; the others keep their values.
     let capsule_pass = |heights: &[f32], spot: &[u8], blk: &mut [u8], wall_cell: &mut [u8], only: Option<&[bool]>| {
         blk.par_chunks_mut(k).zip(wall_cell.par_iter_mut()).enumerate().for_each_init(
-            || Vec::<u32>::with_capacity(64),
-            |wstack, (c, (bout, wc))| {
+            || (Vec::<u32>::with_capacity(64), Vec::<(Vec3, Vec3, Tri)>::new()),
+            |(wstack, cand), (c, (bout, wc))| {
                 if let Some(only) = only {
                     if !only[c] {
                         return;
@@ -2604,6 +2687,12 @@ pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
                     }
                     any_floor = true;
                     let mut mask = 0u8;
+                    if cand_on {
+                        // Everything the edges' rays can touch: a cell and a spot offset either way.
+                        let r = res * 1.51 + PLAYER_RADIUS + 1.0e-3;
+                        let (lo, hi) = (Vec3::new(cx - r, floor_c - VAULT, cz - r), Vec3::new(cx + r, floor_c + VAULT + CAP_H[2] + 1.0e-3, cz + r));
+                        wall_bvh.collect(lo, hi, wstack, cand);
+                    }
                     for d in 0..8 {
                         let (dx, dz) = NB_BAKE[d];
                         let jx = ix as i64 + dx as i64;
@@ -2628,6 +2717,12 @@ pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
                         let (s0, s1) = (SPOTS[spot[c * k + l] as usize], SPOTS[spot[nc * k + nl as usize] as usize]);
                         let ncx = min_x + (jx as f32 + s1.0) * res;
                         let ncz = min_z + (jz as f32 + s1.1) * res;
+                        if cand_on {
+                            if !cand.is_empty() && capsule_blocked_by(cx + s0.0 * res, cz + s0.1 * res, floor_c, ncx, ncz, floor_nc, cand) {
+                                mask |= 1u8 << d;
+                            }
+                            continue;
+                        }
                         if capsule_blocked(cx + s0.0 * res, cz + s0.1 * res, floor_c, ncx, ncz, floor_nc, &wall_bvh, wstack) {
                             mask |= 1u8 << d;
                         }
@@ -2667,6 +2762,7 @@ pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
     if blk_on && !wall_bvh.tris.is_empty() {
         capsule_pass(&heights, &spot, &mut blk, &mut wall_cell, None);
     }
+    perf_mark("capsule pass");
     let blocked_edges = blk.iter().map(|b| b.count_ones() as usize).sum::<usize>();
     let wall_cells = wall_cell.iter().filter(|&&w| w != 0).count();
     eprintln!(
@@ -2752,6 +2848,7 @@ pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
     // the result to the nodes around it. Only stairs: elsewhere the same retry finds crevices under
     // rocks and rims of roofs. Floor that has nodes is left alone: more of them on a flight that
     // works only joins levels that are apart.
+    perf_mark("prune+re-run");
     if off_centre_on() && clearance_on && !wall_bvh.tris.is_empty() {
         let t_off = Instant::now();
         let a = agent();
@@ -2912,6 +3009,7 @@ pub fn bake(pack: &Pack, res: f32, k: usize) -> Result<Baked> {
         );
     }
 
+    perf_mark("off-centre");
     Ok(Baked {
         dataset: pack.manifest.dataset.clone(),
         min_x,
@@ -4264,6 +4362,7 @@ pub fn run_cli(args: &[String]) -> i32 {
     let dir_path = Path::new(&dir);
 
     let t0 = Instant::now();
+    perf_mark("");
     eprintln!("bake-nav: loading pack '{dir}'");
     let pack = match Pack::load(dir_path) {
         Ok(p) => p,
