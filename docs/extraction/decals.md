@@ -170,6 +170,8 @@ The decal's own normal map is not applied.
 
 `atlas project-decals` (`viewer/src/decal_project.rs`) clips each receiver's triangles to the box and
 writes `meshes/decal_bake_<i>__gen.obj` with a `.vcol.npy` beside it, lifted 12 mm off the surface.
+A tree over the receivers' boxes and one per mesh pick the triangles near the box, whose bounds need the
+dual basis because a sheared projector's axes are not orthogonal; mesh bounds come from the `.msh`.
 COLOR_0 carries what the shader needs per pixel: rgb = box position (0..1), a = the receiver's smooth
 normal along box Y mapped to 0..1. `gpu_draw.wgsl` `projected_fade()` evaluates N and E from it with
 the material's `decal` block (`normalClip`, `normalFade`, `edgeClip`, `edgeFade`, `alphaMultiplier`).

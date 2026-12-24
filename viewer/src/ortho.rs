@@ -9,11 +9,13 @@
 use bevy::camera::{OrthographicProjection, Projection, RenderTarget};
 use bevy::prelude::*;
 use bevy::render::render_resource::{TextureFormat, TextureUsages};
-use bevy::tasks::{block_on, futures_lite::future, IoTaskPool, Task};
 use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
+
+use crate::ortho_readback::{ReadbackRequest, Tile};
 
 #[path = "ortho_relief.rs"]
 mod relief;
@@ -508,19 +510,14 @@ pub fn capturing() -> bool {
     *ON.get_or_init(|| ortho_capture().is_some())
 }
 
-/// True when some batch job asks for heights, so the depth readback must be installed.
-pub fn capture_heights() -> bool {
-    batch().is_some_and(|b| b.jobs.iter().any(|j| j.heights.is_some()))
-}
-
 /// World Y of a heights PNG value `v`: `v / 100 - HEIGHTS_OFFSET_M` metres; 0 is nothing drawn.
 pub const HEIGHTS_OFFSET_M: f32 = 200.0;
 
 /// Reverse-z depth to a 16-bit heights image: centimetres above `-HEIGHTS_OFFSET_M`, clamped to
 /// 1..=65535, and 0 where depth is still the clear value. Orthographic depth is linear in distance:
 /// 1 at `near`, 0 at `far`.
-fn heights_png(d: &crate::ortho_heights::Depth, eye_y: f32, near: f32, far: f32) -> Vec<u16> {
-    d.data
+fn heights_png(depth: &[f32], (eye_y, near, far): (f32, f32, f32)) -> Vec<u16> {
+    depth
         .iter()
         .map(|&z| {
             if z <= 0.0 {
@@ -574,46 +571,30 @@ impl CaptureTarget {
     }
 }
 
-/// Where the batch driver is in the one job it is working on.
-#[derive(Default, PartialEq, Eq, Clone, Copy, Debug)]
-enum Phase {
-    /// Waiting for the pack, the GPU build and the draw pipelines, then settling.
-    #[default]
-    Loading,
-    /// The camera is on this job's square; let the frames that need it go through.
-    Arming(u32),
-    /// Readback requested; waiting for the pixels.
-    Reading,
-    /// Every tile written; waiting on the PNG encoders.
-    Draining,
-}
+/// Tiles drawn but not yet copied back. Kept low so the GPU has idle time: with it saturated (three
+/// and more) some tiles come out one level off in a few pixels, as if its driver ran the same
+/// shader compiled differently for a while (docs/periscope/findings.md, Determinism).
+const MAX_READBACKS: usize = 2;
+/// Pixels rendered but not yet written as PNGs, which encode slower than the GPU draws.
+const MAX_UNSAVED_PIXELS: usize = 96 << 20;
 
 #[derive(Resource, Default)]
 struct BatchState {
-    job: usize,
-    phase: Phase,
     settle: i32,
-    /// Set by the screenshot observer when job `job`'s pixels have arrived.
-    captured: bool,
-    /// Job `job`'s heights readback is still outstanding.
-    heights_pending: bool,
-    /// PNG encodes, running on the IO pool so they overlap the next tile's render instead of
-    /// stalling it. Joined in `Draining`.
-    saves: Vec<Task<()>>,
+    /// Jobs whose frame has been drawn, and whose pixels have arrived; both in job order.
+    issued: usize,
+    arrived: usize,
     start: Option<Instant>,
-    job_start: Option<Instant>,
-    /// Per-tile wall time, for the summary line.
-    times_ms: Vec<f32>,
+    last_arrival: Option<Instant>,
+    saves: Arc<Saves>,
 }
 
-/// How many frames to hold a new camera before reading it back. One does: the camera is
-/// extracted and drawn in the frame it is set, and with `EFT_HIZ=0` nothing in the capture path
-/// is temporal (one matches four in pixels). `EFT_ORTHO_BATCH_ARM=<n>` tunes it.
-fn arm_frames() -> u32 {
-    std::env::var("EFT_ORTHO_BATCH_ARM")
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(1)
+/// What the encoding threads report back.
+#[derive(Default)]
+struct Saves {
+    /// Jobs whose files are written.
+    done: AtomicUsize,
+    error: Mutex<Option<String>>,
 }
 
 /// Frames to wait once everything has loaded, before the first tile. The load gate already
@@ -626,157 +607,121 @@ fn batch_settle_frames() -> i32 {
         .unwrap_or(1)
 }
 
-/// Render every job in the batch from the one pack load: point the camera at a square, let it
-/// settle, read the offscreen target back, write the PNG off-thread, move to the next.
+/// Render every job in the batch from the one pack load: each frame draws one job, whose pixels
+/// are copied back while the next ones draw and encoded on the worker threads. The camera rests
+/// while too many tiles are on their way.
 #[allow(clippy::too_many_arguments)]
 fn drive_batch(
-    mut commands: Commands,
     mut st: ResMut<BatchState>,
     target: Option<Res<CaptureTarget>>,
     pending: Res<crate::PendingMapLoad>,
     gpu_load: Option<Res<crate::render::GpuLoadSignal>>,
     pack: Option<Res<crate::render::LoadedPack>>,
     render_path: Res<crate::render::RenderPath>,
-    mut cam: Query<(&mut Transform, &mut Projection), With<crate::render::CullCamera>>,
+    mut cam: Query<(&mut Camera, &mut Transform, &mut Projection), With<crate::render::CullCamera>>,
     mut clear: ResMut<ClearColor>,
     mut field: ResMut<CutField>,
-    mut heights: Option<ResMut<crate::ortho_heights::HeightsRequest>>,
+    mut readback: ResMut<ReadbackRequest>,
     mut exit: MessageWriter<bevy::app::AppExit>,
 ) {
     let Some(b) = batch() else { return };
     let Some(target) = target else { return };
     let Some(pack) = pack else { return };
+    let mut fail = |what: String| {
+        error!("ortho batch: {what}");
+        exit.write(bevy::app::AppExit::error());
+    };
 
-    match st.phase {
-        Phase::Loading => {
-            // The same gate `auto_screenshot` uses, and for the same reason: a draw specialization
-            // still compiling draws NOTHING, with no error and no missing resource, so an early
-            // capture yields a sky-only image that looks like a real render.
-            let pipelines_ok = *render_path != crate::render::RenderPath::GpuDriven
-                || crate::render::gpu_driven::DRAW_PIPELINES_READY
-                    .load(std::sync::atomic::Ordering::Relaxed);
-            let mut ready = pending.loading().is_none()
-                && gpu_load.as_ref().map(|s| !s.in_progress()).unwrap_or(true)
-                && pipelines_ok;
-            if ready {
-                match relief::ready() {
-                    Ok(r) => ready = r,
-                    Err(e) => {
-                        error!("ortho batch: {e}");
-                        exit.write(bevy::app::AppExit::error());
-                        return;
-                    }
-                }
+    let Some(start) = st.start else {
+        // The same gate `auto_screenshot` uses, and for the same reason: a draw specialization
+        // still compiling draws NOTHING, with no error and no missing resource, so an early
+        // capture yields a sky-only image that looks like a real render.
+        let pipelines_ok = *render_path != crate::render::RenderPath::GpuDriven
+            || crate::render::gpu_driven::DRAW_PIPELINES_READY.load(Ordering::Relaxed);
+        let mut ready = pending.loading().is_none()
+            && gpu_load.as_ref().map(|s| !s.in_progress()).unwrap_or(true)
+            && pipelines_ok
+            && crate::ortho_readback::READY.load(Ordering::Relaxed);
+        if ready {
+            match relief::ready() {
+                Ok(r) => ready = r,
+                Err(e) => return fail(e),
             }
-            if !ready {
-                st.settle = 0;
-                return;
-            }
-            st.settle += 1;
-            if st.settle < batch_settle_frames() {
-                return;
-            }
+        }
+        st.settle = if ready { st.settle + 1 } else { 0 };
+        if ready && st.settle >= batch_settle_frames() {
             st.start = Some(Instant::now());
-            st.phase = Phase::Arming(0);
         }
-        Phase::Arming(n) => {
-            if n == 0 {
-                let Ok((mut tf, mut proj)) = cam.single_mut() else { return };
-                let frame = b.jobs[st.job].frame;
-                // A tile that silently lost its field would render uncut and look plausible.
-                match field_buffer(b, &b.jobs[st.job]) {
-                    Ok(data) => *field = CutField { data: Arc::new(data), gen: field.gen + 1 },
-                    Err(e) => {
-                        error!("ortho batch: job {} field: {e}", st.job);
-                        exit.write(bevy::app::AppExit::error());
-                        return;
-                    }
-                }
-                let bounds = pack.0.manifest.bounds;
-                let (otf, oproj) = frame.camera(bounds[1], bounds[4]);
-                *tf = otf;
-                *proj = oproj;
-                // Transparent layers clear to nothing at all; opaque ones to the Blender world
-                // colour `setup` chose from the light rig.
-                clear.0 = if b.jobs[st.job].transparent {
-                    Color::NONE
-                } else {
-                    opaque_background()
-                };
-                st.job_start = Some(Instant::now());
+        return;
+    };
+
+    let bounds = pack.0.manifest.bounds;
+    for tile in crate::ortho_readback::arrived() {
+        let i = st.arrived;
+        let job = &b.jobs[i];
+        let tile = match tile {
+            Ok(tile) => tile,
+            Err(e) => return fail(format!("job {i}: {e}")),
+        };
+        let ms = st.last_arrival.unwrap_or(start).elapsed().as_secs_f32() * 1000.0;
+        info!("ortho batch: tile {}/{} -> {} ({ms:.0} ms)", i + 1, b.jobs.len(), job.out.display());
+        st.last_arrival = Some(Instant::now());
+        st.arrived += 1;
+        let (saves, clip) = (st.saves.clone(), job.frame.clip(bounds[1], bounds[4]));
+        rayon::spawn(move || {
+            if let Err(e) = save_tile(job, tile, clip) {
+                saves.error.lock().unwrap().get_or_insert(e);
             }
-            if n + 1 < arm_frames() {
-                st.phase = Phase::Arming(n + 1);
-                return;
-            }
-            st.captured = false;
-            let job = &b.jobs[st.job];
-            st.heights_pending = job.heights.is_some();
-            if st.heights_pending {
-                let Some(req) = heights.as_mut() else { return };
-                req.gen = st.job as u64 + 1;
-            }
-            commands
-                .spawn(bevy::render::view::screenshot::Screenshot::image(target.image.clone()))
-                .observe(save_tile(job.out.clone(), job.transparent));
-            st.phase = Phase::Reading;
-        }
-        Phase::Reading => {
-            if st.heights_pending {
-                let job = &b.jobs[st.job];
-                match crate::ortho_heights::take(st.job as u64 + 1) {
-                    None => {}
-                    Some(Err(e)) => {
-                        error!("ortho batch: job {} heights: {e}", st.job);
-                        exit.write(bevy::app::AppExit::error());
-                        return;
-                    }
-                    Some(Ok(depth)) => {
-                        let bounds = pack.0.manifest.bounds;
-                        let (eye_y, near, far) = job.frame.clip(bounds[1], bounds[4]);
-                        let out = job.heights.clone().unwrap();
-                        st.saves.push(IoTaskPool::get().spawn(async move {
-                            save_heights(&out, &depth, eye_y, near, far);
-                        }));
-                        st.heights_pending = false;
-                    }
-                }
-            }
-            if !st.captured || st.heights_pending {
-                return;
-            }
-            let ms = st.job_start.map(|t| t.elapsed().as_secs_f32() * 1000.0).unwrap_or(0.0);
-            st.times_ms.push(ms);
-            info!(
-                "ortho batch: tile {}/{} -> {} ({ms:.0} ms)",
-                st.job + 1,
-                b.jobs.len(),
-                b.jobs[st.job].out.display()
-            );
-            st.job += 1;
-            st.phase = if st.job < b.jobs.len() { Phase::Arming(0) } else { Phase::Draining };
-        }
-        Phase::Draining => {
-            st.saves.retain_mut(|t| block_on(future::poll_once(t)).is_none());
-            if !st.saves.is_empty() {
-                return;
-            }
-            let total = st.start.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0);
-            let n = st.times_ms.len().max(1);
-            let mean = st.times_ms.iter().sum::<f32>() / n as f32;
-            info!(
-                "ortho batch: {} tile(s) in {total:.2} s ({mean:.0} ms/tile rendered, \
-                 {:.0} ms/tile including the one-time load)",
-                st.times_ms.len(),
-                total * 1000.0 / n as f32
-            );
-            exit.write(bevy::app::AppExit::Success);
-        }
+            saves.done.fetch_add(1, Ordering::Release);
+        });
     }
+    if let Some(e) = st.saves.error.lock().unwrap().take() {
+        return fail(e);
+    }
+    let saved = st.saves.done.load(Ordering::Acquire);
+    if saved == b.jobs.len() {
+        let total = start.elapsed().as_secs_f32();
+        let rendered = st.last_arrival.map_or(0.0, |t| (t - start).as_secs_f32());
+        let n = b.jobs.len() as f32;
+        info!(
+            "ortho batch: {} tile(s) in {total:.2} s ({:.1} ms/tile rendered, {:.1} ms/tile written)",
+            b.jobs.len(),
+            rendered * 1000.0 / n,
+            total * 1000.0 / n
+        );
+        exit.write(bevy::app::AppExit::Success);
+        return;
+    }
+
+    let Ok((mut camera, mut tf, mut proj)) = cam.single_mut() else { return };
+    let max_unsaved = (MAX_UNSAVED_PIXELS / (b.pixels as usize).pow(2)).max(1);
+    let draw = st.issued < b.jobs.len()
+        && st.issued - st.arrived < MAX_READBACKS
+        && st.issued - saved < max_unsaved;
+    if camera.is_active != draw {
+        camera.is_active = draw;
+    }
+    if !draw {
+        return;
+    }
+    let job = &b.jobs[st.issued];
+    // A tile that silently lost its field would render uncut and look plausible.
+    match field_buffer(b, job) {
+        Ok(data) => *field = CutField { data: Arc::new(data), gen: field.gen + 1 },
+        Err(e) => return fail(format!("job {} field: {e}", st.issued)),
+    }
+    (*tf, *proj) = job.frame.camera(bounds[1], bounds[4]);
+    // Transparent layers clear to nothing at all; opaque ones to the Blender world colour `setup`
+    // chose from the light rig.
+    clear.0 = if job.transparent { Color::NONE } else { opaque_background() };
+    st.issued += 1;
+    *readback = ReadbackRequest {
+        gen: st.issued as u64,
+        heights: job.heights.is_some(),
+        image: target.image.clone(),
+    };
 }
 
-/// Encode and write one tile on the IO pool, so the next tile's render does not wait on PNG
-/// compression (the single largest per-tile cost once the pack is resident).
 /// The clear colour an opaque tile uses: the Blender world the rig's ambient comes from, or
 /// Atlas's own clear when the capture asked for the pack's look.
 fn opaque_background() -> Color {
@@ -786,57 +731,41 @@ fn opaque_background() -> Color {
     }
 }
 
-fn save_tile(
-    out: PathBuf,
-    transparent: bool,
-) -> impl FnMut(On<bevy::render::view::screenshot::ScreenshotCaptured>, ResMut<BatchState>) {
-    move |captured, mut st| {
-        let img = captured.image.clone();
-        let out = out.clone();
-        let task = IoTaskPool::get().spawn(async move {
-            let dyn_img = match img.try_into_dynamic() {
-                Ok(d) => d,
-                Err(e) => {
-                    error!("ortho batch: {} not readable as an image: {e}", out.display());
-                    return;
-                }
-            };
-            if let Some(dir) = out.parent() {
-                if let Err(e) = std::fs::create_dir_all(dir) {
-                    error!("ortho batch: {}: {e}", dir.display());
-                    return;
-                }
-            }
-            // RGB or RGBA, matching `render_chunk.py`'s `color_mode`.
-            let written = if transparent {
-                dyn_img.to_rgba8().save(&out)
+/// Encode and write one tile: RGB or RGBA, matching `render_chunk.py`'s `color_mode`, and its
+/// heights. `clip` is the frame's [`OrthoCapture::clip`].
+fn save_tile(job: &CaptureJob, tile: Tile, clip: (f32, f32, f32)) -> Result<(), String> {
+    let (width, height) = (tile.width, tile.height);
+    let channels = if job.transparent { 4 } else { 3 };
+    let (colour, heights) = tile.read(|rows, stride, depth| {
+        let mut colour = Vec::with_capacity(width as usize * height as usize * channels);
+        for row in rows.chunks_exact(stride) {
+            let row = &row[..width as usize * 4];
+            if job.transparent {
+                colour.extend_from_slice(row);
             } else {
-                dyn_img.to_rgb8().save(&out)
-            };
-            if let Err(e) = written {
-                error!("ortho batch: {}: {e}", out.display());
+                colour.extend(row.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]));
             }
-        });
-        st.saves.push(task);
-        st.captured = true;
-    }
-}
-
-fn save_heights(out: &Path, d: &crate::ortho_heights::Depth, eye_y: f32, near: f32, far: f32) {
-    let px = heights_png(d, eye_y, near, far);
-    let Some(img) = image::ImageBuffer::<image::Luma<u16>, _>::from_raw(d.width, d.height, px) else {
-        error!("ortho batch: {}: depth is not {}x{}", out.display(), d.width, d.height);
-        return;
-    };
-    if let Some(dir) = out.parent() {
-        if let Err(e) = std::fs::create_dir_all(dir) {
-            error!("ortho batch: {}: {e}", dir.display());
-            return;
         }
-    }
-    if let Err(e) = img.save(out) {
-        error!("ortho batch: {}: {e}", out.display());
-    }
+        (colour, depth.map(|d| heights_png(d, clip)))
+    });
+    let write = |out: &Path, save: &dyn Fn() -> image::ImageResult<()>| {
+        out.parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .map_err(|e| e.to_string())
+            .and_then(|_| save().map_err(|e| e.to_string()))
+            .map_err(|e| format!("{}: {e}", out.display()))
+    };
+    let kind = if job.transparent { image::ColorType::Rgba8 } else { image::ColorType::Rgb8 };
+    let save_colour =
+        || write(&job.out, &|| image::save_buffer(&job.out, &colour, width, height, kind));
+    let save_heights = || match (&job.heights, &heights) {
+        (Some(out), Some(px)) => write(out, &|| {
+            image::save_buffer(out, bytemuck::cast_slice(px), width, height, image::ColorType::L16)
+        }),
+        _ => Ok(()),
+    };
+    let (a, b) = rayon::join(save_colour, save_heights);
+    a.and(b)
 }
 
 /// Overlay lines (zone outlines, routes) draw outside the cut field and would land in every tile.
@@ -858,11 +787,11 @@ impl Plugin for OrthoBatchPlugin {
         }
         app.init_resource::<BatchState>()
             .init_resource::<CutField>()
-            .add_plugins(ExtractResourcePlugin::<CutField>::default())
+            .add_plugins((
+                ExtractResourcePlugin::<CutField>::default(),
+                crate::ortho_readback::OrthoReadbackPlugin,
+            ))
             .add_systems(Update, drive_batch);
-        if capture_heights() {
-            app.add_plugins(crate::ortho_heights::OrthoHeightsPlugin);
-        }
         if relief::relief().is_some() {
             app.add_plugins(relief::OrthoReliefPlugin);
         }

@@ -83,9 +83,15 @@ reboot or another pack is slower.
 
 ## Determinism
 
-- **Within a process.** After freezing the clock, identical jobs agree byte for byte bar two
-  pixels.
-- **Across processes.** 44 of 64 tiles are identical. The rest differ in 0.0012% of pixels
-  (3,797 of 326M, 389 by more than 8 levels).
-- **Where the residual sits.** In thin seams where coplanar surfaces meet. That is consistent
-  with unstable draw order from the cull's atomic append; inferred, not proven.
+- **Measured.** Two processes write the same tiles byte for byte: every colour and heights file
+  of whole-map batches on Customs (490 tiles) and Streets (528), and of region batches, which
+  also match the whole-map ones. A difference between two renders of one pack is a change.
+- **What it rests on.** The animation clock is frozen, the cull keeps each mesh's instances in
+  pack order (`gpu_cull.wgsl` `cs_compact`), since surfaces of one mesh at equal depth show the
+  last drawn, and glass walls are built in edge order. Hi-Z stays off: it reads the last frame.
+- **A saturated GPU breaks it.** With three or more tiles waiting to be copied back, up to 60 of
+  Customs' 490 tiles came out one level off in up to 160 pixels each (RTX 3060 Ti, driver
+  616.92); with two, none in 17 whole-map runs. In those tiles the depth, the world position, the
+  normal and the view vector are bit-identical but `dot(N, V)` is not, so the same shader ran in
+  another compiled form; that the driver swaps it is an inference. Hence
+  `ortho.rs` `MAX_READBACKS`.

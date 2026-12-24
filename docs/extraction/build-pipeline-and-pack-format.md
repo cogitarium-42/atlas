@@ -150,7 +150,9 @@ Every file a pack can carry, and who writes it:
 
 `packs/shared/` is the map-agnostic tier, resolved pack-local → shared → cwd: `loot.json`, `tasks.json`, `grade_lut.bin` (copied by assemble when newer, `eft_pipeline/assemble_bevy.py:1390`), `nav_agents.json` (stage 1b), `icons/`, `task_images/`, plus other global catalogs.
 
-**Atomic emission** (`eft_pipeline/assemble_bevy.py:682`): assemble writes into `<pack>.building`, then at the end moves every file the staging dir LACKS out of the live pack (sidecar migration), renames the live pack to `<pack>.old`, renames staging into place, and deletes `.old` (`:1414`). The migration is unfiltered, which is exactly why stages 3/6/8 each verify FRESHNESS by mtime instead of file presence - a carried-across `nav.bin`/`gamedata.json`/`volume.bin` from the previous build is otherwise indistinguishable from a fresh one.
+**Atomic emission** (`eft_pipeline/assemble_bevy.py:682`): assemble writes into `<pack>.building`, then at the end renames the live pack to `<pack>.old`, moves every file the staging dir LACKS out of it (sidecar migration), renames staging into place, and deletes `.old` (`:1414`). The migration is unfiltered, which is exactly why stages 3/6/8 each verify FRESHNESS by mtime instead of file presence - a carried-across `nav.bin`/`gamedata.json`/`volume.bin` from the previous build is otherwise indistinguishable from a fresh one.
+
+**A pack in use cannot be replaced.** An ortho batch maps `meshes.bin` until it ends, and Windows renames no directory with an open file in it. `build_map.py`, `assemble_bevy` and `install_pack.py` look for an open file (`eft_pipeline/pack_swap.py`) before they write anything and stop naming it; a pack opened later makes the first rename fail, which leaves the shipped pack whole. The interactive viewer reads `meshes.bin` whole and closes it.
 
 ---
 
@@ -216,7 +218,11 @@ The **instance layout descriptor** is the anti-drift mechanism. The consumer res
 
 ## meshes.bin
 
-Two concatenated sections, no header: `[all interleaved vertices][all u32 indices]`. `idxOffset` is patched to `len(vertex_section) + local_index_offset` after the vertex section is final (`eft_pipeline/assemble_bevy.py:1121`; the section length `vlen` is taken at `:1119`).
+Two concatenated sections, no header: `[all interleaved vertices][all u32 indices]`. `idxOffset` is patched to `len(vertex_section) + local_index_offset` after the vertex section is final.
+
+Worker processes build the geometry (`_group_spilled`) and append it to one `spill_<pid>.bin` each in the staging directory; the main process appends the vertices to `meshes.bin` as the groups arrive in order, then the indices, and deletes the spill files. They are opened short-lived, so with memory to spare Windows never writes them to disk.
+
+An ortho batch reads it as a mapping (`LoadOptions::BATCH`): never rewrite `meshes.bin` in place, only by replacing the pack.
 
 Vertex record, **stride 36 B, little-endian** (`eft_pipeline/assemble_bevy.py:88`, asserted):
 
@@ -229,7 +235,7 @@ Vertex record, **stride 36 B, little-endian** (`eft_pipeline/assemble_bevy.py:88
 
 Indices are `<u4`, LOCAL to the mesh (`submesh.idxStart` is an offset within the mesh's own index run, not a global one).
 
-Per-submesh construction (`eft_pipeline/assemble_bevy.py:988`): take faces `F[f0 : f0+n]`; `f0 += n` MUST advance for skipped submeshes too, or every later submesh reads a face range shifted earlier by `n` and the last one loses its final `n` faces. UVs: `uv = uv_raw * (sx, sy) + (ox, oy)` from `_MainTex_ST`, then `uv.y = 1 - uv.y` (Unity bottom-left → PNG/wgpu top-left), in that order. Vertex dedup keys on `concat(round(pos,3), round(uv,3))` rows; smooth normals accumulate un-normalized face normals `cross(p1-p0, p2-p0)` into the deduped bins, then normalize.
+Per-submesh construction (`eft_pipeline/assemble_bevy.py:988`): take faces `F[f0 : f0+n]`; `f0 += n` MUST advance for skipped submeshes too, or every later submesh reads a face range shifted earlier by `n` and the last one loses its final `n` faces. UVs: `uv = uv_raw * (sx, sy) + (ox, oy)` from `_MainTex_ST`, then `uv.y = 1 - uv.y` (Unity bottom-left → PNG/wgpu top-left), in that order. Vertex dedup keys on `concat(round(pos,3), round(uv,3))` rows, tested once per distinct (vertex, uv) index pair; a row's first corner gives the vertex its unrounded values; smooth normals accumulate un-normalized face normals `cross(p1-p0, p2-p0)` into the deduped bins, then normalize.
 
 Bounding spheres are derived by the consumer, not shipped: center = mean of positions, radius = max distance from center, both in mesh-local space (`viewer/src/eftpack.rs:1681`).
 

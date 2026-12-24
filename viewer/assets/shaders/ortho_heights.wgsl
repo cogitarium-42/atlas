@@ -1,4 +1,4 @@
-// Ortho capture height readback (viewer/src/ortho_heights.rs): the main pass's depth, one f32 per
+// Ortho capture height readback (viewer/src/ortho_readback.rs): the main pass's depth, one f32 per
 // pixel, row-major. Reverse-z, so the MAXIMUM over MSAA samples is the nearest surface, which
 // under the straight-down camera is the topmost one. 0 means nothing was drawn.
 

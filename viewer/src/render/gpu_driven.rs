@@ -17,7 +17,8 @@
 //!   * PER FRAME (render world): upload the 6 Gribb-Hartmann frustum planes (tiny
 //!     uniform); a compute node runs `cs_reset` (rewrite indirect args, zero
 //!     instance_count) then `cs_cull` (one thread/instance: sphere-vs-frustum â†’
-//!     atomicAdd instance_count, write visible[instanceBase+slot]=i). The draw is a
+//!     mark survivors), `cs_scan` and `cs_compact` (write visible[instanceBase+slot]=i in
+//!     instance order, count them in the indirect args). The draw is a
 //!     Transparent3d phase item whose render command loops
 //!     `draw_indexed_indirect` per mesh; the vertex shader fetches the affine from
 //!     the instances SSBO via `visible[instance_index]`.
@@ -30,6 +31,8 @@ use core::num::NonZeroU32;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+
+use rayon::prelude::*;
 
 use bevy::core_pipeline::core_3d::{
     graph::{Core3d, Node3d},
@@ -170,6 +173,8 @@ const _: () = assert!(std::mem::size_of::<CullUniform>() == 224);
 
 /// Stride of one indirect draw record, in bytes.
 pub const DRAW_ARG_STRIDE: u64 = 20;
+/// Instances per `blocks` entry in gpu_cull.wgsl (`BLOCK_WORDS` words of 32).
+const CULL_BLOCK: u32 = 64 * 32;
 /// The u32 material index is written as `f32::from_bits(material_id)` so vertex_data stays a single
 /// `Vec<f32>`; the GPU reads that slot as `Uint32` and recovers the id bit-exact (a pure
 /// reinterpretation, NOT a numeric cast, which would corrupt large ids). The colour slot is
@@ -854,6 +859,9 @@ fn shadow_map_size() -> u32 {
     use std::sync::OnceLock;
     static S: OnceLock<u32> = OnceLock::new();
     *S.get_or_init(|| {
+        if !super::shadows_env_allow() {
+            return 256; // never drawn, but bound
+        }
         std::env::var("EFT_SHADOW_SIZE")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
@@ -2141,6 +2149,477 @@ fn unseen_textures(
     (albedo, normal)
 }
 
+/// f32 slots of one vertex in the global vertex buffer.
+const VERTEX_FLOATS: usize = DRAW_VERTEX_STRIDE as usize / 4;
+
+/// Turns a pack's meshes into the records of the global vertex and index buffers. The vertex layout
+/// is pack-wide (one manifest.vertex for every mesh).
+struct MeshEncoder<'a> {
+    bytes: &'a [u8],
+    materials: &'a [GpuMaterial],
+    stride: usize,
+    pos_off: usize,
+    nrm_off: Option<usize>,
+    uv_off: Option<usize>,
+    col_off: Option<usize>,
+}
+
+/// A mesh's interleaved vertices and u32 indices, in range.
+#[derive(Clone, Copy)]
+struct MeshSource<'a> {
+    entry: &'a crate::eftpack::MeshEntry,
+    vertices: &'a [u8],
+    indices: &'a [u8],
+}
+
+/// Per-vertex material index and UV of one mesh; reused between meshes.
+#[derive(Default)]
+struct VertexTables {
+    material: Vec<u32>,
+    uv: Vec<[f32; 2]>,
+}
+
+impl<'a> MeshEncoder<'a> {
+    fn new(pack: &'a Pack, materials: &'a [GpuMaterial]) -> Self {
+        let layout = &pack.manifest.vertex;
+        let offset = |name| layout.attr(name).map(|a| a.offset as usize);
+        Self {
+            bytes: &pack.meshes_bin,
+            materials,
+            stride: layout.stride as usize,
+            pos_off: offset("position").expect("vertex layout must define a 'position' attribute"),
+            nrm_off: offset("normal"),
+            uv_off: offset("uv"),
+            col_off: offset("color"),
+        }
+    }
+
+    /// `None` for an empty mesh, or one whose byte range the pack does not hold.
+    fn source(&self, m: &'a crate::eftpack::MeshEntry) -> Option<MeshSource<'a>> {
+        let (v0, i0) = (m.vtx_offset as usize, m.idx_offset as usize);
+        let v1 = v0 + m.vtx_count as usize * self.stride;
+        let i1 = i0 + m.idx_count as usize * 4;
+        if v1 > self.bytes.len() || i1 > self.bytes.len() {
+            warn!("gpu-driven: mesh {} '{}' skipped: byte range out of bounds", m.id, m.name);
+            return None;
+        }
+        if m.vtx_count == 0 || m.idx_count == 0 {
+            return None;
+        }
+        Some(MeshSource { entry: m, vertices: &self.bytes[v0..v1], indices: &self.bytes[i0..i1] })
+    }
+
+    fn read_indices(mesh: MeshSource, out: &mut [u32]) {
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = crate::eftpack::read_u32(mesh.indices, i * 4);
+        }
+    }
+
+    fn has_glass(&self, m: &crate::eftpack::MeshEntry) -> bool {
+        m.submeshes.iter().any(|sm| {
+            self.materials
+                .get(sm.material_id as usize)
+                .is_some_and(|mt| mt.flags & (MAT_FLAG_GLASS_MASK | MAT_FLAG_GLASS_TRS) != 0)
+        })
+    }
+
+    fn vertex_tables(&self, mesh: MeshSource, local_idx: &[u32], tables: &mut VertexTables) {
+        let &MeshEncoder { stride: vstride, pos_off, uv_off, .. } = self;
+        let (m, n) = (mesh.entry, mesh.entry.vtx_count as usize);
+        let vb = mesh.vertices;
+        let VertexTables { material: vert_mat, uv: vert_uv } = tables;
+        // M3: per-vertex material index. Each submesh is a contiguous index range into this
+        // mesh's single vertex array; across ALL multi-submesh meshes in this pack the
+        // submeshes reference DISJOINT vertex sets (measured: zero cross-submesh sharing),
+        // so tagging each referenced vertex with its submesh's materialId needs NO vertex
+        // duplication. Verts not referenced by any submesh are never rasterized (they are
+        // absent from the drawn index run), so the fallback material is irrelevant; we seed
+        // it to the first submesh's id for safety.
+        let default_mat = m.submeshes.first().map(|s| s.material_id).unwrap_or(0);
+        vert_mat.clear();
+        vert_mat.resize(n, default_mat);
+        for sm in &m.submeshes {
+            let start = sm.idx_start as usize;
+            let end = start + sm.idx_count as usize;
+            for &vi in &local_idx[start..end.min(local_idx.len())] {
+                if (vi as usize) < n {
+                    vert_mat[vi as usize] = sm.material_id;
+                }
+            }
+        }
+
+        // --- Puddle re-UV (load-time; fixes hard-edged water/puddle decals) ---------------------
+        // EFT's real puddles are small `decal_plane` quads (~5 m) whose [0,1] UVs map the WHOLE
+        // City_puddle_big soft-blob stamp -> soft feathered edges. But some puddle materials are baked
+        // onto huge ROAD-strip submeshes (e.g. 77x318 m) with the puddle texture mapped ~[0,1] across
+        // the ENTIRE strip. Every visible fragment then samples a <3% UV window deep in the blob's
+        // OPAQUE CORE (alpha ~1 there, at ANY mip), so the strip renders as a uniform HARD-edged slab.
+        // Fix: for such STRETCHED water strips, ignore the unreliable baked UVs and planar-project the
+        // LOCAL position onto the strip's plane at a fixed PUDDLE-sized metric scale, so the blob (soft
+        // rim included) repeats every few metres -> a field of soft-edged puddles like the decal_planes.
+        // Data-driven + map-agnostic (geometry only, no texture/mesh names):
+        //   * textured water only (untextured deep water is the opaque path);
+        //   * STRETCHED: local extent / baked-UV-span >> a puddle. The 5 m decal_planes are ~5 m/tile and
+        //     stay untouched; the 300 m road strips are ~200 m/tile -> re-projected.
+        //   * genuinely 2D: the strip's SECOND-widest axis must exceed a puddle, else it is a 1D
+        //     tire-mark / water-trail streak authored to tile along one axis -> leave it alone.
+        // (The matte flag is deliberately NOT a gate: the stretched-water heuristic mis-tags these big
+        // road puddles as matte; matte only kills reflection in the shader, not edge softness.)
+        const PUDDLE_TARGET_M: f32 = 6.0; // one soft blob per ~6 m (decal_plane puddles are ~5 m)
+        const PUDDLE_STRETCH_MIN: f32 = 15.0; // m-per-UV-tile above which a water decal is "stretched"
+        const PUDDLE_MIN_WIDTH_M: f32 = 3.0; // 2nd-widest local axis must exceed this (else a 1D streak)
+        // Base UVs straight from the interleaved bytes (== mesh_geom's geom.uvs: the raw uv attr,
+        // or [0,0] when the layout has no uv). Puddle re-UV may overwrite entries below.
+        vert_uv.clear();
+        match uv_off {
+            Some(uo) => vert_uv.extend((0..n).map(|k| {
+                let b = k * vstride + uo;
+                [crate::eftpack::read_f32(vb, b), crate::eftpack::read_f32(vb, b + 4)]
+            })),
+            None => vert_uv.resize(n, [0.0, 0.0]),
+        }
+        for sm in &m.submeshes {
+            let mid = sm.material_id as usize;
+            let Some(mt) = self.materials.get(mid) else { continue };
+            if mt.flags & MAT_FLAG_WATER == 0 || mt.albedo_index == NO_ALBEDO {
+                continue;
+            }
+            let s0 = sm.idx_start as usize;
+            let s1 = (s0 + sm.idx_count as usize).min(local_idx.len());
+            if s1 <= s0 {
+                continue;
+            }
+            let idx = &local_idx[s0..s1];
+            // Local position bounds + baked-UV span (span only used to detect the stretch ratio).
+            // Positions/UVs read from bytes; guard vi<n replicates geom.positions.get(vi)==Some.
+            let (mut pmin, mut pmax) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+            let (mut umin, mut umax) = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]);
+            for &vi in idx {
+                let vi = vi as usize;
+                if vi < n {
+                    let v = crate::eftpack::read_vec3(vb, vi * vstride + pos_off);
+                    pmin = pmin.min(v);
+                    pmax = pmax.max(v);
+                    if let Some(uo) = uv_off {
+                        let b = vi * vstride + uo;
+                        let u0 = crate::eftpack::read_f32(vb, b);
+                        let u1 = crate::eftpack::read_f32(vb, b + 4);
+                        umin[0] = umin[0].min(u0);
+                        umax[0] = umax[0].max(u0);
+                        umin[1] = umin[1].min(u1);
+                        umax[1] = umax[1].max(u1);
+                    }
+                }
+            }
+            if !pmin.is_finite() {
+                continue;
+            }
+            let psz = pmax - pmin;
+            let uv_span = (umax[0] - umin[0]).max(umax[1] - umin[1]).max(1.0e-3);
+            let m_per_tile = psz.length() / uv_span;
+            // Sort local axes by extent: widest two are the plane, smallest is the surface normal.
+            let mut ax = [(psz.x, 0usize), (psz.y, 1usize), (psz.z, 2usize)];
+            ax.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+            let (a_u, a_v, second_width) = (ax[0].1, ax[1].1, ax[1].0);
+            if m_per_tile < PUDDLE_STRETCH_MIN || second_width < PUDDLE_MIN_WIDTH_M {
+                continue;
+            }
+            // Planar projection: LOCAL position -> UV at a fixed puddle scale, centred so the tiling
+            // straddles the strip symmetrically. Repeat addressing tiles the blob down the strip.
+            let cu = 0.5 * (pmin[a_u] + pmax[a_u]);
+            let cv = 0.5 * (pmin[a_v] + pmax[a_v]);
+            for &vi in idx {
+                let vi = vi as usize;
+                if vi < n && vert_mat[vi] == sm.material_id {
+                    let p = crate::eftpack::read_vec3(vb, vi * vstride + pos_off).to_array();
+                    vert_uv[vi] = [
+                        (p[a_u] - cu) / PUDDLE_TARGET_M,
+                        (p[a_v] - cv) / PUDDLE_TARGET_M,
+                    ];
+                }
+            }
+        }
+    }
+
+    fn write_vertices(&self, mesh: MeshSource, tables: &VertexTables, out: &mut [f32]) {
+        let &MeshEncoder { stride: vstride, pos_off, nrm_off, col_off, .. } = self;
+        let n = mesh.entry.vtx_count as usize;
+        let vb = mesh.vertices;
+        let VertexTables { material: vert_mat, uv: vert_uv } = tables;
+        for k in 0..n {
+            let base = k * vstride;
+            let p = crate::eftpack::read_vec3(vb, base + pos_off).to_array();
+            let nrm = match nrm_off {
+                Some(o) => crate::eftpack::read_vec3(vb, base + o).to_array(),
+                None => [0.0, 1.0, 0.0],
+            };
+            let uv = *vert_uv.get(k).unwrap_or(&[0.0, 0.0]);
+            // M3b2: per-vertex COLOR_0 vert-paint weight. Every mesh in this pack carries a
+            // color attr (unorm8x4 @32) so geom.colors is populated; default opaque-white for
+            // any mesh that lacks it (color.a=1 -> SoftCutout coverage stays fully covered).
+            // Colour rides through as the pack's own unorm8x4 bytes: pack them into one u32
+            // (little-endian => memory order r,g,b,a, which is what Unorm8x4 reads) and smuggle it
+            // through the f32 staging vec bit-exactly, the same trick material_index uses.
+            let col_bits = match col_off {
+                Some(o) => {
+                    let b = base + o;
+                    u32::from(vb[b])
+                        | (u32::from(vb[b + 1]) << 8)
+                        | (u32::from(vb[b + 2]) << 16)
+                        | (u32::from(vb[b + 3]) << 24)
+                }
+                None => 0xFFFF_FFFF, // opaque white (color.a=1 -> SoftCutout stays fully covered)
+            };
+            out[k * VERTEX_FLOATS..][..VERTEX_FLOATS].copy_from_slice(&[
+                p[0], p[1], p[2],
+                oct_bits(Vec3::new(nrm[0], nrm[1], nrm[2])), // normal Snorm16x2 @12 (octahedral)
+                uv[0], uv[1],
+                f32::from_bits(vert_mat[k]), // material_index (read as Uint32 on the GPU)
+                f32::from_bits(col_bits),    // color Unorm8x4 @28 (interpolated in the shader)
+            ]);
+        }
+    }
+
+    /// Side walls of the mesh's glass shards, as vertices and indices that follow the mesh's own.
+    fn glass_walls(&self, mesh: MeshSource, local_idx: &[u32], tables: &VertexTables) -> (Vec<f32>, Vec<u32>) {
+        let &MeshEncoder { stride: vstride, pos_off, nrm_off, col_off, .. } = self;
+        let (m, n) = (mesh.entry, mesh.entry.vtx_count as usize);
+        let vb = mesh.vertices;
+        let vert_uv = &tables.uv;
+        // --- Shard-glass thickness: the game ships broken panes as TWO coincident shard layers
+        // (front + back — 23 mm apart on ground_zero's Window_plastic_02) with no side walls, so
+        // shards vanish into dark films seen side-on. Bridge each layer's boundary edges toward
+        // its twin: every vertex's wall depth is HALF its distance to the nearest neighbour that
+        // lies behind its normal (the twin layer), so the wall spans the pane's own authored
+        // thickness — derived per vertex, nothing hardcoded. A single-layer pane has no twin and
+        // gets no walls: the game gave it no thickness to draw. Side walls only — no new sheets —
+        // so the face-on look (and its calibrated blend depth) is unchanged.
+        // Boundary edge = undirected edge referenced by exactly one triangle.
+        let mut side_edges: Vec<(u32, u32, u32, Vec3)> = Vec::new(); // (a, b, material, face normal)
+        let mut twin_half: std::collections::HashMap<u32, f32> = Default::default();
+        {
+            for sm in &m.submeshes {
+                // Mask glass always; TRS glass too — its alpha is coverage as well, and the
+                // twin-layer requirement below keeps single-sheet panes wall-free for free.
+                let is_mask = self.materials
+                    .get(sm.material_id as usize)
+                    .map_or(false, |mt| {
+                        mt.flags & (MAT_FLAG_GLASS_MASK | MAT_FLAG_GLASS_TRS) != 0
+                    });
+                if !is_mask {
+                    continue;
+                }
+                let s0 = sm.idx_start as usize;
+                let s1 = (s0 + sm.idx_count as usize).min(local_idx.len());
+                // Referenced vertex set (positions + normals) for the twin search.
+                let mut verts: Vec<u32> = local_idx[s0..s1]
+                    .iter()
+                    .copied()
+                    .filter(|&v| (v as usize) < n)
+                    .collect();
+                verts.sort_unstable();
+                verts.dedup();
+                if verts.len() > 4096 {
+                    continue; // perf guard: shard meshes are small; a giant sheet is not one
+                }
+                let pn: Vec<(Vec3, Vec3)> = verts
+                    .iter()
+                    .map(|&v| {
+                        let base = v as usize * vstride;
+                        let p = crate::eftpack::read_vec3(vb, base + pos_off);
+                        let nrm = match nrm_off {
+                            Some(o) => crate::eftpack::read_vec3(vb, base + o).normalize_or_zero(),
+                            None => Vec3::Y,
+                        };
+                        (p, nrm)
+                    })
+                    .collect();
+                // Twin distance: nearest vertex within a ~45° cone BEHIND this vertex's normal.
+                // Both layers find each other symmetrically (each looks behind its own face).
+                for (i, &vi) in verts.iter().enumerate() {
+                    let (p, nrm) = pn[i];
+                    let mut best = f32::INFINITY;
+                    for (j, &(q, _)) in pn.iter().enumerate() {
+                        if i == j {
+                            continue;
+                        }
+                        let d = q - p;
+                        let len = d.length();
+                        if len < 1.0e-5 || len >= best {
+                            continue;
+                        }
+                        if d.dot(nrm) < -0.7 * len {
+                            best = len;
+                        }
+                    }
+                    if best.is_finite() {
+                        twin_half.insert(vi, 0.5 * best);
+                    }
+                }
+                // undirected edge -> (directed a, b, owning-face normal, refcount)
+                let mut edges: std::collections::HashMap<(u32, u32), (u32, u32, Vec3, u32)> =
+                    Default::default();
+                for tri in local_idx[s0..s1].chunks_exact(3) {
+                    let (i0, i1, i2) = (tri[0], tri[1], tri[2]);
+                    if i0 as usize >= n || i1 as usize >= n || i2 as usize >= n {
+                        continue;
+                    }
+                    let p0 = crate::eftpack::read_vec3(vb, i0 as usize * vstride + pos_off);
+                    let p1 = crate::eftpack::read_vec3(vb, i1 as usize * vstride + pos_off);
+                    let p2 = crate::eftpack::read_vec3(vb, i2 as usize * vstride + pos_off);
+                    let fnrm = (p1 - p0).cross(p2 - p0);
+                    if fnrm.length_squared() < 1.0e-12 {
+                        continue; // degenerate sliver: no reliable outward direction
+                    }
+                    let fnrm = fnrm.normalize();
+                    for (a, b) in [(i0, i1), (i1, i2), (i2, i0)] {
+                        edges
+                            .entry((a.min(b), a.max(b)))
+                            .and_modify(|e| e.3 += 1)
+                            .or_insert((a, b, fnrm, 1));
+                    }
+                }
+                // Coplanar walls blend in emission order, so it must not be the map's.
+                let mut edges: Vec<_> = edges.into_iter().collect();
+                edges.sort_unstable_by_key(|(edge, _)| *edge);
+                for (_, (a, b, fnrm, cnt)) in edges {
+                    if cnt == 1 {
+                        side_edges.push((a, b, sm.material_id, fnrm));
+                    }
+                }
+            }
+        }
+        let (mut wall_verts, mut wall_indices): (Vec<f32>, Vec<u32>) = Default::default();
+        for (a, b, mat_id, fnrm) in side_edges {
+            // No measured twin layer on either end -> no authored thickness -> no wall.
+            let (Some(&ta), Some(&tb)) = (twin_half.get(&a), twin_half.get(&b)) else {
+                continue;
+            };
+            let read_vert = |vi: u32| -> (Vec3, Vec3, [f32; 2], u32) {
+                let base = vi as usize * vstride;
+                let p = crate::eftpack::read_vec3(vb, base + pos_off);
+                let nrm = match nrm_off {
+                    Some(o) => crate::eftpack::read_vec3(vb, base + o),
+                    None => Vec3::Y,
+                };
+                let uv = *vert_uv.get(vi as usize).unwrap_or(&[0.0, 0.0]);
+                let col = match col_off {
+                    Some(o) => {
+                        u32::from(vb[base + o])
+                            | (u32::from(vb[base + o + 1]) << 8)
+                            | (u32::from(vb[base + o + 2]) << 16)
+                            | (u32::from(vb[base + o + 3]) << 24)
+                    }
+                    None => 0xFFFF_FFFF,
+                };
+                (p, nrm, uv, col)
+            };
+            let (pa, na, uva, ca) = read_vert(a);
+            let (pb, nb, uvb, cb) = read_vert(b);
+            let dir = pb - pa;
+            if dir.length_squared() < 1.0e-12 {
+                continue;
+            }
+            // Outward wall normal: for a CCW front face the interior lies LEFT of a->b, so
+            // edge x face-normal points away from the shard.
+            let ns = dir.normalize().cross(fnrm).normalize();
+            let ns_bits = oct_bits(ns);
+            // Quad [a-front, b-front, b-back, a-back]; back rides the VERTEX normal toward the
+            // twin layer so both layers' walls meet mid-gap. UV/color copied from the edge
+            // vertex: the wall samples the shard's own edge texel (inside the coverage mask).
+            let quad = [
+                (pa, uva, ca),
+                (pb, uvb, cb),
+                (pb - nb.normalize_or_zero() * tb, uvb, cb),
+                (pa - na.normalize_or_zero() * ta, uva, ca),
+            ];
+            let lbase = (n + wall_verts.len() / VERTEX_FLOATS) as u32;
+            for (p, uv, col) in quad {
+                wall_verts.extend_from_slice(&[
+                    p.x, p.y, p.z,
+                    ns_bits,
+                    uv[0], uv[1],
+                    f32::from_bits(mat_id),
+                    f32::from_bits(col),
+                ]);
+            }
+            // Outward winding (verified against the CCW-interior rule above).
+            wall_indices.extend_from_slice(&[
+                lbase, lbase + 2, lbase + 1,
+                lbase, lbase + 3, lbase + 2,
+            ]);
+        }
+        (wall_verts, wall_indices)
+    }
+
+    /// Encode the meshes `wanted`, one after another with `spare` vertices and indices of room left
+    /// behind them. Returns each mesh's vertex and index counts, walls included; `None` for one
+    /// that is not drawn.
+    fn encode(
+        &self,
+        meshes: &'a [crate::eftpack::MeshEntry],
+        wanted: impl Fn(usize) -> bool + Sync,
+        spare: (usize, usize),
+    ) -> (Vec<f32>, Vec<u32>, Vec<Option<(u32, u32)>>) {
+        // Walls first: the size of everything else is known.
+        type Walls = (Vec<f32>, Vec<u32>);
+        let sources: Vec<Option<(MeshSource, Walls)>> = meshes
+            .par_iter()
+            .enumerate()
+            .map(|(mi, m)| {
+                let mesh = wanted(mi).then(|| self.source(m)).flatten()?;
+                let walls = if self.has_glass(m) {
+                    let mut indices = vec![0; m.idx_count as usize];
+                    let mut tables = VertexTables::default();
+                    Self::read_indices(mesh, &mut indices);
+                    self.vertex_tables(mesh, &indices, &mut tables);
+                    self.glass_walls(mesh, &indices, &tables)
+                } else {
+                    Walls::default()
+                };
+                Some((mesh, walls))
+            })
+            .collect();
+        let counts: Vec<Option<(u32, u32)>> = sources
+            .iter()
+            .map(|s| {
+                let (mesh, (wall_verts, wall_indices)) = s.as_ref()?;
+                Some((
+                    mesh.entry.vtx_count + (wall_verts.len() / VERTEX_FLOATS) as u32,
+                    mesh.entry.idx_count + wall_indices.len() as u32,
+                ))
+            })
+            .collect();
+        let (vertices, indices) = counts
+            .iter()
+            .flatten()
+            .fold((0, 0), |(v, i), &(nv, ni)| (v + nv as usize, i + ni as usize));
+        let mut vertex_data = vec![0.0f32; (vertices + spare.0) * VERTEX_FLOATS];
+        let mut index_data = vec![0u32; indices + spare.1];
+        vertex_data.truncate(vertices * VERTEX_FLOATS);
+        index_data.truncate(indices);
+
+        let (mut v_rest, mut i_rest) = (&mut vertex_data[..], &mut index_data[..]);
+        let mut parts = Vec::with_capacity(meshes.len());
+        for ((mesh, walls), &(nv, ni)) in sources.iter().flatten().zip(counts.iter().flatten()) {
+            let (v, i);
+            (v, v_rest) = v_rest.split_at_mut(nv as usize * VERTEX_FLOATS);
+            (i, i_rest) = i_rest.split_at_mut(ni as usize);
+            parts.push((*mesh, walls, v, i));
+        }
+        parts.into_par_iter().for_each_init(VertexTables::default, |tables, (mesh, walls, v, i)| {
+            let (v, wall_verts) = v.split_at_mut(mesh.entry.vtx_count as usize * VERTEX_FLOATS);
+            let (i, wall_indices) = i.split_at_mut(mesh.entry.idx_count as usize);
+            Self::read_indices(mesh, i);
+            self.vertex_tables(mesh, i, tables);
+            self.write_vertices(mesh, tables, v);
+            wall_verts.copy_from_slice(&walls.0);
+            wall_indices.copy_from_slice(&walls.1);
+        });
+        (vertex_data, index_data, counts)
+    }
+}
+
 /// `early_bc`: start the texture prep as soon as the material table is done, with this BC
 /// setting, instead of after the geometry (`prepare_gpu_buffers` picks the tasks up).
 fn compute_cpu_blob(
@@ -3061,8 +3540,6 @@ fn compute_cpu_blob(
         );
         std::sync::Mutex::new((albedo, normal))
     });
-    let mut vertex_data: Vec<f32> = Vec::new();
-    let mut index_data: Vec<u32> = Vec::new();
     let mut instances: Vec<InstanceGpuRecord> = Vec::new();
     let mut mesh_meta: Vec<MeshMeta> = Vec::new();
     let mut mesh_names: Vec<String> = Vec::new();
@@ -3078,422 +3555,34 @@ fn compute_cpu_blob(
     let mut idx_cursor: u32 = 0;
     let mut inst_cursor: u32 = 0;
 
-    // --- Fused raw->GPU geometry encoder (PERF: was pack.mesh_geom() per mesh = 5 temp Vecs +
-    // a UV clone + interleave-append; now reads the pack's interleaved bytes ONCE per vertex and
-    // writes final GPU records directly into pre-reserved buffers. Byte-identical output is gated
-    // by EFT_GEOM_SHA=1 against the old path.) The vertex layout is pack-wide (one manifest.vertex
-    // for every mesh), so hoist the attribute offsets out of the loop. ----
-    let vlayout = &pack.manifest.vertex;
-    let vstride = vlayout.stride as usize;
-    let pos_off = vlayout
-        .attr("position")
-        .map(|a| a.offset as usize)
-        .expect("vertex layout must define a 'position' attribute");
-    let nrm_off = vlayout.attr("normal").map(|a| a.offset as usize);
-    let uv_off = vlayout.attr("uv").map(|a| a.offset as usize);
-    let col_off = vlayout.attr("color").map(|a| a.offset as usize);
-    let mbin: &[u8] = &pack.meshes_bin;
-    let blen = mbin.len();
-    // Exact-size the destination buffers up front (over-reserves only for the rare mesh later
-    // skipped by an OOB/empty guard, which is harmless). 13 f32 per vertex; 1 u32 per index.
-    // The grass block later appends a fixed 12-vertex / 18-index cross-quad; include that headroom
-    // so a single trailing append can't force a full-buffer doubling realloc (~340ms on a 937MiB
-    // vertex buffer). instances/mesh_meta are sized to the non-grass counts (grass adds a small,
-    // cheap-to-grow tail).
-    {
-        let (mut tot_v, mut tot_i, mut tot_inst, mut tot_mesh) = (0usize, 0usize, 0usize, 0usize);
-        for (mi, m) in pack.manifest.meshes.iter().enumerate() {
-            if by_mesh[mi].is_empty() {
-                continue;
-            }
-            tot_v += m.vtx_count as usize;
-            tot_i += m.idx_count as usize;
-            // Shard-glass side walls (mesh loop below) append geometry; reserve their worst case
-            // (4 verts / 6 indices per boundary edge, boundary edges <= submesh index count) so
-            // the append can't force a doubling realloc of these near-exact-sized buffers.
-            for sm in &m.submeshes {
-                let is_mask = materials_gpu
-                    .get(sm.material_id as usize)
-                    .map_or(false, |mt| {
-                        mt.flags & (MAT_FLAG_GLASS_MASK | MAT_FLAG_GLASS_TRS) != 0
-                    });
-                if is_mask {
-                    tot_v += 4 * sm.idx_count as usize;
-                    tot_i += 6 * sm.idx_count as usize;
-                }
-            }
-            tot_inst += by_mesh[mi].len();
-            tot_mesh += 1;
-        }
-        const GRASS_VERTS: usize = 12; // 3 cross-quads * 4 verts
-        const GRASS_IDX: usize = 18; // 3 quads * 6 indices
-        // f32 slots per vertex, DERIVED from the stride — a hardcoded count here silently
-        // over-reserved by 12 B/vertex (1.14 GiB on streets) after the stride shrank, and a
-        // Vec never gives that back.
-        const VF: usize = DRAW_VERTEX_STRIDE as usize / 4;
-        vertex_data.reserve((tot_v + GRASS_VERTS) * VF);
-        index_data.reserve(tot_i + GRASS_IDX);
-        instances.reserve(tot_inst);
-        mesh_meta.reserve(tot_mesh + 1);
-    }
-    // Reused per-mesh scratch (cleared+resized each mesh; avoids the per-mesh Vec allocations).
-    let mut vert_mat: Vec<u32> = Vec::new();
-    let mut vert_uv: Vec<[f32; 2]> = Vec::new();
+    // Room for what is appended below, so it cannot force a doubling reallocation of the
+    // near-exact buffers (~340 ms on a 937 MiB vertex buffer): the grass cross-quads and the sea.
+    const APPENDED_VERTS: usize = 1024;
+    const APPENDED_IDX: usize = 1536;
+    let (mut vertex_data, mut index_data, mesh_counts) = MeshEncoder::new(pack, &materials_gpu).encode(
+        &pack.manifest.meshes,
+        |mi| !by_mesh[mi].is_empty(),
+        (APPENDED_VERTS, APPENDED_IDX),
+    );
+    let drawn = || by_mesh.iter().zip(&mesh_counts).filter(|(_, counts)| counts.is_some());
+    instances.reserve(drawn().map(|(ids, _)| ids.len()).sum());
+    mesh_meta.reserve(drawn().count() + 1);
     // Shard-glass wall emission (logged after the loop so a silent no-op is visible).
     let mut glass_wall_quads = 0usize;
     let mut glass_wall_meshes = 0usize;
 
     for (mi, m) in pack.manifest.meshes.iter().enumerate() {
         let inst_ids = &by_mesh[mi];
-        if inst_ids.is_empty() {
-            continue; // orphan mesh â€” nothing references it
-        }
-        // --- fused raw->GPU encode: slice this mesh's interleaved vertex + index bytes directly
-        // out of meshes.bin (== the old vertex_bytes(m)/index_bytes(m)) and validate the byte
-        // ranges, replicating mesh_geom()'s OOB guard (skip+warn) exactly. ---
-        let n = m.vtx_count as usize;
-        let ni = m.idx_count as usize;
-        let vtx_end = m.vtx_offset as usize + n * vstride;
-        let idx_end = m.idx_offset as usize + ni * 4;
-        if vtx_end > blen || idx_end > blen {
-            warn!(
-                "gpu-driven: mesh {} '{}' skipped: byte range out of bounds",
-                m.id, m.name
-            );
-            continue;
-        }
-        if n == 0 || ni == 0 {
-            continue;
-        }
-        let vb = &mbin[m.vtx_offset as usize..vtx_end];
-        let ib = &mbin[m.idx_offset as usize..idx_end];
-
-        // --- geometry into the global vertex/index buffers (offsets we own) ---
+        let Some((vertex_count, index_count)) = mesh_counts[mi] else { continue };
         let base_vertex = vtx_cursor as i32;
-
-        // Append this mesh's (mesh-local) indices straight from bytes; borrow them back for the
-        // per-vertex material scatter + puddle detection (identical to reading geom.indices).
-        let idx_data_start = index_data.len();
-        index_data.extend((0..ni).map(|i| crate::eftpack::read_u32(ib, i * 4)));
-        let local_idx = &index_data[idx_data_start..];
-
-        // M3: per-vertex material index. Each submesh is a contiguous index range into this
-        // mesh's single vertex array; across ALL multi-submesh meshes in this pack the
-        // submeshes reference DISJOINT vertex sets (measured: zero cross-submesh sharing),
-        // so tagging each referenced vertex with its submesh's materialId needs NO vertex
-        // duplication. Verts not referenced by any submesh are never rasterized (they are
-        // absent from the drawn index run), so the fallback material is irrelevant; we seed
-        // it to the first submesh's id for safety.
-        let default_mat = m.submeshes.first().map(|s| s.material_id).unwrap_or(0);
-        vert_mat.clear();
-        vert_mat.resize(n, default_mat);
-        for sm in &m.submeshes {
-            let start = sm.idx_start as usize;
-            let end = start + sm.idx_count as usize;
-            for &vi in &local_idx[start..end.min(local_idx.len())] {
-                if (vi as usize) < n {
-                    vert_mat[vi as usize] = sm.material_id;
-                }
-            }
-        }
-
-        // --- Puddle re-UV (load-time; fixes hard-edged water/puddle decals) ---------------------
-        // EFT's real puddles are small `decal_plane` quads (~5 m) whose [0,1] UVs map the WHOLE
-        // City_puddle_big soft-blob stamp -> soft feathered edges. But some puddle materials are baked
-        // onto huge ROAD-strip submeshes (e.g. 77x318 m) with the puddle texture mapped ~[0,1] across
-        // the ENTIRE strip. Every visible fragment then samples a <3% UV window deep in the blob's
-        // OPAQUE CORE (alpha ~1 there, at ANY mip), so the strip renders as a uniform HARD-edged slab.
-        // Fix: for such STRETCHED water strips, ignore the unreliable baked UVs and planar-project the
-        // LOCAL position onto the strip's plane at a fixed PUDDLE-sized metric scale, so the blob (soft
-        // rim included) repeats every few metres -> a field of soft-edged puddles like the decal_planes.
-        // Data-driven + map-agnostic (geometry only, no texture/mesh names):
-        //   * textured water only (untextured deep water is the opaque path);
-        //   * STRETCHED: local extent / baked-UV-span >> a puddle. The 5 m decal_planes are ~5 m/tile and
-        //     stay untouched; the 300 m road strips are ~200 m/tile -> re-projected.
-        //   * genuinely 2D: the strip's SECOND-widest axis must exceed a puddle, else it is a 1D
-        //     tire-mark / water-trail streak authored to tile along one axis -> leave it alone.
-        // (The matte flag is deliberately NOT a gate: the stretched-water heuristic mis-tags these big
-        // road puddles as matte; matte only kills reflection in the shader, not edge softness.)
-        const PUDDLE_TARGET_M: f32 = 6.0; // one soft blob per ~6 m (decal_plane puddles are ~5 m)
-        const PUDDLE_STRETCH_MIN: f32 = 15.0; // m-per-UV-tile above which a water decal is "stretched"
-        const PUDDLE_MIN_WIDTH_M: f32 = 3.0; // 2nd-widest local axis must exceed this (else a 1D streak)
-        // Base UVs straight from the interleaved bytes (== mesh_geom's geom.uvs: the raw uv attr,
-        // or [0,0] when the layout has no uv). Puddle re-UV may overwrite entries below.
-        vert_uv.clear();
-        match uv_off {
-            Some(uo) => vert_uv.extend((0..n).map(|k| {
-                let b = k * vstride + uo;
-                [crate::eftpack::read_f32(vb, b), crate::eftpack::read_f32(vb, b + 4)]
-            })),
-            None => vert_uv.resize(n, [0.0, 0.0]),
-        }
-        for sm in &m.submeshes {
-            let mid = sm.material_id as usize;
-            let Some(mt) = materials_gpu.get(mid) else { continue };
-            if mt.flags & MAT_FLAG_WATER == 0 || mt.albedo_index == NO_ALBEDO {
-                continue;
-            }
-            let s0 = sm.idx_start as usize;
-            let s1 = (s0 + sm.idx_count as usize).min(local_idx.len());
-            if s1 <= s0 {
-                continue;
-            }
-            let idx = &local_idx[s0..s1];
-            // Local position bounds + baked-UV span (span only used to detect the stretch ratio).
-            // Positions/UVs read from bytes; guard vi<n replicates geom.positions.get(vi)==Some.
-            let (mut pmin, mut pmax) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
-            let (mut umin, mut umax) = ([f32::INFINITY; 2], [f32::NEG_INFINITY; 2]);
-            for &vi in idx {
-                let vi = vi as usize;
-                if vi < n {
-                    let v = crate::eftpack::read_vec3(vb, vi * vstride + pos_off);
-                    pmin = pmin.min(v);
-                    pmax = pmax.max(v);
-                    if let Some(uo) = uv_off {
-                        let b = vi * vstride + uo;
-                        let u0 = crate::eftpack::read_f32(vb, b);
-                        let u1 = crate::eftpack::read_f32(vb, b + 4);
-                        umin[0] = umin[0].min(u0);
-                        umax[0] = umax[0].max(u0);
-                        umin[1] = umin[1].min(u1);
-                        umax[1] = umax[1].max(u1);
-                    }
-                }
-            }
-            if !pmin.is_finite() {
-                continue;
-            }
-            let psz = pmax - pmin;
-            let uv_span = (umax[0] - umin[0]).max(umax[1] - umin[1]).max(1.0e-3);
-            let m_per_tile = psz.length() / uv_span;
-            // Sort local axes by extent: widest two are the plane, smallest is the surface normal.
-            let mut ax = [(psz.x, 0usize), (psz.y, 1usize), (psz.z, 2usize)];
-            ax.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-            let (a_u, a_v, second_width) = (ax[0].1, ax[1].1, ax[1].0);
-            if m_per_tile < PUDDLE_STRETCH_MIN || second_width < PUDDLE_MIN_WIDTH_M {
-                continue;
-            }
-            // Planar projection: LOCAL position -> UV at a fixed puddle scale, centred so the tiling
-            // straddles the strip symmetrically. Repeat addressing tiles the blob down the strip.
-            let cu = 0.5 * (pmin[a_u] + pmax[a_u]);
-            let cv = 0.5 * (pmin[a_v] + pmax[a_v]);
-            for &vi in idx {
-                let vi = vi as usize;
-                if vi < n && vert_mat[vi] == sm.material_id {
-                    let p = crate::eftpack::read_vec3(vb, vi * vstride + pos_off).to_array();
-                    vert_uv[vi] = [
-                        (p[a_u] - cu) / PUDDLE_TARGET_M,
-                        (p[a_v] - cv) / PUDDLE_TARGET_M,
-                    ];
-                }
-            }
-        }
-
-        for k in 0..n {
-            let base = k * vstride;
-            let p = crate::eftpack::read_vec3(vb, base + pos_off).to_array();
-            let nrm = match nrm_off {
-                Some(o) => crate::eftpack::read_vec3(vb, base + o).to_array(),
-                None => [0.0, 1.0, 0.0],
-            };
-            let uv = *vert_uv.get(k).unwrap_or(&[0.0, 0.0]);
-            // M3b2: per-vertex COLOR_0 vert-paint weight. Every mesh in this pack carries a
-            // color attr (unorm8x4 @32) so geom.colors is populated; default opaque-white for
-            // any mesh that lacks it (color.a=1 -> SoftCutout coverage stays fully covered).
-            // Colour rides through as the pack's own unorm8x4 bytes: pack them into one u32
-            // (little-endian => memory order r,g,b,a, which is what Unorm8x4 reads) and smuggle it
-            // through the f32 staging vec bit-exactly, the same trick material_index uses.
-            let col_bits = match col_off {
-                Some(o) => {
-                    let b = base + o;
-                    u32::from(vb[b])
-                        | (u32::from(vb[b + 1]) << 8)
-                        | (u32::from(vb[b + 2]) << 16)
-                        | (u32::from(vb[b + 3]) << 24)
-                }
-                None => 0xFFFF_FFFF, // opaque white (color.a=1 -> SoftCutout stays fully covered)
-            };
-            vertex_data.extend_from_slice(&[
-                p[0], p[1], p[2],
-                oct_bits(Vec3::new(nrm[0], nrm[1], nrm[2])), // normal Snorm16x2 @12 (octahedral)
-                uv[0], uv[1],
-                f32::from_bits(vert_mat[k]), // material_index (read as Uint32 on the GPU)
-                f32::from_bits(col_bits),    // color Unorm8x4 @28 (interpolated in the shader)
-            ]);
-        }
-        // --- Shard-glass thickness: the game ships broken panes as TWO coincident shard layers
-        // (front + back — 23 mm apart on ground_zero's Window_plastic_02) with no side walls, so
-        // shards vanish into dark films seen side-on. Bridge each layer's boundary edges toward
-        // its twin: every vertex's wall depth is HALF its distance to the nearest neighbour that
-        // lies behind its normal (the twin layer), so the wall spans the pane's own authored
-        // thickness — derived per vertex, nothing hardcoded. A single-layer pane has no twin and
-        // gets no walls: the game gave it no thickness to draw. Side walls only — no new sheets —
-        // so the face-on look (and its calibrated blend depth) is unchanged.
-        // Boundary edge = undirected edge referenced by exactly one triangle.
-        let mut side_edges: Vec<(u32, u32, u32, Vec3)> = Vec::new(); // (a, b, material, face normal)
-        let mut twin_half: std::collections::HashMap<u32, f32> = Default::default();
-        {
-            let local_idx = &index_data[idx_data_start..];
-            for sm in &m.submeshes {
-                // Mask glass always; TRS glass too — its alpha is coverage as well, and the
-                // twin-layer requirement below keeps single-sheet panes wall-free for free.
-                let is_mask = materials_gpu
-                    .get(sm.material_id as usize)
-                    .map_or(false, |mt| {
-                        mt.flags & (MAT_FLAG_GLASS_MASK | MAT_FLAG_GLASS_TRS) != 0
-                    });
-                if !is_mask {
-                    continue;
-                }
-                let s0 = sm.idx_start as usize;
-                let s1 = (s0 + sm.idx_count as usize).min(local_idx.len());
-                // Referenced vertex set (positions + normals) for the twin search.
-                let mut verts: Vec<u32> = local_idx[s0..s1]
-                    .iter()
-                    .copied()
-                    .filter(|&v| (v as usize) < n)
-                    .collect();
-                verts.sort_unstable();
-                verts.dedup();
-                if verts.len() > 4096 {
-                    continue; // perf guard: shard meshes are small; a giant sheet is not one
-                }
-                let pn: Vec<(Vec3, Vec3)> = verts
-                    .iter()
-                    .map(|&v| {
-                        let base = v as usize * vstride;
-                        let p = crate::eftpack::read_vec3(vb, base + pos_off);
-                        let nrm = match nrm_off {
-                            Some(o) => crate::eftpack::read_vec3(vb, base + o).normalize_or_zero(),
-                            None => Vec3::Y,
-                        };
-                        (p, nrm)
-                    })
-                    .collect();
-                // Twin distance: nearest vertex within a ~45° cone BEHIND this vertex's normal.
-                // Both layers find each other symmetrically (each looks behind its own face).
-                for (i, &vi) in verts.iter().enumerate() {
-                    let (p, nrm) = pn[i];
-                    let mut best = f32::INFINITY;
-                    for (j, &(q, _)) in pn.iter().enumerate() {
-                        if i == j {
-                            continue;
-                        }
-                        let d = q - p;
-                        let len = d.length();
-                        if len < 1.0e-5 || len >= best {
-                            continue;
-                        }
-                        if d.dot(nrm) < -0.7 * len {
-                            best = len;
-                        }
-                    }
-                    if best.is_finite() {
-                        twin_half.insert(vi, 0.5 * best);
-                    }
-                }
-                // undirected edge -> (directed a, b, owning-face normal, refcount)
-                let mut edges: std::collections::HashMap<(u32, u32), (u32, u32, Vec3, u32)> =
-                    Default::default();
-                for tri in local_idx[s0..s1].chunks_exact(3) {
-                    let (i0, i1, i2) = (tri[0], tri[1], tri[2]);
-                    if i0 as usize >= n || i1 as usize >= n || i2 as usize >= n {
-                        continue;
-                    }
-                    let p0 = crate::eftpack::read_vec3(vb, i0 as usize * vstride + pos_off);
-                    let p1 = crate::eftpack::read_vec3(vb, i1 as usize * vstride + pos_off);
-                    let p2 = crate::eftpack::read_vec3(vb, i2 as usize * vstride + pos_off);
-                    let fnrm = (p1 - p0).cross(p2 - p0);
-                    if fnrm.length_squared() < 1.0e-12 {
-                        continue; // degenerate sliver: no reliable outward direction
-                    }
-                    let fnrm = fnrm.normalize();
-                    for (a, b) in [(i0, i1), (i1, i2), (i2, i0)] {
-                        edges
-                            .entry((a.min(b), a.max(b)))
-                            .and_modify(|e| e.3 += 1)
-                            .or_insert((a, b, fnrm, 1));
-                    }
-                }
-                for (_, (a, b, fnrm, cnt)) in edges {
-                    if cnt == 1 {
-                        side_edges.push((a, b, sm.material_id, fnrm));
-                    }
-                }
-            }
-        }
-        let mut extra_v = 0u32;
-        let mut extra_i = 0u32;
-        for (a, b, mat_id, fnrm) in side_edges {
-            // No measured twin layer on either end -> no authored thickness -> no wall.
-            let (Some(&ta), Some(&tb)) = (twin_half.get(&a), twin_half.get(&b)) else {
-                continue;
-            };
-            let read_vert = |vi: u32| -> (Vec3, Vec3, [f32; 2], u32) {
-                let base = vi as usize * vstride;
-                let p = crate::eftpack::read_vec3(vb, base + pos_off);
-                let nrm = match nrm_off {
-                    Some(o) => crate::eftpack::read_vec3(vb, base + o),
-                    None => Vec3::Y,
-                };
-                let uv = *vert_uv.get(vi as usize).unwrap_or(&[0.0, 0.0]);
-                let col = match col_off {
-                    Some(o) => {
-                        u32::from(vb[base + o])
-                            | (u32::from(vb[base + o + 1]) << 8)
-                            | (u32::from(vb[base + o + 2]) << 16)
-                            | (u32::from(vb[base + o + 3]) << 24)
-                    }
-                    None => 0xFFFF_FFFF,
-                };
-                (p, nrm, uv, col)
-            };
-            let (pa, na, uva, ca) = read_vert(a);
-            let (pb, nb, uvb, cb) = read_vert(b);
-            let dir = pb - pa;
-            if dir.length_squared() < 1.0e-12 {
-                continue;
-            }
-            // Outward wall normal: for a CCW front face the interior lies LEFT of a->b, so
-            // edge x face-normal points away from the shard.
-            let ns = dir.normalize().cross(fnrm).normalize();
-            let ns_bits = oct_bits(ns);
-            // Quad [a-front, b-front, b-back, a-back]; back rides the VERTEX normal toward the
-            // twin layer so both layers' walls meet mid-gap. UV/color copied from the edge
-            // vertex: the wall samples the shard's own edge texel (inside the coverage mask).
-            let quad = [
-                (pa, uva, ca),
-                (pb, uvb, cb),
-                (pb - nb.normalize_or_zero() * tb, uvb, cb),
-                (pa - na.normalize_or_zero() * ta, uva, ca),
-            ];
-            let lbase = n as u32 + extra_v;
-            for (p, uv, col) in quad {
-                vertex_data.extend_from_slice(&[
-                    p.x, p.y, p.z,
-                    ns_bits,
-                    uv[0], uv[1],
-                    f32::from_bits(mat_id),
-                    f32::from_bits(col),
-                ]);
-            }
-            // Outward winding (verified against the CCW-interior rule above).
-            index_data.extend_from_slice(&[
-                lbase, lbase + 2, lbase + 1,
-                lbase, lbase + 3, lbase + 2,
-            ]);
-            extra_v += 4;
-            extra_i += 6;
-        }
-        glass_wall_quads += (extra_i / 6) as usize;
-        if extra_i > 0 {
+        let wall_indices = index_count - m.idx_count;
+        glass_wall_quads += (wall_indices / 6) as usize;
+        if wall_indices > 0 {
             glass_wall_meshes += 1;
         }
-        vtx_cursor += n as u32 + extra_v;
+        vtx_cursor += vertex_count;
 
-        // indices were appended (from bytes) at the top of the loop; record the run.
         let first_index = idx_cursor;
-        let index_count = ni as u32 + extra_i;
         idx_cursor += index_count;
 
         // --- instances (grouped-by-mesh, contiguous) with conservative world sphere ---
@@ -4055,12 +4144,15 @@ fn compute_cpu_blob(
     // is a real check (not an assumption about the pack): any pack with a >64Ki-vertex mesh simply
     // stays on u32.
     let index_count = index_data.len();
-    let index_u16 = index_data.iter().copied().max().is_none_or(|m| m < 65_536);
+    let index_u16 = index_data.par_iter().copied().max().is_none_or(|m| m < 65_536);
     let mut index_bytes: Vec<u8> = if index_u16 {
-        let mut b = Vec::with_capacity(index_count * 2 + 2);
-        for &i in &index_data {
-            b.extend_from_slice(&(i as u16).to_le_bytes());
-        }
+        const CHUNK: usize = 1 << 20;
+        let mut b = vec![0u8; index_count * 2];
+        b.par_chunks_mut(CHUNK * 2).zip(index_data.par_chunks(CHUNK)).for_each(|(out, indices)| {
+            for (o, &i) in out.chunks_exact_mut(2).zip(indices) {
+                o.copy_from_slice(&(i as u16).to_le_bytes());
+            }
+        });
         b
     } else {
         bytemuck::cast_slice(&index_data).to_vec()
@@ -4285,6 +4377,8 @@ fn poll_cpu_build(
 struct EftComputePipelines {
     reset_id: CachedComputePipelineId,
     cull_id: CachedComputePipelineId,
+    scan_id: CachedComputePipelineId,
+    compact_id: CachedComputePipelineId,
     sort_blend_id: CachedComputePipelineId,
     blend_gather_id: CachedComputePipelineId,
     cull_layout: BindGroupLayout,
@@ -4332,7 +4426,7 @@ struct EftGpuBuffers {
     /// P1 OPAQUE indirect args (multidraw over all meshes; blend-only records zeroed by cs_reset).
     /// Also drives the shadow casters (blend never casts).
     indirect: Buffer,
-    /// P2 BLEND indirect args at STATIC mesh slots — cs_cull's write target and the SOURCE for
+    /// P2 BLEND indirect args at STATIC mesh slots — cs_compact's write target and the SOURCE for
     /// `cs_blend_gather`; the phase no longer draws from it directly.
     indirect_blend: Buffer,
     /// P2 BLEND indirect args copied into DRAW ORDER each frame by `cs_blend_gather` (one record
@@ -4488,6 +4582,8 @@ fn init_gpu_pipelines(
                 storage_buffer_read_only_sized(false, None), // 7: blend mesh ids (cs_sort_blend)
                 storage_buffer_read_only_sized(false, None), // 8: blend draw order (cs_blend_gather)
                 storage_buffer_sized(false, None),           // 9: indirect BLEND, draw-sorted (rw)
+                storage_buffer_sized(false, None),           // 10: surviving instances, one bit each (rw)
+                storage_buffer_sized(false, None),           // 11: survivors per block of instances (rw)
             ),
         ),
     );
@@ -4570,14 +4666,32 @@ fn init_gpu_pipelines(
         label: Some("eft_cull".into()),
         layout: vec![cull_layout.clone(), hiz_layout.clone()],
         push_constant_ranges: vec![],
-        shader: cull_shader,
+        shader: cull_shader.clone(),
         shader_defs: vec![],
         entry_point: Some("cs_cull".into()),
+        zero_initialize_workgroup_memory: true,
+    });
+    let scan_id = pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
+        label: Some("eft_cull_scan".into()),
+        layout: vec![cull_layout.clone(), hiz_layout.clone()],
+        push_constant_ranges: vec![],
+        shader: cull_shader.clone(),
+        shader_defs: vec![],
+        entry_point: Some("cs_scan".into()),
+        zero_initialize_workgroup_memory: false,
+    });
+    let compact_id = pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
+        label: Some("eft_cull_compact".into()),
+        layout: vec![cull_layout.clone(), hiz_layout.clone()],
+        push_constant_ranges: vec![],
+        shader: cull_shader,
+        shader_defs: vec![],
+        entry_point: Some("cs_compact".into()),
         zero_initialize_workgroup_memory: false,
     });
 
     // Per-instance back-to-front ordering for transparent draws (see cs_sort_blend). Runs after
-    // cs_cull, before the main pass.
+    // cs_compact, before the main pass.
     let sort_blend_id = pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
         label: Some("eft_cull_sort_blend".into()),
         layout: vec![cull_layout.clone(), hiz_layout.clone()],
@@ -4602,6 +4716,8 @@ fn init_gpu_pipelines(
     commands.insert_resource(EftComputePipelines {
         reset_id,
         cull_id,
+        scan_id,
+        compact_id,
         sort_blend_id,
         blend_gather_id,
         cull_layout,
@@ -5460,6 +5576,22 @@ pub(crate) fn prepare_gpu_buffers(
         usage: BufferUsages::INDIRECT | BufferUsages::STORAGE,
         mapped_at_creation: false,
     });
+    // One bit per instance, whole workgroups of them, and an entry per CULL_BLOCK instances.
+    let survivor_buffers = || {
+        let buffer = |label, size| {
+            render_device.create_buffer(&BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            })
+        };
+        (
+            buffer("eft_gpu_alive", instance_total.div_ceil(64).max(1) as u64 * 8),
+            buffer("eft_gpu_alive_blocks", instance_total.div_ceil(CULL_BLOCK).max(1) as u64 * 8),
+        )
+    };
+    let (alive, alive_blocks) = survivor_buffers();
     let cull_bg = render_device.create_bind_group(
         "eft_cull_bg",
         &compute.cull_layout,
@@ -5474,6 +5606,8 @@ pub(crate) fn prepare_gpu_buffers(
             blend_ids_buf.as_entire_binding(),
             blend_order_buf.as_entire_binding(),
             indirect_blend_sorted.as_entire_binding(),
+            alive.as_entire_binding(),
+            alive_blocks.as_entire_binding(),
         )),
     );
     // ---- SHADOW CULL STREAM (multi-LOD packs): a second reset+cull over the SAME instances,
@@ -5497,7 +5631,7 @@ pub(crate) fn prepare_gpu_buffers(
             usage: BufferUsages::INDIRECT | BufferUsages::STORAGE | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        // cs_cull mirrors every survivor into the blend counter; the shadow stream never draws
+        // cs_compact mirrors every survivor into the blend counter; the shadow stream never draws
         // blend, so its writes land in this sink.
         let indirect_blend2 = render_device.create_buffer(&BufferDescriptor {
             label: Some("eft_gpu_indirect_blend_shadow_sink"),
@@ -5505,6 +5639,7 @@ pub(crate) fn prepare_gpu_buffers(
             usage: BufferUsages::INDIRECT | BufferUsages::STORAGE | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let (alive2, alive_blocks2) = survivor_buffers();
         let cull_bg2 = render_device.create_bind_group(
             "eft_cull_bg_shadow",
             &compute.cull_layout,
@@ -5521,6 +5656,8 @@ pub(crate) fn prepare_gpu_buffers(
                 // sharing the camera stream's order/sorted buffers writes nothing here.
                 blend_order_buf.as_entire_binding(),
                 indirect_blend_sorted.as_entire_binding(),
+                alive2.as_entire_binding(),
+                alive_blocks2.as_entire_binding(),
             )),
         );
         shadow_stream_parts = Some((visible2, indirect2, cull_bg2));
@@ -5901,12 +6038,7 @@ pub(crate) fn prepare_gpu_buffers(
     // soft static GI; the real-time cascade adds the crisp directional contact term daytime maps
     // need). EFT_SHADOWS=0 (or =false) is a HARD VETO (dev/perf); the in-app graphics toggle
     // (GfxSettings.shadows, default on) is the user control — sync_gfx_shadow_toggle ANDs the two.
-    let shadows_env_allow = std::env::var("EFT_SHADOWS")
-        .map(|v| {
-            let t = v.trim();
-            t != "0" && !t.eq_ignore_ascii_case("false")
-        })
-        .unwrap_or(true);
+    let shadows_env_allow = super::shadows_env_allow();
     let shadow_debug = std::env::var("EFT_SHADOW_DEBUG")
         .map(|v| v.trim() == "1")
         .unwrap_or(false);
@@ -8275,6 +8407,7 @@ fn queue_gpu_driven(
     mut pipelines: ResMut<SpecializedRenderPipelines<EftDrawPipeline>>,
     pipeline_cache: Res<PipelineCache>,
     draw_pipeline: Option<Res<EftDrawPipeline>>,
+    compute: Option<Res<EftComputePipelines>>,
     // Gate on the GPU buffers + bind groups actually existing before adding the phase
     // item: the DrawGpuDriven render command fetches EftGpuBuffers/EftDrawBindGroup via
     // SRes (which PANICS if missing). EftDrawPipeline is inserted at RenderStartup but
@@ -8302,6 +8435,11 @@ fn queue_gpu_driven(
         return;
     }
     let draw_fn = draw_functions.read().id::<DrawGpuDriven>();
+    let compute_ready = compute.is_some_and(|c| {
+        [c.reset_id, c.cull_id, c.scan_id, c.compact_id, c.sort_blend_id, c.blend_gather_id]
+            .into_iter()
+            .all(|id| pipeline_cache.get_compute_pipeline(id).is_some())
+    });
 
     for (view, msaa) in &views {
         let Some(phase) = transparent_phases.get_mut(&view.retained_view_entity) else {
@@ -8432,7 +8570,8 @@ fn queue_gpu_driven(
         // the cache has not finished compiling draws NOTHING, silently -- the pass still queues its
         // phase items and the frame still presents, just without that geometry in it.
         let ready = |id| pipeline_cache.get_render_pipeline(id).is_some();
-        let all_ready = ready(opaque_pipeline)
+        let all_ready = compute_ready
+            && ready(opaque_pipeline)
             && ready(blend_pipeline)
             && ready(decal_depth_pipeline)
             && ready(decal_color_pipeline);
@@ -8955,7 +9094,7 @@ fn debug_read_u32s(
     out
 }
 
-// Compute node: cs_reset then cs_cull, before the main pass.
+// Compute node: cs_reset, cs_cull, cs_scan, cs_compact, before the main pass.
 // ===========================================================================
 #[derive(RenderLabel, Debug, Clone, Hash, PartialEq, Eq)]
 struct EftCullLabel;
@@ -8990,9 +9129,11 @@ impl Node for EftCullNode {
         };
         let stream = world.get_resource::<EftShadowStream>();
         let cache = world.resource::<PipelineCache>();
-        let (Some(reset), Some(cull)) = (
+        let (Some(reset), Some(cull), Some(scan), Some(compact)) = (
             cache.get_compute_pipeline(pipelines.reset_id),
             cache.get_compute_pipeline(pipelines.cull_id),
+            cache.get_compute_pipeline(pipelines.scan_id),
+            cache.get_compute_pipeline(pipelines.compact_id),
         ) else {
             return Ok(()); // pipelines still compiling
         };
@@ -9036,9 +9177,21 @@ impl Node for EftCullNode {
                 pass.dispatch_workgroups(cull_groups.0, cull_groups.1, 1);
             }
         }
-        // Third pass (its own barrier): order each BLEND mesh's survivors back-to-front. cs_cull
-        // compacts with atomics, so without this the per-instance draw order inside a transparent
-        // mesh reshuffles every frame and overlapping glass flickers with a STILL camera.
+        {
+            let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
+                label: Some("eft_cull_compact"),
+                timestamp_writes: None,
+            });
+            pass.set_bind_group(1, &hiz.bg, &[]);
+            for bg in std::iter::once(&**bg).chain(stream.map(|s| &*s.cull_bg2)) {
+                pass.set_bind_group(0, bg, &[]);
+                pass.set_pipeline(scan);
+                pass.dispatch_workgroups(1, 1, 1);
+                pass.set_pipeline(compact);
+                pass.dispatch_workgroups(cull_groups.0, cull_groups.1, 1);
+            }
+        }
+        // Last pass (its own barrier): order each BLEND mesh's survivors back-to-front.
         // cs_blend_gather rides the same pass (disjoint buffers: the sort reorders visible[], the
         // gather reads indirect_blend — both written by the PREVIOUS pass, barrier at the boundary):
         // it copies each transparent item's live record into draw order so the phase can issue

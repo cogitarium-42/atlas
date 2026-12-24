@@ -189,6 +189,14 @@ pub struct GfxSettings {
     pub lod_force: i32,
 }
 
+/// `EFT_SHADOWS=0` (or `=false`) turns sun shadows off for the process, whatever the settings say.
+pub(crate) fn shadows_env_allow() -> bool {
+    std::env::var("EFT_SHADOWS").map_or(true, |v| {
+        let t = v.trim();
+        t != "0" && !t.eq_ignore_ascii_case("false")
+    })
+}
+
 impl Default for GfxSettings {
     fn default() -> Self {
         let (cull_px, cull_px_grass) = std::env::var("EFT_CULL_PX")
@@ -210,12 +218,7 @@ impl Default for GfxSettings {
             sky_refl: 1.0,
             emissive: 1.0,
             // Sun shadows default ON for every map with a sun_dir; EFT_SHADOWS=0 (or =false) opts OUT.
-            shadows: std::env::var("EFT_SHADOWS")
-                .map(|v| {
-                    let t = v.trim();
-                    t != "0" && !t.eq_ignore_ascii_case("false")
-                })
-                .unwrap_or(true),
+            shadows: shadows_env_allow(),
             shadows_available: false, // set at startup when sun_dir resolves
             // EFT_BLOOM=0 disables (debug A/B: bloom's downsample grid can checker bright haze).
             bloom: !std::env::var("EFT_BLOOM").map(|v| v.trim() == "0").unwrap_or(false),

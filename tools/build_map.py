@@ -706,6 +706,14 @@ def main():
     total = 9
 
     print(f"[BUILD] map={m} dataset={dsname} dataset_dir={dataset}", flush=True)
+    if not dry:
+        if VIEWER not in sys.path:
+            sys.path.append(VIEWER)
+        from eft_pipeline import pack_swap
+        held = pack_swap.in_use(pack)
+        if held:
+            print(f"[BUILD FAILED] {held}", flush=True)
+            sys.exit(4)
     # Hand the built atlas exe to every child (extraction, bakes) so the GPU steps that shell out to it
     # -- e.g. the vendor-neutral terrain composite (`atlas bake-terrain`) in stage-1 extraction -- can
     # find it in CLI builds too, not only when the viewer launches the build. No-op if already set or

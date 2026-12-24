@@ -373,6 +373,7 @@ dependencies = [
  "bytemuck",
  "flate2",
  "glam",
+ "memmap2",
  "rayon",
  "serde",
  "serde_json",

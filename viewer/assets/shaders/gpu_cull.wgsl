@@ -1,8 +1,7 @@
 // eft::gpu_cull â€” M2 GPU-driven compute frustum-cull + per-mesh compaction.
 //
-// One-source-of-truth compute shader for the M2 path (render/gpu_driven.rs). Two
-// entry points, dispatched as SEPARATE compute passes each frame (separate passes =
-// automatic wgpu barrier between them, so cs_reset's writes are visible to cs_cull):
+// One-source-of-truth compute shader for the M2 path (render/gpu_driven.rs). Entry points,
+// dispatched in this order each frame (wgpu puts a barrier between dispatches):
 //
 //   cs_reset  â€” one thread per MESH: rewrite that mesh's DrawIndexedIndirectArgs from
 //               its static meshMeta (index_count/first_index/base_vertex/instance_base)
@@ -10,14 +9,18 @@
 //               means the indirect buffer never needs CPU initialization and has no
 //               stale-data hazard.
 //   cs_cull   â€” one thread per INSTANCE: test the PRECOMPUTED conservative world
-//               bounding sphere against the 6 frustum planes; survivors do
-//               slot = atomicAdd(indirect[meshId].instance_count, 1) and write their
-//               global instance index into visible[instance_base + slot].
+//               bounding sphere against the 6 frustum planes; survivors set their bit in
+//               `alive`, and each block of instances counts its survivors.
+//   cs_scan   — one thread: survivors before each block.
+//   cs_compact — one thread per INSTANCE: a survivor writes its global instance index into
+//               visible[instance_base + slot], where slot is the number of survivors of its
+//               mesh with a lower index. The order is therefore the pack's in every frame and
+//               every process: surfaces of one mesh at the same depth, and equally distant
+//               transparent ones, are drawn in it.
 //
 // Because the pack stores instances GROUPED-BY-MESH and CONTIGUOUS, each mesh owns the
 // static region [instance_base, instance_base+instance_count); first_instance =
-// instance_base is a compile-time constant (from meshMeta), so NO global prefix-sum is
-// needed. The draw shader (gpu_draw.wgsl) reads visible[@builtin(instance_index)]
+// instance_base is a compile-time constant (from meshMeta). The draw shader (gpu_draw.wgsl) reads visible[@builtin(instance_index)]
 // directly â€” @builtin(instance_index) already includes first_instance.
 //
 // The #1 rule (tarkov-unity-extraction): the world sphere was built on the CPU from the
@@ -150,18 +153,14 @@ fn world_sphere_from_affine(inst: InstanceGpu) -> vec4<f32> {
 }
 #endif
 
-@compute @workgroup_size(64)
-fn cs_cull(@builtin(global_invocation_id) gid: vec3<u32>,
-           @builtin(num_workgroups) ng: vec3<u32>) {
-    let i = linear_index(gid, ng);
-    if (i >= G.counts.x) { return; }
+fn survives(i: u32) -> bool {
     let inst = instances[i];
 #ifdef CULL_COMPUTE_SPHERE
     let sphere = world_sphere_from_affine(inst);
 #else
     let sphere = inst.sphere;   // CPU-precomputed conservative world sphere (default path)
 #endif
-    if (!sphere_visible(sphere.xyz, sphere.w)) { return; }
+    if (!sphere_visible(sphere.xyz, sphere.w)) { return false; }
 
     // Screen-size cull: drop instances whose bounding sphere subtends fewer than min_px pixels
     // (grass uses a larger threshold — 100k+ ~1.3 m clumps are invisible way before the far
@@ -170,7 +169,7 @@ fn cs_cull(@builtin(global_invocation_id) gid: vec3<u32>,
     let k = select(G.cam_k.w, bitcast<f32>(G.counts.z), is_grass);
     if (k > 0.0) {
         let d = max(distance(G.cam_k.xyz, sphere.xyz), 1e-3);
-        if (sphere.w < k * d) { return; }
+        if (sphere.w < k * d) { return false; }
         // GRASS DISTANCE CLAMP (counts.w, 0 = off). The screen-size test above is already a distance
         // test — it rejects past `sphere.w / k` — but `k` is derived as px/(0.5·viewport_h·proj11),
         // so the grass horizon SCALES WITH RESOLUTION AND FOV: 1080p -> 1440p is 1.33x viewport
@@ -180,7 +179,7 @@ fn cs_cull(@builtin(global_invocation_id) gid: vec3<u32>,
         // FOV-independent, uniform across kinds, and is a number a user can reason about.
         if (is_grass) {
             let lim = bitcast<f32>(G.counts.w);
-            if (lim > 0.0 && d > lim) { return; }
+            if (lim > 0.0 && d > lim) { return false; }
         }
     }
 
@@ -190,7 +189,7 @@ fn cs_cull(@builtin(global_invocation_id) gid: vec3<u32>,
         let mode = u32(G.lod_params.z);
         if (mode == 0u) {
             // Max detail (default / today's look): draw only the default (finest-present) shell.
-            if ((inst.ids.z & 256u) == 0u) { return; }
+            if ((inst.ids.z & 256u) == 0u) { return false; }
         } else if (mode == 1u) {
             // Distance-based: draw shell i iff dist in (near'_i, far'_i] * proj11 * bias. B1: measure
             // from the group's SHARED reference center (all shells/renderers of a group switch as a
@@ -234,7 +233,7 @@ fn cs_cull(@builtin(global_invocation_id) gid: vec3<u32>,
                 lo = lo * (1.0 + band * j);
                 hi = hi * (1.0 + band * j);
             }
-            if (!(d > lo && d <= hi)) { return; }
+            if (!(d > lo && d <= hi)) { return false; }
         } else {
             // Force a single shell index (debug). The instance carries a coverage window
             // (ids.z bits 1..4 = lo, 5..7 = hi) instead of matching its own index exactly:
@@ -243,7 +242,7 @@ fn cs_cull(@builtin(global_invocation_id) gid: vec3<u32>,
             let f = u32(G.lod_params.w);
             let f_lo = (inst.ids.z >> 1u) & 15u;
             let f_hi = (inst.ids.z >> 5u) & 7u;
-            if (f < f_lo || f > f_hi) { return; }
+            if (f < f_lo || f > f_hi) { return false; }
         }
     }
 
@@ -282,38 +281,89 @@ fn cs_cull(@builtin(global_invocation_id) gid: vec3<u32>,
                 // constant, so nearest = near / (w - r).
                 let near_c = ndc.z * c.w;
                 let sphere_near = near_c / max(c.w - sphere.w, 1e-3);
-                if (far4 > sphere_near * 1.001) { return; } // every pixel provably nearer -> occluded
+                if (far4 > sphere_near * 1.001) { return false; } // every pixel provably nearer -> occluded
             }
         }
     }
+    return true;
+}
 
+// Instances per `blocks` entry: 64 words of `alive`.
+const BLOCK_WORDS: u32 = 64u;
+
+struct Block {
+    count: atomic<u32>,
+    before: u32,
+};
+@group(0) @binding(10) var<storage, read_write> alive: array<u32>;   // one bit per instance
+@group(0) @binding(11) var<storage, read_write> blocks: array<Block>;
+
+var<workgroup> group_alive: array<atomic<u32>, 2>;
+
+@compute @workgroup_size(64)
+fn cs_cull(@builtin(global_invocation_id) gid: vec3<u32>,
+           @builtin(num_workgroups) ng: vec3<u32>,
+           @builtin(local_invocation_index) lid: u32) {
+    let i = linear_index(gid, ng);
+    if (i < G.counts.x && survives(i)) {
+        atomicOr(&group_alive[lid >> 5u], 1u << (lid & 31u));
+    }
+    workgroupBarrier();
+    if (lid < 2u) {
+        let word = ((i - lid) >> 5u) + lid;
+        if (word < arrayLength(&alive)) {
+            let bits = atomicLoad(&group_alive[lid]);
+            alive[word] = bits;
+            atomicAdd(&blocks[word / BLOCK_WORDS].count, countOneBits(bits));
+        }
+    }
+}
+
+@compute @workgroup_size(1)
+fn cs_scan() {
+    var before = 0u;
+    for (var b = 0u; b < arrayLength(&blocks); b = b + 1u) {
+        let count = atomicLoad(&blocks[b].count);
+        atomicStore(&blocks[b].count, 0u);
+        blocks[b].before = before;
+        before = before + count;
+    }
+}
+
+fn survivors_before(i: u32) -> u32 {
+    let word = i >> 5u;
+    var n = blocks[word / BLOCK_WORDS].before;
+    for (var w = (word / BLOCK_WORDS) * BLOCK_WORDS; w < word; w = w + 1u) {
+        n = n + countOneBits(alive[w]);
+    }
+    return n + countOneBits(alive[word] & ((1u << (i & 31u)) - 1u));
+}
+
+@compute @workgroup_size(64)
+fn cs_compact(@builtin(global_invocation_id) gid: vec3<u32>,
+              @builtin(num_workgroups) ng: vec3<u32>) {
+    let i = linear_index(gid, ng);
+    if (i >= G.counts.x) { return; }
+    if ((alive[i >> 5u] & (1u << (i & 31u))) == 0u) { return; }
     // B5: clamp the instance-supplied mesh id before it indexes mesh_meta / indirect / indirect_blend
     // (all sized == mesh_count). Well-formed packs are always in-bounds (no-op); a malformed id must
     // not read/write out of bounds — AMD returns garbage on OOB (NVIDIA returns 0), which would let a
     // stray instance corrupt an unrelated mesh's draw args.
-    let mesh_id = min(inst.ids.x, arrayLength(&mesh_meta) - 1u);
-    let base = mesh_meta[mesh_id].instance_base;
-    // The OPAQUE buffer's counter is the CANONICAL slot allocator for visible[]; the blend
-    // buffer's counter converges to the same total (same survivors), so both passes read the
-    // identical visible[base .. base+count) range.
-    let slot = atomicAdd(&indirect[mesh_id].instance_count, 1u);
+    let mesh_id = min(instances[i].ids.x, arrayLength(&mesh_meta) - 1u);
+    let base = min(mesh_meta[mesh_id].instance_base, i);
+    let slot = survivors_before(i) - survivors_before(base);
+    // Both passes read the identical visible[base .. base+count) range.
+    atomicAdd(&indirect[mesh_id].instance_count, 1u);
     atomicAdd(&indirect_blend[mesh_id].instance_count, 1u);
-    // B5: clamp the compaction write index into visible[] (sized == instance_total). In-bounds for
-    // well-formed packs; the clamp only guards a corrupt base/slot from stomping foreign memory.
-    let vi = min(base + slot, arrayLength(&visible) - 1u);
-    visible[vi] = i;
+    visible[base + slot] = i;
 }
 
 // ---------------------------------------------------------------------------------------------
 // PER-INSTANCE TRANSPARENT ORDERING (cs_sort_blend)
 //
-// `cs_cull` compacts survivors with `slot = atomicAdd(...)`, so the order of instances INSIDE a
-// mesh's visible[] run is whatever order the GPU's atomics happened to retire — and it differs
-// every frame. That is invisible for opaque geometry (depth sorts it) but the Blend pass draws
-// with depth-write OFF, so the composite of two overlapping panes of the SAME mesh depends
-// entirely on that order: two windows seen through each other FLICKERED between two shadings
-// with the camera completely still (field report: Nikitskaya_2_Outdoor_Glass_04 instances 19539 +
-// 19540 on interchange).
+// `cs_compact` leaves a mesh's visible[] run in pack order. The Blend pass draws with depth-write
+// OFF, so the composite of two overlapping panes of the SAME mesh depends entirely on that order
+// (seen on interchange: Nikitskaya_2_Outdoor_Glass_04 instances 19539 + 19540).
 //
 // Unity avoids this by keeping every transparent surface its own renderer and sorting them
 // individually, back to front, each frame. Our GPU-driven path batches all instances of a mesh
@@ -328,7 +378,7 @@ fn cs_cull(@builtin(global_invocation_id) gid: vec3<u32>,
 @group(0) @binding(7) var<storage, read> blend_mesh_ids: array<u32>;
 
 // Beyond this a single-threaded insertion sort would cost more than the artefact: leave the run in
-// cull order (as before this pass existed). Nothing in the shipped packs comes close.
+// pack order. Nothing in the shipped packs comes close.
 const SORT_MAX: u32 = 1024u;
 
 @compute @workgroup_size(64)
@@ -338,7 +388,7 @@ fn cs_sort_blend(@builtin(global_invocation_id) gid: vec3<u32>,
     if (k >= arrayLength(&blend_mesh_ids)) { return; }
     let mesh_id = min(blend_mesh_ids[k], arrayLength(&mesh_meta) - 1u);
     let base = mesh_meta[mesh_id].instance_base;
-    // Survivor count written by cs_cull this frame (the opaque counter is the canonical allocator).
+    // Survivor count written by cs_compact this frame.
     let count = atomicLoad(&indirect[mesh_id].instance_count);
     if (count < 2u || count > SORT_MAX) { return; }
     let last = min(base + count, arrayLength(&visible)) - base;
@@ -369,13 +419,13 @@ fn cs_sort_blend(@builtin(global_invocation_id) gid: vec3<u32>,
 // multi_draw — 11,032 items on streets, and the per-item encode overhead alone was 48 ms of CPU
 // per frame (the entire 16-fps mystery; the GPU executed the same pass in 5.5 ms). The CPU now
 // sorts the ITEMS once per camera move (queue_gpu_driven), uploads the item->mesh map into
-// `blend_order`, and this kernel copies each item's LIVE indirect record (cs_cull just wrote its
+// `blend_order`, and this kernel copies each item's LIVE indirect record (cs_compact just wrote its
 // instance_count) into `indirect_blend_sorted` at its draw position — so a whole run of
 // same-pipeline items becomes ONE contiguous multi_draw. Record CONTENTS stay per-frame fresh
 // even when the order is cached: the gather re-copies every slot every frame.
 //
 // A mesh referenced by two items (SoftCutout color + depth) is simply copied twice; the source
-// record is read-only here. Runs after cs_cull in its own pass boundary (barrier), beside
+// record is read-only here. Runs after cs_compact in its own pass boundary (barrier), beside
 // cs_sort_blend (disjoint buffers: that one reorders visible[], this one reads indirect_blend).
 @group(0) @binding(8) var<storage, read>       blend_order: array<u32>;
 @group(0) @binding(9) var<storage, read_write> indirect_blend_sorted: array<DrawArgs>;

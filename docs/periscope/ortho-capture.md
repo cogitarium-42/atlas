@@ -57,6 +57,10 @@ receive shading. Periscope's chunk cache does not track this variable.
   tile does: the instances the box test keeps, against the squares joined, their materials'
   textures and the grass clumps that reach the box. See *Selection*.
 - One malformed job refuses the whole file, so no tile is silently skipped.
+- Each frame draws one tile. Its pixels are copied back while the next is drawn, two at most
+  (`MAX_READBACKS`; see [findings](findings.md#determinism)), and encoded on all threads, with
+  a cap on tiles not yet written. A tile that cannot be read back or written ends the batch with
+  an error.
 - Compositing stays in Periscope.
 - A batch forces `EFT_UNCAPPED`. A hidden window is never focused, so the unfocused redraw clock
   would run at 2 fps.
@@ -92,8 +96,8 @@ receive shading. Periscope's chunk cache does not track this variable.
   loads only the kept instances' textures and the grass whose bounding sphere reaches the box.
   For a few tiles of one place, such as Periscope's cut preview, a pack loads in seconds
   however large the map: a 40 m preview of every layer took Factory 2.3 s, Customs 2.5 s and
-  Woods 1.8 s, against 2.8, 6.8–10.9 and 12.2 s whole-map. Woods' tiles came out identical to
-  whole-map ones. On Factory and Customs the differences matched run-to-run noise.
+  Woods 1.8 s, against 2.8, 6.8–10.9 and 12.2 s whole-map. Tiles are identical to
+  whole-map ones.
 - **No loot overlay.** A capture starts with the loot layer off (`ui.rs` `LayerToggles`). The
   overlay tints each container's model orange; a whole-map batch matched all 553 of Customs'
   and drew one in a dorm preview (33 pixels) that Blender does not.
@@ -134,11 +138,9 @@ A job with `heights` also writes the world height of each pixel's topmost opaque
   `ViewDepthTexture`: Bevy's opaque pass clears it to 0 (reverse-z far), the main pass writes it
   after the cut-field discard, and nothing later touches it. The normal prepass has a depth
   target of its own, active only with SSAO, which a capture does not use.
-- **Readback.** `ortho_heights.rs`: a node between `MainTransparentPass` and `EndMainPass`
-  resolves the depth with `shaders/ortho_heights.wgsl` into a buffer, keeping the nearest of
-  the view's MSAA samples (Bevy's default 4x, which rules out a plain texture copy); `Cleanup`
-  maps it and the batch converts and writes it off-thread. The batch waits for both the colour
-  and the heights before moving on.
+- **Readback.** `ortho_readback.rs`: once a frame is submitted, its colour and its depth go
+  into one buffer. `shaders/ortho_heights.wgsl` resolves the depth first, keeping the nearest of
+  the view's MSAA samples (Bevy's default 4x, which rules out a plain texture copy).
 - **Depth to height.** Orthographic reverse-z is linear: depth 1 at `near`, 0 at `far`, so
   `y = eye_y - (far - d * (far - near))` with `OrthoCapture::clip`'s values.
 - **Translucent surfaces write none.** Water, puddles and decal colour do not write depth, so a
