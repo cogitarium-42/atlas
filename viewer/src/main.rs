@@ -484,10 +484,10 @@ fn load_map(
     let want_tier = if esp.0 { eftpack::PackTier::Markers } else { eftpack::PackTier::Full };
     let task = bevy::tasks::AsyncComputeTaskPool::get()
         .spawn(async move {
-            // Only the nav bake reads colliders, and an ortho batch never bakes.
-            let options = eftpack::LoadOptions {
-                colliders: !ortho::batch_active(),
-                ..Default::default()
+            let options = if ortho::batch_active() {
+                eftpack::LoadOptions::BATCH
+            } else {
+                eftpack::LoadOptions::default()
             };
             Pack::load_with(&dir, want_tier, options).map_err(|e| format!("{e:#}"))
         });

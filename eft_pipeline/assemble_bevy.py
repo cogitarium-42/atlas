@@ -951,6 +951,10 @@ def main():
     # blobs in place with the manifest last meant a mid-build failure left new meshes.bin under
     # the OLD manifest - a pack that loads without error and renders garbage.
     FINAL_OUT = OUT
+    from eft_pipeline import pack_swap
+    _held = pack_swap.in_use(FINAL_OUT)
+    if _held:
+        sys.exit(f"[bevy] {_held}")
     OUT = OUT + '.building'
     if os.path.exists(OUT):
         shutil.rmtree(OUT)
@@ -1661,11 +1665,16 @@ def main():
             shutil.rmtree(old_dir)
         _migrated = []
         if os.path.exists(FINAL_OUT):
-            for fn in os.listdir(FINAL_OUT):
+            # Renamed before anything leaves it: a pack in use fails here still whole.
+            try:
+                os.rename(FINAL_OUT, old_dir)
+            except OSError as e:
+                sys.exit(f"[bevy] {pack_swap.in_use(FINAL_OUT) or e}\n"
+                         f"[bevy] the pack is unchanged; the new one is left in {OUT}")
+            for fn in os.listdir(old_dir):
                 if not os.path.exists(os.path.join(OUT, fn)):
-                    shutil.move(os.path.join(FINAL_OUT, fn), os.path.join(OUT, fn))
+                    shutil.move(os.path.join(old_dir, fn), os.path.join(OUT, fn))
                     _migrated.append(fn)
-            os.rename(FINAL_OUT, old_dir)
 
         # ADOPT migrated sidecars the manifest could not resolve upstream. The sidecar table is
         # built from the tarkmap out dir, but the portable SH baker writes volume.bin INTO THE

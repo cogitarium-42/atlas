@@ -16,8 +16,8 @@ Refused unless
   - no path into the candidate's dataset is left in the pack.
 
 --check runs those tests and writes nothing. The replaced pack stays as `<pack>.old`, with the
-decal files it was built from under `dataset/`; an existing `.old` is never overwritten. Close
-every Atlas that has the pack open first: Windows refuses to rename a directory in use.
+decal files it was built from under `dataset/`; an existing `.old` is never overwritten. A pack
+that is open in another program, such as an Atlas rendering from it, is refused too.
 """
 import argparse
 import filecmp
@@ -31,7 +31,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path[:0] = [ROOT, os.path.join(ROOT, 'tools')]
 
 import build_map  # noqa: E402
-from eft_pipeline import build_record  # noqa: E402
+from eft_pipeline import build_record, pack_swap  # noqa: E402
 
 # What a build derives from the dataset and the game after assembly; equal inputs, equal values.
 CARRIED = ('seaLevel', 'sourceFingerprint', 'sourceStampedAt')
@@ -207,6 +207,9 @@ def install(args):
         raise Refused('it is the shipped pack')
     if os.path.exists(old):
         raise Refused('%s exists; delete it, or rename it back to undo that install' % old)
+    held = pack_swap.in_use(pack)
+    if held:
+        raise Refused(held)
     check_code(record)
     check_nav(record, candidate, packs, pack)
     added, decals = check_dataset(record, source, target)
@@ -223,7 +226,10 @@ def install(args):
         copy_in(source, target, added)
         check_textures(staging, target)
         if os.path.exists(pack):
-            os.rename(pack, old)
+            try:
+                os.rename(pack, old)
+            except OSError as error:
+                raise Refused(pack_swap.in_use(pack) or error)
         try:
             os.rename(staging, pack)
         except OSError:
