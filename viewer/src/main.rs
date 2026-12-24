@@ -22,7 +22,7 @@ mod gpu_lease;
 mod insights;
 mod import_packs;
 mod ortho;
-mod ortho_heights;
+mod ortho_readback;
 mod overlay;
 mod i18n;
 mod inspect;
@@ -1063,7 +1063,7 @@ fn main() {
     // the foreground the viewer stops churning the GPU. EFT_UNCAPPED=1 restores the old uncapped /
     // always-render behaviour for FPS A/B benchmarking.
     // A batch forces it: the window is hidden, so it is never focused, so the reactive-low-power
-    // clock below would run the whole run at 2 fps -- four arm frames per tile would take 2 s.
+    // clock below would run the whole run at 2 fps.
     let uncapped = std::env::var("EFT_UNCAPPED").map(|v| v.trim() == "1").unwrap_or(false)
         || std::env::var_os("EFT_ORTHO_BATCH").is_some();
     let present_mode = if uncapped {
@@ -1150,6 +1150,9 @@ fn main() {
                         // point is pixel-exact registration with the game's own framebuffer.
                         bevy::window::WindowResolution::new(size.x as u32, size.y as u32)
                             .with_scale_factor_override(1.0)
+                    } else if ortho::batch_active() {
+                        // Hidden and never drawn into; its swapchain still takes video memory.
+                        bevy::window::WindowResolution::new(64, 64).with_scale_factor_override(1.0)
                     } else if let Some(px) = ortho_capture_pixels() {
                         // Scale factor 1: EFT_ORTHO_PIXELS is `render_chunk.py --resolution`, a
                         // count of PHYSICAL pixels. Without the override a 125%-scaled desktop

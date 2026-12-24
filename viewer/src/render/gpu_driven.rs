@@ -857,6 +857,9 @@ fn shadow_map_size() -> u32 {
     use std::sync::OnceLock;
     static S: OnceLock<u32> = OnceLock::new();
     *S.get_or_init(|| {
+        if !super::shadows_env_allow() {
+            return 256; // never drawn, but bound
+        }
         std::env::var("EFT_SHADOW_SIZE")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
@@ -5952,12 +5955,7 @@ pub(crate) fn prepare_gpu_buffers(
     // soft static GI; the real-time cascade adds the crisp directional contact term daytime maps
     // need). EFT_SHADOWS=0 (or =false) is a HARD VETO (dev/perf); the in-app graphics toggle
     // (GfxSettings.shadows, default on) is the user control — sync_gfx_shadow_toggle ANDs the two.
-    let shadows_env_allow = std::env::var("EFT_SHADOWS")
-        .map(|v| {
-            let t = v.trim();
-            t != "0" && !t.eq_ignore_ascii_case("false")
-        })
-        .unwrap_or(true);
+    let shadows_env_allow = super::shadows_env_allow();
     let shadow_debug = std::env::var("EFT_SHADOW_DEBUG")
         .map(|v| v.trim() == "1")
         .unwrap_or(false);

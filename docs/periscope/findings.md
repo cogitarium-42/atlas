@@ -89,3 +89,9 @@ reboot or another pack is slower.
 - **What it rests on.** The animation clock is frozen, the cull keeps each mesh's instances in
   pack order (`gpu_cull.wgsl` `cs_compact`), since surfaces of one mesh at equal depth show the
   last drawn, and glass walls are built in edge order. Hi-Z stays off: it reads the last frame.
+- **A saturated GPU breaks it.** With three or more tiles waiting to be copied back, up to 60 of
+  Customs' 490 tiles came out one level off in up to 160 pixels each (RTX 3060 Ti, driver
+  616.92); with two, none in 17 whole-map runs. In those tiles the depth, the world position, the
+  normal and the view vector are bit-identical but `dot(N, V)` is not, so the same shader ran in
+  another compiled form; that the driver swaps it is an inference. Hence
+  `ortho.rs` `MAX_READBACKS`.
