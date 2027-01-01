@@ -2,7 +2,7 @@
 
 Atlas renders Periscope's level-0 raster chunks: an orthographic top-down view of a pack, lit by
 Periscope's rig, every chunk and layer from one pack load. It replaces the Blender renderer in
-periscope `tool/raster_maps/`. The code is `viewer/src/ortho.rs`, on branch `wip/periscope-render`.
+periscope `tool/raster_maps/`. The code is `viewer/src/ortho.rs`, on branch `wip/master`.
 Do not push to `upstream`.
 
 - [ortho-capture.md](ortho-capture.md): how to run it, the contract it reproduces, traps.
@@ -24,8 +24,8 @@ Blender coverage probe: one ray straight up from 1.8 m above every retained nav 
 LOD-0 render geometry with no textures, so cutout foliage and glass are solid
 (`viewer/src/render_bvh.rs`). Instances are placed by their exact affine, as `ortho.rs` places
 them; Blender's importer dropped their shear and lifted decals and water 6 mm. Customs takes 20 s
-against Blender's 10.7 min. Parity and the remaining open questions are in Periscope's
-`docs/raster-pipeline-performance.md`, item 1.
+against Blender's 10.7 min. What counts as cover is in Periscope's
+`docs/reference/raster/foliage.md`.
 
 ## Geometry probe
 
